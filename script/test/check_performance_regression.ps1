@@ -1,4 +1,4 @@
-# Performance regression check script for Toad JIT (PowerShell)
+﻿# Performance regression check script for Toad JIT (PowerShell)
 
 param(
     [string]$BuildDir = "..\..\build",
@@ -30,8 +30,7 @@ Write-Host ""
 if (-not (Test-Path $BenchExec)) {
     Write-ColorOutput "Error: Benchmark executable not found at $BenchExec" "Red"
     Write-Host "Please build the project first:"
-    Write-Host "  cd build"
-    Write-Host "  cmake --build . --config Release --target bench_script_mir"
+    Write-Host "  slate build --preset benchmarks --target bench_script_mir"
     exit 1
 }
 

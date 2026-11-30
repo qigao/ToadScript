@@ -26,7 +26,7 @@ echo ""
 if [ ! -f "$BENCH_EXEC" ]; then
     echo -e "${RED}Error: Benchmark executable not found at $BENCH_EXEC${NC}"
     echo "Please build the project first:"
-    echo "  cd build && cmake --build . --target bench_script_mir"
+    echo "  slate build --preset benchmarks --target bench_script_mir"
     exit 1
 fi
 
