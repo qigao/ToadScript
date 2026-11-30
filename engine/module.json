@@ -93,7 +93,7 @@
       "preTasks": [
         {
           "name": "grammar_input",
-          "builtin": "copy",
+          "builtin": "copy_if_different",
           "inputs": ["parser/grammar.y"],
           "outputs": ["$builddir/engine/toad/detail/grammar_gen.y"]
         },

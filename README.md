@@ -119,20 +119,21 @@ binary cache. An active `gh` session can supply it as shown below.
 
 ### Build with Slate (recommended)
 
-Use Slate 0.1.16 or later, Ninja and CMake. External repositories, published
-SDKs, vcpkg cache, and host tools are declared in
-[slates/ExternalDeps.json](slates/ExternalDeps.json) and synced via the
-standalone [Slate tools project](slates/slate.json) (`--root slates`) before
-building, testing, and installing with Slate. Slate reads the paths in your
-`.env` automatically (set `TURBOSCRIPT_RE2C_ROOT` to the restored re2c root;
-keep `pkgconf` on `PATH` for vcpkg package resolution).
+Use Slate 0.1.17 or later (with `exec` / `envPrepend` / `copy_if_different`),
+Ninja and CMake. External repositories, published SDKs, vcpkg cache, and host
+tools are declared in [slates/ExternalDeps.json](slates/ExternalDeps.json) and
+synced via `slate exec` (defined in [slates/Tools.json](slates/Tools.json),
+without loading build modules or probing compilers) before building, testing,
+and installing with Slate. Slate reads the paths in your `.env` automatically
+(set `TURBOSCRIPT_RE2C_ROOT` to the restored re2c root; keep `pkgconf` on
+`PATH` for vcpkg package resolution).
 
 In one PowerShell session on Windows:
 
 ```powershell
 $env:GITHUB_TOKEN = gh auth token
 # Sync external repos/SDKs/tools via Slate (or use ./cmake/ci/restore-native-sdks.ps1 -Local to also export into this shell)
-slate test --root slates --target sync-deps -- --local --rid windows-x64 --profile windows-llvm-mingw-x64
+slate exec sync-deps -- --local --rid windows-x64 --profile windows-llvm-mingw-x64
 slate doctor --preset release
 slate build --preset release
 slate run --preset release --target toad -- --file "$PWD/examples/getting_started.toad"
@@ -141,10 +142,11 @@ slate test --preset benchmarks --label benchmark
 slate install --preset release --prefix build/slate-stage
 ```
 
-The [Slate tools project](slates/slate.json) exposes `sync-deps` (full sync of
-repos, SDKs, vcpkg cache, and host tools), `sync-repos` (verify or `--clone`
-pinned external Git repos), `verify-deps` (validate `slates/ExternalDeps.json`
-and optionally `--check-installed`), and `test-sync-deps` (unit tests).
+Run `slate exec --list` to see all declared host tools, including `sync-deps`
+(full sync of repos, SDKs, vcpkg cache, and host tools), `sync-repos` (verify or
+`--clone` pinned external Git repos), `verify-deps` (validate
+`slates/ExternalDeps.json` and optionally `--check-installed`), `test-sync-deps`
+and `test-tools` (unit tests).
 
 The [Slate project](slate.json) includes the Toad engine, CLI, MIR JIT,
 native modules, examples and tests. Example and test-only targets are marked

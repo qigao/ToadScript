@@ -14,6 +14,9 @@
   Slate 将基准放在独立 preset，对应 CMake 的 BUILD_BENCHMARK 开关。
 - 示例目标（`examples/native_modules` 中的 `example_*`）与测试专用静态库（`toad_script_lib`、`toad_net_plugin_lib`）在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出正式 SDK / 运行时产物而不带入示例与测试静态库，同时 `slate test --preset tests` 仍完整运行全部 63 项测试。
 
+- **后续升级（Slate `exec` / `envPrepend` / `copy_if_different`）**：
+  - 随着 `qigao/slates-build` `v0.1.17` 发布并新增 `slate exec`（仅加载 `slate.json` 与 `.env`，不加载 `modules` 也不探测编译器）、`HostTool` `envPrepend`/`variants`/`tool`/`steps`/`description` 以及 `copy_if_different` 内置任务，移除了过渡性子项目 `slates/slate.json` 与 `slates/tools/module.json`，统一通过根 `slate.json` + `slates/Tools.json` 提供 `slate exec sync-deps / sync-repos / verify-deps / test-sync-deps / test-tools`；`salts-idlc` / `msvc-salts-idlc` 改用原生 `envPrepend` 替代 `cmake -E env --modify`；`engine/module.json` 的 `grammar_input` 改用 `copy_if_different`；`.github/workflows/native-sdk-release.yml` 已同步升级至 `SLATE_VERSION=0.1.17`。
+
 ## 2026-11-30：CI chttp 404 修复与 Slate 外部依赖同步工具子项目
 
 - **触发条件**：GitHub Actions 运行 `45101290419` 在全部 4 个平台失败于 `restore-native-sdks.py:139`：`gh api repos/qigao/chttp/actions/runs/43581831745` 返回 HTTP 404。

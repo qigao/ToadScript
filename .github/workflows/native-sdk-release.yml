@@ -27,7 +27,7 @@ concurrency:
   group: toad-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
-  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.16' }}
+  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.17' }}
   VCPKG_CACHE_VERSION: ${{ vars.VCPKG_CACHE_VERSION }}
   SALTS_BASE_VERSION: ${{ vars.SALTS_BASE_VERSION }}
   CMETA_VERSION: ${{ vars.CMETA_VERSION }}
@@ -224,7 +224,7 @@ jobs:
           "ANDROID_NDK_TOOLCHAIN_DIR=$toolchainDir" >> $env:GITHUB_ENV
       - name: Sync external repos, published SDKs, and generator tools with Slate
         run: |
-          slate test --root slates --compiler $env:SLATE_COMPILER --target sync-deps -- `
+          slate exec sync-deps -- `
             --rid '${{ matrix.rid }}' `
             --host-rid '${{ matrix.host }}' `
             --profile '${{ matrix.profile }}' `

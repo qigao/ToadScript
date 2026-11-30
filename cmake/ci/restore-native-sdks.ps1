@@ -29,11 +29,7 @@ if ($Local) {
   throw 'GITHUB_ENV and GITHUB_PATH are required in CI'
 }
 
-$slateArgs = @('test', '--root', (Join-Path $repositoryRoot 'slates'), '--target', 'sync-deps')
-if ($Profile -eq 'windows-msvc-x64' -or ($Rid -eq 'windows-x64' -and -not $Profile)) {
-  $slateArgs += @('--preset', 'tools-msvc')
-}
-$slateArgs += @('--', '--rid', $Rid)
+$slateArgs = @('exec', '--root', $repositoryRoot, 'sync-deps', '--', '--rid', $Rid)
 if ($HostRid) { $slateArgs += @('--host-rid', $HostRid) }
 if ($Profile) { $slateArgs += @('--profile', $Profile) }
 if ($Clone) { $slateArgs += '--clone' }

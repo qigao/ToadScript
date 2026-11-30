@@ -77,7 +77,7 @@
 本地开发、测试、安装与导出优先使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`）：
 
 - 本地开发、测试、安装与 CI 发布统一使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`，CI 从 `qigao/slates-build` 下载并校验 SHA-256 后执行 `slate doctor / test / build / install`）。
-- 常用入口：`slate test --root slates --target sync-deps -- ...`（通过 [slates/slate.json](slates/slate.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
+- 常用入口：`slate exec sync-deps -- ...`（通过 [slates/Tools.json](slates/Tools.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具；`slate exec --list` 查看全部工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
 - Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LEMON_ROOT`、`LLVM_MINGW_ROOT` 等）。
 - 测试专用及示例 target 在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出干净的 SDK / 运行时产物。
 - 现有 CMake 构建文件暂保留作兼容参考；涉及新增源文件或测试时同步更新对应的 `module.json` 与 `CMakeLists.txt`。

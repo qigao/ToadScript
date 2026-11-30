@@ -1,63 +1,125 @@
 {
   "tools": {
     "cmake": {
-      "program": "cmake"
+      "program": "cmake",
+      "description": "Run CMake"
     },
     "python": {
-      "program": "python"
+      "program": "python3",
+      "description": "Python 3 interpreter",
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "program": "python"
+        }
+      ]
     },
     "git": {
-      "program": "git"
+      "program": "git",
+      "description": "Run Git"
     },
     "gh": {
-      "program": "gh"
+      "program": "gh",
+      "description": "Run GitHub CLI"
     },
     "re2c": {
-      "program": "${envPath:TURBOSCRIPT_RE2C_ROOT}/bin/re2c${host:exe}"
+      "program": "${envPath:TURBOSCRIPT_RE2C_ROOT}/bin/re2c${host:exe}",
+      "description": "Generate lexer C sources with re2c"
     },
     "lemon": {
-      "program": "${envPath:LEMON_ROOT}/bin/lemon${host:exe}"
+      "program": "${envPath:LEMON_ROOT}/bin/lemon${host:exe}",
+      "description": "Generate parser C sources with Lemon"
     },
     "salts-idlc": {
-      "program": "cmake",
-      "args": [
-        "-E",
-        "env",
-        "--modify",
-        "PATH=path_list_prepend:${envPath:SALTS_BASE_ROOT}/bin",
-        "--modify",
-        "PATH=path_list_prepend:${envPath:SALTS_UTILS_ROOT}/bin",
-        "--modify",
-        "LD_LIBRARY_PATH=path_list_prepend:${envPath:SALTS_BASE_ROOT}/lib",
-        "--modify",
-        "LD_LIBRARY_PATH=path_list_prepend:${envPath:SALTS_UTILS_ROOT}/lib",
-        "--modify",
-        "DYLD_LIBRARY_PATH=path_list_prepend:${envPath:SALTS_BASE_ROOT}/lib",
-        "--modify",
-        "DYLD_LIBRARY_PATH=path_list_prepend:${envPath:SALTS_UTILS_ROOT}/lib",
-        "--",
-        "${envPath:SALTS_UTILS_ROOT}/bin/salts-idlc${host:exe}"
+      "program": "${envPath:SALTS_UTILS_ROOT}/bin/salts-idlc${host:exe}",
+      "description": "Generate DataBind C artifacts with salts-idlc",
+      "variants": [
+        {
+          "when": {
+            "os": "windows"
+          },
+          "envPrepend": {
+            "PATH": [
+              "${envPath:SALTS_BASE_ROOT}/bin",
+              "${envPath:SALTS_UTILS_ROOT}/bin"
+            ]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
+          },
+          "envPrepend": {
+            "LD_LIBRARY_PATH": [
+              "${envPath:SALTS_BASE_ROOT}/lib",
+              "${envPath:SALTS_UTILS_ROOT}/lib"
+            ]
+          }
+        },
+        {
+          "when": {
+            "os": "macos"
+          },
+          "envPrepend": {
+            "DYLD_LIBRARY_PATH": [
+              "${envPath:SALTS_BASE_ROOT}/lib",
+              "${envPath:SALTS_UTILS_ROOT}/lib"
+            ]
+          }
+        }
       ]
     },
     "msvc-salts-idlc": {
-      "program": "cmake",
+      "program": "${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/bin/salts-idlc${host:exe}",
+      "description": "Generate DataBind C artifacts with MSVC salts-idlc",
+      "envPrepend": {
+        "PATH": [
+          "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/bin",
+          "${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/bin"
+        ]
+      }
+    },
+    "deps-sync": {
+      "tool": "python",
       "args": [
-        "-E",
-        "env",
-        "--modify",
-        "PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/bin",
-        "--modify",
-        "PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/bin",
-        "--modify",
-        "LD_LIBRARY_PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/lib",
-        "--modify",
-        "LD_LIBRARY_PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/lib",
-        "--modify",
-        "DYLD_LIBRARY_PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/lib",
-        "--modify",
-        "DYLD_LIBRARY_PATH=path_list_prepend:${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/lib",
-        "--",
-        "${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/bin/salts-idlc${host:exe}"
+        "$root/slates/scripts/sync_deps.py",
+        "--manifest",
+        "$root/slates/ExternalDeps.json"
+      ],
+      "description": "Run external dependency sync script"
+    },
+    "sync-deps": {
+      "tool": "deps-sync",
+      "args": ["sync"],
+      "description": "Sync external repos, published SDKs, vcpkg cache, and host tools"
+    },
+    "sync-repos": {
+      "tool": "deps-sync",
+      "args": ["repos"],
+      "description": "Verify or clone pinned external Git repositories"
+    },
+    "verify-deps": {
+      "tool": "deps-sync",
+      "args": ["verify"],
+      "description": "Validate slates/ExternalDeps.json and optionally installed roots"
+    },
+    "test-sync-deps": {
+      "tool": "python",
+      "args": ["$root/slates/scripts/test_sync_deps.py"],
+      "description": "Run unit tests for slates/scripts/sync_deps.py"
+    },
+    "test-tools": {
+      "description": "Run dependency sync and GitHub package downloader unit tests",
+      "steps": [
+        {
+          "tool": "python",
+          "args": ["$root/cmake/ci/test_github_packages.py"]
+        },
+        {
+          "tool": "test-sync-deps"
+        }
       ]
     }
   }
