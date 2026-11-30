@@ -192,7 +192,8 @@ jobs:
           }
 
           $slateBinDir = Join-Path $downloadDir "slate-$ver-$hostRid/bin"
-          $slateExe = Join-Path $slateBinDir (if ($IsWindows) { 'slate.exe' } else { 'slate' })
+          $slateName = if ($IsWindows) { 'slate.exe' } else { 'slate' }
+          $slateExe = Join-Path $slateBinDir $slateName
           if (-not (Test-Path -LiteralPath $slateExe -PathType Leaf)) {
             throw "Extracted Slate binary not found at $slateExe"
           }
