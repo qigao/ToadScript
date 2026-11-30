@@ -366,7 +366,7 @@ def cmd_sync(args, manifest, repo_root, env):
     environment["VCPKG_BINARY_SOURCES"] = env.get(
         "VCPKG_BINARY_SOURCES",
         "clear;default,readwrite;nugettimeout,1800;nugetconfig,"
-        + (repo_root / "cmake/vcpkg-cache.nuget.config").as_posix()
+        + (repo_root / "slates/vcpkg-cache.nuget.config").as_posix()
         + ",read",
     )
     if args.rid == "android-arm64-v8a":

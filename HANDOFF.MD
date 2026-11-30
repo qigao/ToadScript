@@ -17,6 +17,8 @@
 - **后续升级（Slate `exec` / `envPrepend` / `copy_if_different`）**：
   - 随着 `qigao/slates-build` `v0.1.17` 发布并新增 `slate exec`（仅加载 `slate.json` 与 `.env`，不加载 `modules` 也不探测编译器）、`HostTool` `envPrepend`/`variants`/`tool`/`steps`/`description` 以及 `copy_if_different` 内置任务，移除了过渡性子项目 `slates/slate.json` 与 `slates/tools/module.json`，统一通过根 `slate.json` + `slates/Tools.json` 提供 `slate exec sync-deps / sync-repos / verify-deps / test-sync-deps / test-tools`；`salts-idlc` / `msvc-salts-idlc` 改用原生 `envPrepend` 替代 `cmake -E env --modify`；`engine/module.json` 的 `grammar_input` 改用 `copy_if_different`；`.github/workflows/native-sdk-release.yml` 已同步升级至 `SLATE_VERSION=0.1.17`。
 
+  - 随后在 `qigao/slates-build` `v0.1.18` 补齐 `slate fs zstd/unzstd/pack/unpack`（`.tar`/`.tar.zst`/`.tar.gz`/`.zip`）并移除 `install.cmakeTarget` 与 CMake 后，本仓库彻底删除全部 `CMakeLists.txt`、`CMakePresets.json`、`CMakeOptions.cmake`、`cmake/` 及 `.cmake` 测试脚本：原 `PluginLoaderLayout.cmake` 与 `verify_cli_errors.cmake` 改写为 Python 测试，`cmake/ci/*` 与 `cmake/dependencies/*` 迁入 `slates/`，CI 升级至 `SLATE_VERSION=0.1.18` 并使用 `slate fs pack` 生成 `.tar.zst` 与 `.tar.gz` 发布包。
+
 ## 2026-11-30：CI chttp 404 修复与 Slate 外部依赖同步工具子项目
 
 - **触发条件**：GitHub Actions 运行 `45101290419` 在全部 4 个平台失败于 `restore-native-sdks.py:139`：`gh api repos/qigao/chttp/actions/runs/43581831745` 返回 HTTP 404。

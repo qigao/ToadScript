@@ -17,4 +17,4 @@ runs:
       shell: bash
       env:
         GITHUB_TOKEN: ${{ github.token }}
-      run: python cmake/ci/setup_native_ci.py build/ci-vcpkg-contract
+      run: python slates/scripts/setup_native_ci.py build/ci-vcpkg-contract

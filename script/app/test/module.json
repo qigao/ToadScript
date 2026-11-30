@@ -8,8 +8,8 @@
       "runtimeDeps": ["toad", "fin", "ta", "ts", "net"],
       "test": {
         "name": "toad_script_cli_reports_batch_errors",
-        "tool": "cmake",
-        "args": ["-P", "$moduledir/verify_cli_errors.cmake", "${artifact:toad}", "$moduledir/invalid.toad"],
+        "tool": "python",
+        "args": ["$moduledir/verify_cli_errors.py", "${artifact:toad}", "$moduledir/invalid.toad"],
         "labels": ["toad_script", "cli"]
       }
     }

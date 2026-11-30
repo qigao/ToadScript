@@ -8,7 +8,9 @@ on:
       - 'modules/**'
       - 'miniblas/**'
       - 'examples/**'
-      - 'third_party/**' 
+      - 'third_party/**'
+      - 'slate.json'
+      - 'slates/**'
   push:
     branches: [master]
     tags: ["v*"]
@@ -18,7 +20,9 @@ on:
       - 'modules/**'
       - 'miniblas/**'
       - 'examples/**'
-      - 'third_party/**' 
+      - 'third_party/**'
+      - 'slate.json'
+      - 'slates/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -27,7 +31,7 @@ concurrency:
   group: toad-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
-  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.17' }}
+  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.18' }}
   VCPKG_CACHE_VERSION: ${{ vars.VCPKG_CACHE_VERSION }}
   SALTS_BASE_VERSION: ${{ vars.SALTS_BASE_VERSION }}
   CMETA_VERSION: ${{ vars.CMETA_VERSION }}
@@ -49,23 +53,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 cmake/ci/test_github_packages.py
+          python3 slates/scripts/test_github_packages.py
           python3 slates/scripts/test_sync_deps.py
       - id: version
         shell: bash
         run: |
           set -euo pipefail
-          version="$(awk '/^[[:space:]]*VERSION [0-9]/{print $2; exit}' CMakeLists.txt)"
+          version="$(python3 -c 'import json; print(json.load(open("slate.json", encoding="utf-8"))["version"])')"
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           vcpkg_version="$(python3 -c 'import json; print(json.load(open("vcpkg.json", encoding="utf-8"))["version-semver"])')"
           if [[ "$vcpkg_version" != "$version" ]]; then
-            echo "release version mismatch: CMake=$version vcpkg=$vcpkg_version" >&2
-            exit 1
-          fi
-
-          slate_version="$(python3 -c 'import json; print(json.load(open("slate.json", encoding="utf-8"))["version"])')"
-          if [[ "$slate_version" != "$version" ]]; then
-            echo "release version mismatch: CMake=$version slate=$slate_version" >&2
+            echo "release version mismatch: slate=$version vcpkg=$vcpkg_version" >&2
             exit 1
           fi
 
@@ -75,7 +73,7 @@ jobs:
           header_string="$(awk '/^#define TOAD_SCRIPT_VERSION_STRING / {gsub(/"/, "", $3); print $3; exit}' script/include/toad/script.h)"
           header_version="$header_major.$header_minor.$header_patch"
           if [[ "$header_version" != "$version" || "$header_string" != "$version" ]]; then
-            echo "release version mismatch: CMake=$version public-header=$header_version public-header-string=$header_string" >&2
+            echo "release version mismatch: slate=$version public-header=$header_version public-header-string=$header_string" >&2
             exit 1
           fi
 
@@ -185,7 +183,7 @@ jobs:
 
           Push-Location $downloadDir
           try {
-            & cmake -E tar xf $archivePath
+            & tar -xf $archivePath
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           } finally {
             Pop-Location
@@ -259,7 +257,9 @@ jobs:
             ConvertTo-Json -Depth 5 | Set-Content "$prefix/toad-sdk-manifest.json" -Encoding utf8
           New-Item -ItemType Directory -Path "stage/$env:RID", dist -Force | Out-Null
           Copy-Item -Path "$prefix/*" -Destination "stage/$env:RID" -Recurse
-          tar -czf "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.gz" -C stage $env:RID
+          slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.zst" $env:RID
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.gz" $env:RID
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Android ELF load-segment alignment
         if: '!matrix.native'
@@ -281,7 +281,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: toad-sdk-${{ matrix.profile }}
-          path: dist/*.tar.gz
+          path: dist/*.tar.*
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -322,7 +322,7 @@ jobs:
             test -f "package/sdk/$rid/share/Toad/LICENSE"
             test -d "package/sdk/$rid/plugins"
           done
-          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz *.tar.zst > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: toad-release

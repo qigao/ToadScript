@@ -117,22 +117,22 @@ existing credentials and unrelated settings. Supply `GITHUB_TOKEN` in the
 parent environment for shared vcpkg-cache restoration and the read-only NuGet
 binary cache. An active `gh` session can supply it as shown below.
 
-### Build with Slate (recommended)
+### Build with Slate
 
-Use Slate 0.1.17 or later (with `exec` / `envPrepend` / `copy_if_different`),
-Ninja and CMake. External repositories, published SDKs, vcpkg cache, and host
-tools are declared in [slates/ExternalDeps.json](slates/ExternalDeps.json) and
-synced via `slate exec` (defined in [slates/Tools.json](slates/Tools.json),
-without loading build modules or probing compilers) before building, testing,
-and installing with Slate. Slate reads the paths in your `.env` automatically
-(set `TURBOSCRIPT_RE2C_ROOT` to the restored re2c root; keep `pkgconf` on
-`PATH` for vcpkg package resolution).
+Use Slate 0.1.18 or later and Ninja (zero CMake). External repositories,
+published SDKs, vcpkg cache, and host tools are declared in
+[slates/ExternalDeps.json](slates/ExternalDeps.json) and synced via `slate exec`
+(defined in [slates/Tools.json](slates/Tools.json), without loading build
+modules or probing compilers) before building, testing, and installing with
+Slate. Slate reads the paths in your `.env` automatically (set
+`TURBOSCRIPT_RE2C_ROOT` to the restored re2c root; keep `pkgconf` on `PATH` for
+vcpkg package resolution).
 
 In one PowerShell session on Windows:
 
 ```powershell
 $env:GITHUB_TOKEN = gh auth token
-# Sync external repos/SDKs/tools via Slate (or use ./cmake/ci/restore-native-sdks.ps1 -Local to also export into this shell)
+# Sync external repos/SDKs/tools via Slate (or use ./slates/scripts/restore-native-sdks.ps1 -Local to also export into this shell)
 slate exec sync-deps -- --local --rid windows-x64 --profile windows-llvm-mingw-x64
 slate doctor --preset release
 slate build --preset release
@@ -166,72 +166,12 @@ also checks the legacy executable directory, the explicit package root,
 and rejection of the current working directory. DataBind fixture
 generation and native execution tests run on native toolchains.
 
-### Build with CMake (CI / legacy presets)
-
-The local restore wrapper loads only the documented build/dependency fields;
-CMake does not read `.env`. Use Python 3.12+, GitHub CLI, CMake and Ninja.
-
-In one PowerShell session on Windows:
-
-```powershell
-$env:GITHUB_TOKEN = gh auth token
-./cmake/ci/restore-native-sdks.ps1 -Rid windows-x64 -Profile windows-llvm-mingw-x64 -Local
-cmake --fresh --preset native-release-user
-cmake --build --preset native-release-user
-ctest --preset native-release-user --output-on-failure --no-tests=error
-cmake --build --preset install-native-release-user
-```
-
-Run each command only after the preceding command succeeds. The existing
-`native-release-user` preset selects LLVM-MinGW and enables the complete formal
-test graph; `llvm-mingw-x64-release-user` builds Release without tests. For MSVC,
-restore its matching SDK profile and use the existing MSVC presets through
-`WithVs.cmd`, which loads `VSDEVCMD_BAT` in the same process.
-
-The restore wrapper adds the selected SDK runtime directories to this shell's
-PATH. Windows net plugins also stage and install their CMake target runtime DLLs
-beside the plugin: CMeta's restricted explicit-path loader does not search PATH
-for plugin dependencies.
-
-`restore-native-sdks.ps1` calls `restore-native-sdks.py`, which restores exact
-release TARs for Base, CMeta, Utils, CNet and CHttp, uses the shared locked
-vcpkg-cache restore, and restores host tools through their existing package
-contracts. Database integration is currently inactive; TurboDB is excluded
-from SDK restoration and CMake assembly. It exports SDK paths only after the complete restore
-succeeds. Keep these variables in the same shell or pass them to the IDE.
-Dependency roots are versioned under ignored `build/dependencies`; synchronize
-`.env` roots and selectors with the successful restoration result.
-
-For LLVM-MinGW, set `LLVM_MINGW_ROOT` in the local `.env` to the installed
-compiler directory, for example `C:/tools/llvm-mingw`, then run in the same
-PowerShell session:
-
-```powershell
-./cmake/ci/restore-native-sdks.ps1 -Rid windows-x64 -Profile windows-llvm-mingw-x64 -Local
-cmake --preset llvm-mingw-x64-release-user --fresh
-```
-
-The restore command loads the compiler setting and exports the matching
-`qigao-x64-windows-llvm-mingw` SDK/cache paths. Starting CMake from another
-shell requires loading those inputs again. Native and cross builds use the
-restored host `RE2C_ROOT/bin/re2c`, `LEMON_ROOT/bin/lemon` and
-`LEMON_ROOT/share/lemon/lempar.c`; the grammar build depends on these files.
-
-Use `llvm-native-release-user` for Linux Clang/macOS with
-`LLVM_NATIVE_TARGET_TRIPLET` set to the matching published triplet. Linux GCC
-uses `-Profile linux-gcc-x64` and `gcc-release-user`. Windows LLVM-MinGW
-requires its matching SDK profile and the shared compiler setup's toolchain.
-For Android use `-Rid android-arm64-v8a -HostRid linux-x64` and
-`android-arm64-release-user`. Cross builds use the restored host Lemon/re2c;
-Android execution requires a separate device runner. Other advertised compiler
-profiles require matching published SDKs; unsupported asset selections fail.
-
-The release workflow uses the current presets and exact published restore entry
-point for Windows LLVM-MinGW x64, Linux Clang x64, macOS Clang arm64 and Android
-arm64-v8a. Native jobs build and test the complete graph; Android jobs cross-build,
-install and check ELF load-segment alignment. SDK archives and `Toad.Native`
-packages record their producer commit and dependency versions. The Toad release
-series starts at [0.1.0](docs/releases/0.1.0.md).
+The release workflow uses Slate and Ninja directly for Windows LLVM-MinGW x64,
+Linux Clang x64, macOS Clang arm64 and Android arm64-v8a. Native jobs build and
+test the complete graph; Android jobs cross-build, install and check ELF
+load-segment alignment. SDK archives (`.tar.zst` and `.tar.gz`, packed via
+`slate fs pack`) record their producer commit and dependency versions. The Toad
+release series starts at [0.1.0](docs/releases/0.1.0.md).
 
 Base owns `Salts::Core`, native file/process/thread/time/UUID APIs, parsers
 and coroutine execution. CMeta owns `CMeta::CMeta`, `CMeta::CFlow`,

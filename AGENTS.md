@@ -74,26 +74,17 @@
 
 ## 构建与验证
 
-本地开发、测试、安装与导出优先使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`）：
+本地开发、测试、安装与 CI 发布统一使用 **Slate + Ninja**（[slate.json](slate.json) 与各模块 `module.json`，不再使用 CMake）：
 
-- 本地开发、测试、安装与 CI 发布统一使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`，CI 从 `qigao/slates-build` 下载并校验 SHA-256 后执行 `slate doctor / test / build / install`）。
+- 本地开发、测试、安装与 CI 发布统一使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`，CI 从 `qigao/slates-build` 下载并校验 SHA-256 后执行 `slate exec / doctor / test / build / install / fs pack`）。
 - 常用入口：`slate exec sync-deps -- ...`（通过 [slates/Tools.json](slates/Tools.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具；`slate exec --list` 查看全部工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
 - Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LEMON_ROOT`、`LLVM_MINGW_ROOT` 等）。
 - 测试专用及示例 target 在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出干净的 SDK / 运行时产物。
-- 现有 CMake 构建文件暂保留作兼容参考；涉及新增源文件或测试时同步更新对应的 `module.json` 与 `CMakeLists.txt`。
 - 使用 `tinytest` 编写或修改 C/C++ 测试、benchmark 和 Mock。现有脚本测试沿用所属模块的正式测试入口。准确的 preset、target、测试名及 helper 签名以当前 checkout 为准。
-
 - 禁止生成、新增或恢复 install/installer、consumer、installed-consumer、smoke 等独立验证工程；不得通过改名、换目录、放入 CI 或临时分支绕过。验证复用本项目的构建目标和正式测试入口。正常的 install/package 命令及发布流程不属于此禁令。
 - 需要仅用于本次验证的临时改动时，可在单独分支中实现，通过本项目 presets 和测试入口验证；完成后记录命令、结果与限制，删除临时验证改动及该分支，不合入交付分支。若创建了临时 worktree，也一并清理；只清理本任务创建的内容，保留用户已有分支、工作树和未提交改动。长期需要的正式回归测试仍归属现有测试套件。
-- CMake 依赖使用必需查找，生成输入按构建依赖关系显式声明，必需的文件使用非可选 include；工具链、SDK 和环境输入以用户配置及既有依赖入口为事实源，失败处理统一遵守“统一失败策略”。
-- 项目功能开关 `CMakeOptions.cmake` ,模块无条件组装，测试由 `BUILD_TESTS` 控制，Benchmark由`BUILD_BENCHMARK`控制,平台实现按目标 OS 选择；除上述四项外，CMake 文件和 presets 不得新增或恢复模块、测试子集或诊断功能开关。
-- 使用preset编译时，`CMakeUserPresets.json` 中的相关变量可通过.env来指定
-- 目标设计复用 `cmake/CmakeUtils.cmake`，源码按所属目录使用 `file(GLOB ... CONFIGURE_DEPENDS)` 或现有 `cmake_add_source` 收集并设置 `source_group`；平台互斥源码和生成源码由调用方明确归属。
-- 测试源码、数据、fixture、Mock、支持文件和 CMake 注册归对应模块的 `tests/`（已有 `test/` 目录沿用）；模块通过 `BUILD_TESTS` 添加自己的测试目录。不得把模块测试搬到根 `tests/`，也不得由根目录或跨模块聚合文件集中注册。跨模块集成测试归被验证能力的 owner 模块，共享 fixture 保持单一归属。
+- 测试源码、数据、fixture、Mock、支持文件和 `module.json` 注册归对应模块的 `tests/`（已有 `test/` 目录沿用）。不得把模块测试搬到根 `tests/`，也不得由根目录或跨模块聚合文件集中注册。跨模块集成测试归被验证能力的 owner 模块，共享 fixture 保持单一归属。
 - 复用正式测试覆盖行为、ownership、ABI、状态和失败路径；先最小相关测试，再相邻回归，按风险决定是否扩大。
-- CI 的 configure 决定完整 build graph；`cmake --build` 构建该 graph，不在 workflow 中用 `--target` 或点名 target 缩减范围。
-- CI 的测试和 benchmark 统一通过 CTest 执行，不直接运行 CMake 生成的 executable；用 CTest 名称、标签和过滤器选择执行范围，Debug/Release 和 sanitizer 由现有 presets 选择，不为此新增功能开关。
-- 不用 CMake 读取源码/workflow 后以 `string(FIND)` 或 marker 证明行为正确；C/C++ 运行时行为由正式可执行测试验证，构建规则通过实际 configure/build 及正式测试入口验证。
 - 纯文档任务核对规则、引用、技能名称、事实源和 diff，不为满足流程而修改代码、运行无关构建或新增验证工程。
 
 ## 交流与审查

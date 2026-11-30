@@ -62,7 +62,7 @@
       "github": "qigao/salts-base",
       "versionEnv": "SALTS_BASE_VERSION",
       "rootEnv": "SALTS_BASE_ROOT",
-      "requiredFile": "lib/cmake/SaltsBase/SaltsBaseConfig.cmake",
+      "requiredFile": "include/core/zstd.h",
       "manifestPolicy": "salts-base",
       "pathBin": true
     },
@@ -71,7 +71,7 @@
       "github": "qigao/cmeta",
       "versionEnv": "CMETA_VERSION",
       "rootEnv": "CMETA_ROOT",
-      "requiredFile": "lib/cmake/CMeta/CMetaConfig.cmake",
+      "requiredFile": "include/cstl.h",
       "manifestPolicy": "cmeta",
       "pathBin": false
     },
@@ -80,7 +80,7 @@
       "github": "qigao/salts-utils",
       "versionEnv": "SALTS_UTILS_VERSION",
       "rootEnv": "SALTS_UTILS_ROOT",
-      "requiredFile": "lib/cmake/SaltsUtils/SaltsUtilsConfig.cmake",
+      "requiredFile": "include/data_bind_binary_reader.h",
       "manifestPolicy": "none",
       "pathBin": true
     },
@@ -89,7 +89,7 @@
       "github": "qigao/salts-cnet",
       "versionEnv": "SALTS_CORE_VERSION",
       "rootEnv": "SALTSCORE_ROOT",
-      "requiredFile": "lib/cmake/SaltsCNet/SaltsCNetConfig.cmake",
+      "requiredFile": "include/cnet/cnet.h",
       "manifestPolicy": "none",
       "profileMap": {
         "windows-llvm-mingw-x64": "windows-x64",
@@ -104,14 +104,14 @@
       "github": "qigao/chttp",
       "versionEnv": "CHTTP_VERSION",
       "rootEnv": "CHTTP_ROOT",
-      "requiredFile": "lib/cmake/Chttp/ChttpConfig.cmake",
+      "requiredFile": "include/chttp_app/app.h",
       "manifestPolicy": "chttp",
       "pathBin": true
     }
   ],
   "vcpkgCache": {
     "repo": "vcpkg-cache",
-    "descriptor": "cmake/dependencies/vcpkg-cache.json",
+    "descriptor": "slates/dependencies/vcpkg-cache.json",
     "payload": "vcpkg_installed",
     "requiredFileTemplate": "{triplet}/include/zstd.h",
     "rootEnv": "VCPKG_INSTALLED_DIR"

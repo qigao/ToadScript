@@ -1250,10 +1250,9 @@
       ],
       "test": {
         "name": "test_ts_plugin_loader",
-        "tool": "cmake",
+        "tool": "python",
         "args": [
-          "-P",
-          "$moduledir/PluginLoaderLayout.cmake",
+          "$moduledir/PluginLoaderLayout.py",
           "$builddir/script/plugin-loader-layout",
           "$target",
           "${artifact:loader_legacy}",

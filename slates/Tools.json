@@ -1,9 +1,5 @@
 {
   "tools": {
-    "cmake": {
-      "program": "cmake",
-      "description": "Run CMake"
-    },
     "python": {
       "program": "python3",
       "description": "Python 3 interpreter",
@@ -115,7 +111,7 @@
       "steps": [
         {
           "tool": "python",
-          "args": ["$root/cmake/ci/test_github_packages.py"]
+          "args": ["$root/slates/scripts/test_github_packages.py"]
         },
         {
           "tool": "test-sync-deps"
