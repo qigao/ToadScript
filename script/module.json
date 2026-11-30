@@ -99,6 +99,17 @@
         },
         {
           "when": {
+            "os": "linux"
+          },
+          "public": {
+            "linkFlags": [
+              "-Wl,-rpath-link,${envPath:SALTS_BASE_ROOT}/lib",
+              "-Wl,-rpath-link,${envPath:SALTS_UTILS_ROOT}/lib"
+            ]
+          }
+        },
+        {
+          "when": {
             "os": ["linux", "android"]
           },
           "sources": {

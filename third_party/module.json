@@ -37,6 +37,11 @@
           "public": {
             "libs": ["${envPath:SALTS_BASE_ROOT}/lib/libsalts.so"],
             "requiredIncludeDirs": ["${envPath:SALTS_BASE_ROOT}/include"]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
           },
           "runtimeBins": ["${envPath:SALTS_BASE_ROOT}/lib/libsalts.so"]
         },
@@ -369,6 +374,11 @@
           "public": {
             "libs": ["${envPath:SALTS_UTILS_ROOT}/lib/libdata_bind.so"],
             "requiredIncludeDirs": ["${envPath:SALTS_UTILS_ROOT}/include"]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
           },
           "runtimeBins": ["${envPath:SALTS_UTILS_ROOT}/lib/libdata_bind.so"]
         },
@@ -419,6 +429,11 @@
           "public": {
             "libs": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.so"],
             "requiredIncludeDirs": ["${envPath:SALTSCORE_ROOT}/include"]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
           },
           "runtimeBins": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.so"]
         },
@@ -469,6 +484,11 @@
           "public": {
             "libs": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.so"],
             "requiredIncludeDirs": ["${envPath:CHTTP_ROOT}/include"]
+          }
+        },
+        {
+          "when": {
+            "os": "linux"
           },
           "runtimeBins": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.so"]
         },
