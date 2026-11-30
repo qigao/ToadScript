@@ -119,7 +119,7 @@ binary cache. An active `gh` session can supply it as shown below.
 
 ### Build with Slate
 
-Use Slate 0.1.18 or later and Ninja (zero CMake). External repositories,
+Use Slate 0.1.19 or later and Ninja (zero CMake). External repositories,
 published SDKs, vcpkg cache, and host tools are declared in
 [slates/ExternalDeps.json](slates/ExternalDeps.json) and synced via `slate exec`
 (defined in [slates/Tools.json](slates/Tools.json), without loading build
@@ -169,7 +169,7 @@ generation and native execution tests run on native toolchains.
 The release workflow uses Slate and Ninja directly for Windows LLVM-MinGW x64,
 Linux Clang x64, macOS Clang arm64 and Android arm64-v8a. Native jobs build and
 test the complete graph; Android jobs cross-build, install and check ELF
-load-segment alignment. SDK archives (`.tar.zst` and `.tar.gz`, packed via
+load-segment alignment. SDK archives (`.tar.gz`, packed via
 `slate fs pack`) record their producer commit and dependency versions. The Toad
 release series starts at [0.1.0](docs/releases/0.1.0.md).
 

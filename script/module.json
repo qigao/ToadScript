@@ -77,19 +77,22 @@
           "preTasks": [
             {
               "name": "toad_exports",
-              "tool": "cmake",
-              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/cmake/ToadExports.cmake"],
+              "tool": "python",
+              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/slates/scripts/generate_exports.py"],
               "outputs": [
                 "$builddir/script/toad-exported-symbols.txt",
                 "$builddir/script/toad_exports_revision.c"
               ],
               "args": [
-                "-DSYMBOLS=$moduledir/exports/public-symbols.txt",
-                "-DFORMAT=macho",
-                "-DOUTPUT=$builddir/script/toad-exported-symbols.txt",
-                "-DREVISION=$builddir/script/toad_exports_revision.c",
-                "-P",
-                "$root/cmake/ToadExports.cmake"
+                "$root/slates/scripts/generate_exports.py",
+                "--symbols",
+                "$moduledir/exports/public-symbols.txt",
+                "--format",
+                "macho",
+                "--output",
+                "$builddir/script/toad-exported-symbols.txt",
+                "--revision",
+                "$builddir/script/toad_exports_revision.c"
               ]
             }
           ],
@@ -118,16 +121,19 @@
           "preTasks": [
             {
               "name": "toad_exports",
-              "tool": "cmake",
-              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/cmake/ToadExports.cmake"],
+              "tool": "python",
+              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/slates/scripts/generate_exports.py"],
               "outputs": ["$builddir/script/toad-version-script.map", "$builddir/script/toad_exports_revision.c"],
               "args": [
-                "-DSYMBOLS=$moduledir/exports/public-symbols.txt",
-                "-DFORMAT=elf",
-                "-DOUTPUT=$builddir/script/toad-version-script.map",
-                "-DREVISION=$builddir/script/toad_exports_revision.c",
-                "-P",
-                "$root/cmake/ToadExports.cmake"
+                "$root/slates/scripts/generate_exports.py",
+                "--symbols",
+                "$moduledir/exports/public-symbols.txt",
+                "--format",
+                "elf",
+                "--output",
+                "$builddir/script/toad-version-script.map",
+                "--revision",
+                "$builddir/script/toad_exports_revision.c"
               ]
             }
           ],

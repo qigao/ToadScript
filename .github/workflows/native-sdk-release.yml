@@ -31,7 +31,7 @@ concurrency:
   group: toad-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
-  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.18' }}
+  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.19' }}
   VCPKG_CACHE_VERSION: ${{ vars.VCPKG_CACHE_VERSION }}
   SALTS_BASE_VERSION: ${{ vars.SALTS_BASE_VERSION }}
   CMETA_VERSION: ${{ vars.CMETA_VERSION }}
@@ -257,8 +257,6 @@ jobs:
             ConvertTo-Json -Depth 5 | Set-Content "$prefix/toad-sdk-manifest.json" -Encoding utf8
           New-Item -ItemType Directory -Path "stage/$env:RID", dist -Force | Out-Null
           Copy-Item -Path "$prefix/*" -Destination "stage/$env:RID" -Recurse
-          slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.zst" $env:RID
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.gz" $env:RID
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify Android ELF load-segment alignment
@@ -281,7 +279,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: toad-sdk-${{ matrix.profile }}
-          path: dist/*.tar.*
+          path: dist/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: always()
@@ -322,7 +320,7 @@ jobs:
             test -f "package/sdk/$rid/share/Toad/LICENSE"
             test -d "package/sdk/$rid/plugins"
           done
-          (cd dist && sha256sum *.tar.gz *.tar.zst > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: toad-release

@@ -62,7 +62,7 @@
       "github": "qigao/salts-base",
       "versionEnv": "SALTS_BASE_VERSION",
       "rootEnv": "SALTS_BASE_ROOT",
-      "requiredFile": "include/core/zstd.h",
+      "requiredFile": "include/core/platform.h",
       "manifestPolicy": "salts-base",
       "pathBin": true
     },
