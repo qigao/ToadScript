@@ -181,8 +181,8 @@ var x = 10;
 let y = [1, 2, 3];
 const PI = 3.14159;
 
-x += 5;   // compound assignment
-y[0] = 4; // vector element update
+x += 5;      // compound assignment (variables and simple member targets such as obj.x / this.x)
+obj.x += 1;  // member compound assignment
 ```
 
 ### Destructuring Assignment
@@ -289,8 +289,9 @@ var log_prefix = (msg) => "[INFO] " + msg;
 var cube = (x) => x * x * x;
 var data = () => map{id: 1};
 
-// Immediately invoked arrow function
-( (x) => print(x) )(100);
+// Calling a bound arrow function
+var emit = (x) => print(x);
+emit(100);
 ```
 
 ### Default Arguments

@@ -43,9 +43,10 @@ TOAD_C_API void toad_env_add_module(toad_env_t *env,
 
 CMETA_INTERFACE(toad_plugin_module, TOAD_PLUGIN_MODULE_METHODS);
 
-/* Value-returning scalar authoring convenience. CMeta remains the signature,
- * carrier, result-ownership and exact-invoke fact source. Void/advanced native
- * contracts can use the canonical CMeta declarations directly. */
+/* C11 value-returning scalar authoring convenience (uses C11 _Generic via
+ * CMETA_FUNCTION_RETURN_TYPEOF). C++17 and void/advanced native contracts
+ * should use FunctionInvokeDeclAsAbiResult / Function0InvokeDeclAsAbiResult
+ * with explicit descriptor and ABI carrier arguments. */
 #define TOAD_PLUGIN_FUNCTION(type, name, ...) \
     FunctionInvokeDeclAsAbiResult(value, type, CMETA_FUNCTION_RETURN_TYPEOF(type), \
         CMETA_FUNCTION_RETURN_ABI(type), CMETA_RESULT_VALUE, name, __VA_ARGS__)

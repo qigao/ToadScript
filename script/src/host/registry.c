@@ -2,7 +2,6 @@
 
 #include "../internal.h"
 #include <toad/engine.h>
-#include "../../../engine/src/runtime_internal.h"
 #include "core/vstr.h"
 #include <cstl.h>
 
@@ -193,6 +192,8 @@ toad_script_status_t toad_script_context_register_host_function(
   ts_host_function_entry_t entry = {0};
   toad_script_status_t status = ts_host_registry_begin_api(ctx, result);
   if (status != TOAD_SCRIPT_STATUS_OK) return status;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire))
+    return ts_host_registry_fail(result, TOAD_SCRIPT_STATUS_INVALID_STATE, "context is closing");
   if (ctx->active_host_modules != 0)
     return ts_host_registry_fail(result, TOAD_SCRIPT_STATUS_INVALID_STATE,
                                  "host registry is frozen while modules are active");
@@ -233,6 +234,8 @@ toad_script_status_t toad_script_context_unregister_host_function(toad_script_ct
   size_t slot;
   toad_script_status_t status = ts_host_registry_begin_api(ctx, result);
   if (status != TOAD_SCRIPT_STATUS_OK) return status;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire))
+    return ts_host_registry_fail(result, TOAD_SCRIPT_STATUS_INVALID_STATE, "context is closing");
   if (ctx->active_host_modules != 0)
     return ts_host_registry_fail(result, TOAD_SCRIPT_STATUS_INVALID_STATE,
                                  "host registry is frozen while modules are active");

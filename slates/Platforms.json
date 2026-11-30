@@ -174,7 +174,7 @@
       "hostArch": "x64",
       "cc": "clang",
       "cxx": "clang++",
-      "ar": "ar",
+      "ar": "llvm-ar",
       "ld": "clang++"
     },
     "ndk-x64": {
@@ -211,7 +211,7 @@
       "hostArch": "arm64",
       "cc": "clang",
       "cxx": "clang++",
-      "ar": "ar",
+      "ar": "llvm-ar",
       "ld": "clang++"
     },
     "ndk-arm64": {

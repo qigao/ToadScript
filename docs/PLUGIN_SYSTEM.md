@@ -127,8 +127,12 @@ FunctionDesc + FunctionAbi + exact invoke adapter
 
 The Toad dispatch row is only a cached language binding.
 
-The following producer works in C11 and C++17. It needs no handwritten invoke
-thunk, mutable export array, once initializer, manifest or query function:
+The following producer works in C11 without a handwritten invoke thunk, mutable
+export array, once initializer, manifest or query function. For C++17 (where
+C11 `_Generic` type deduction is unavailable on MSVC), use
+`FunctionInvokeDeclAsAbiResult` / `Function0InvokeDeclAsAbiResult` with explicit
+CMeta type descriptors and ABI carriers as shown in
+[examples/native_modules/maintenance.cpp](../examples/native_modules/maintenance.cpp):
 
 ```c
 #include <toad/plugin.h>

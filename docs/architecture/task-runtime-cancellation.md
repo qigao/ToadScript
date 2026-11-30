@@ -1,4 +1,10 @@
-# Task runtime 与协作式取消
+# Task runtime 与协作式取消（历史归档）
+
+> [!WARNING]
+> 本文档记录的是早期基于 CoroNet event loop 与 cancellation source/token 的设计方案，
+> **已被当前单分片 Salts `coro_executor` 架构取代**。现行权威设计事实源见
+> [toad-executor-runtime.md](toad-executor-runtime.md)；下文仅作历史背景保留，
+> 不代表当前公开 API 或运行时行为。
 
 ## 背景
 

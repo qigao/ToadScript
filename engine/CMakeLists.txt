@@ -108,12 +108,13 @@ target_link_libraries(
   PUBLIC Toad::Syntax Salts::Core Salts::DataBind Salts::DateTimeParser CMeta::CMeta CMeta::PluginABI
   PRIVATE CMeta::CSTL Salts::Mustache miniblas_linalg)
 
-# Enable AVX/AVX2 for SIMD optimizations
-if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$")
+# Enable AVX2/FMA only for the SIMD helper translation unit on 64-bit x86 so
+# general engine code remains portable across x86_64 baselines.
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
   if(MSVC)
-    target_compile_options(${TARGET_NAME} PRIVATE /arch:AVX2)
+    set_source_files_properties(src/simd_helpers.c PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
   else()
-    target_compile_options(${TARGET_NAME} PRIVATE -mavx2 -mfma)
+    set_source_files_properties(src/simd_helpers.c PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma")
   endif()
 endif()
 if(UNIX)

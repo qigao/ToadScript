@@ -83,6 +83,7 @@ MIR_reg_t ts_emit_value_expr_assign(ts_mir_compiler_t *c, const char *target_nam
                                     MIR_new_reg_op(c->ctx, c->ctx_reg),
                                     MIR_new_uint_op(c->ctx, (uint64_t)(uintptr_t)target_name),
                                     MIR_new_uint_op(c->ctx, (uint64_t)(uintptr_t)expr_node)));
+  ts_emit_reload_from_env(c);
   MIR_append_insn(c->ctx, c->func,
                   MIR_new_insn(c->ctx, MIR_DMOV, MIR_new_reg_op(c->ctx, target),
                                MIR_new_reg_op(c->ctx, res)));

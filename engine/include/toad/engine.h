@@ -79,6 +79,21 @@ TOAD_C_API void toad_env_release(toad_env_t *env);
  */
 TOAD_C_API void toad_env_sweep_closures(toad_env_t *root);
 /**
+ * Return retained bytes for one value (including owned map/list containers
+ * and nested children) with cycle protection. Returns SIZE_MAX on overflow.
+ */
+TOAD_C_API size_t toad_value_retained_bytes(const toad_value_t *value);
+/**
+ * Return retained bytes for one environment (arena + live map/list containers).
+ * Returns SIZE_MAX on overflow.
+ */
+TOAD_C_API size_t toad_env_retained_bytes(const toad_env_t *env);
+/**
+ * Return retained bytes across @p root's closure snapshot chain under the
+ * closure-chain lock. Returns SIZE_MAX on overflow.
+ */
+TOAD_C_API size_t toad_env_closure_chain_bytes(const toad_env_t *root);
+/**
  * Store a value in an environment owner domain. Borrowed and cross-domain
  * values are copied. An owned mem_buffer payload already belonging to this
  * environment may be adopted; callers must then treat the argument as moved.
@@ -94,6 +109,29 @@ TOAD_C_API int toad_env_has(toad_env_t *env, const char *name);
 TOAD_C_API void toad_env_register_func(toad_env_t *env, const char *name, toad_native_fn fn,
                                         void *user_data);
 TOAD_C_API int toad_env_has_func(toad_env_t *env, const char *name);
+
+typedef enum toad_registration_status_e {
+  TOAD_REGISTRATION_OK = 0,
+  TOAD_REGISTRATION_INVALID_ARGUMENT = 1,
+  TOAD_REGISTRATION_CONFLICT = 2,
+  TOAD_REGISTRATION_OUT_OF_MEMORY = 3,
+} toad_registration_status_t;
+
+typedef struct toad_native_registration_s {
+  const char *name;
+  toad_native_fn fn;
+  void *user_data;
+  toad_native_flags_t flags;
+} toad_native_registration_t;
+
+typedef int (*toad_registration_fault_fn)(size_t allocation_index, void *user_data);
+
+TOAD_C_API toad_registration_status_t toad_env_register_funcs_checked(
+    toad_env_t *env, const toad_native_registration_t *registrations,
+    size_t registration_count);
+TOAD_C_API toad_registration_status_t toad_env_register_funcs_checked_with_fault(
+    toad_env_t *env, const toad_native_registration_t *registrations,
+    size_t registration_count, toad_registration_fault_fn should_fail, void *fault_user_data);
 TOAD_C_API void toad_env_set_constant(toad_env_t *env, const char *name, toad_value_t value);
 TOAD_C_API void toad_env_add_module(toad_env_t *env, const toad_module_t *mod);
 

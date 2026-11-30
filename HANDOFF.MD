@@ -12,6 +12,16 @@
   刻度内，导致计算正确仍退出。计时改用 Salts 的 `hrtime()`，
   保留数据校验和迭代次数。该数值现在表示单调时钟的经过时间。
   Slate 将基准放在独立 preset，对应 CMake 的 BUILD_BENCHMARK 开关。
+- 示例目标（`examples/native_modules` 中的 `example_*`）与测试专用静态库（`toad_script_lib`、`toad_net_plugin_lib`）在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出正式 SDK / 运行时产物而不带入示例与测试静态库，同时 `slate test --preset tests` 仍完整运行全部 63 项测试。
+
+## 2026-11-30：CI chttp 404 修复与 Slate 外部依赖同步工具子项目
+
+- **触发条件**：GitHub Actions 运行 `45101290419` 在全部 4 个平台失败于 `restore-native-sdks.py:139`：`gh api repos/qigao/chttp/actions/runs/43581831745` 返回 HTTP 404。
+- **原因**：`chttp 0.1.0` 恢复逻辑查询了跨仓库的实时 GitHub Actions run ID，该历史运行记录已被清理/失效；而同脚本中的 `salts-base`/`cmeta` 仅校对 Release manifest 与 GitHub Release 资产的 `sizeBytes` + `sha256` 摘要，不依赖易失的 Actions run API。
+- **Slate 工具子项目约束**：
+  1. Slate `add_module()` 会立即校验所有已加载模块的 `requiredIncludeDirs`，因此根 `slate.json` 在 SDK 尚未同步前无法执行同步目标；采用独立子项目 `slates/slate.json`（`--root slates`，`buildDir: "../build/slate-tools"`）可避开 `third_party` 依赖且满足 `preset.c` 的 `include` 目录边界检查，零重复复用 `slates/Platforms.json` 与 `slates/Tools.json`。
+  2. Slate 中同名的 `module` 目标优先级高于 `tools.<name>`，若 `header_only` 目标与工具同名会报 `test tool ... must be a host-runnable executable`；因此工具命名为 `deps-sync`，目标命名为 `sync-deps`、`sync-repos`、`verify-deps`、`test-sync-deps`。
+- **解决与验证**：新增声明式清单 `slates/ExternalDeps.json` 与 `slates/scripts/sync_deps.py`（移除失效的 `chttp` `/actions/runs/{id}` 查询，保留 schema/repo/version/commit-source/asset/sizeBytes/SHA-256 及依赖集合校验），由 `cmake/ci/restore-native-sdks.{py,ps1}` 委托调用并接入 `.github/workflows/native-sdk-release.yml`。已验证：`test_sync_deps.py` 8/8、`test_github_packages.py` 7/7、实时 `qigao/chttp v0.1.0` 全 4 平台 manifest 校验、`slate doctor/test --root slates`、`actionlint` 0 错误及根项目 `slate test --preset tests`。
 
 ## 2026-11-14：按用户授权重启 Toad 0.1.0 发布系列
 

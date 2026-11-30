@@ -1667,65 +1667,99 @@ static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_val
 
     if (!node->data.member_call.object || !node->data.member_call.method) return 0;
 
-    if (node->data.member_call.object->type != TOAD_NODE_VARIABLE) {
-      *out = toad_eval(node, env);
-      return !env->aborted && env->flow != toad_FLOW_THROW;
+    if (node->data.member_call.object->type == TOAD_NODE_THIS) {
+      *out = toad_member_call_checked_value_nodes("this", node->data.member_call.method,
+                                                  node->data.member_call.object, node, env);
+      return !env->aborted;
+    }
+
+    /* Check multi-segment qualified function names (e.g. a.b() or A.B.C())
+     * before evaluating receiver as a runtime value. */
+    {
+      const char *parts[16];
+      size_t part_count = 0;
+      const toad_node_t *cur = node->data.member_call.object;
+      int is_qualified = 1;
+      while (cur && cur->type == TOAD_NODE_MEMBER_ACCESS) {
+        if (!cur->data.member_access.member || part_count >= 15) {
+          is_qualified = 0;
+          break;
+        }
+        parts[part_count++] = cur->data.member_access.member;
+        cur = cur->data.member_access.object;
+      }
+      if (is_qualified && cur && cur->type == TOAD_NODE_VARIABLE && cur->data.variable.name) {
+        char full_name[256];
+        size_t pos = 0;
+        int ok = 1;
+        int written = snprintf(full_name, sizeof(full_name), "%s", cur->data.variable.name);
+        if (written < 0 || (size_t)written >= sizeof(full_name)) ok = 0;
+        else pos = (size_t)written;
+        for (size_t i = part_count; ok && i > 0; --i) {
+          written = snprintf(full_name + pos, sizeof(full_name) - pos, ".%s", parts[i - 1]);
+          if (written < 0 || (size_t)written >= sizeof(full_name) - pos) ok = 0;
+          else pos += (size_t)written;
+        }
+        if (ok) {
+          written = snprintf(full_name + pos, sizeof(full_name) - pos, ".%s",
+                             node->data.member_call.method);
+          if (written < 0 || (size_t)written >= sizeof(full_name) - pos) ok = 0;
+        }
+        if (ok && (ts_env_has_func(env, full_name) || toad_find_builtin(full_name, env) ||
+                   ts_resolves_core_compat_func(full_name))) {
+          args = ts_mir_runtime_call_value_args(node, env, &argc);
+          if (!args && node->data.member_call.arg_count > 0) return 0;
+          *out = toad_call_internal(full_name, argc, args, env);
+          ts_mir_runtime_value_args_free(args, argc);
+          return !env->aborted;
+        }
+      }
     }
 
     if (node->data.member_call.object->type == TOAD_NODE_VARIABLE &&
         node->data.member_call.object->data.variable.name) {
-      char full_name[256];
-      snprintf(full_name, sizeof(full_name), "%s.%s",
-               node->data.member_call.object->data.variable.name, node->data.member_call.method);
-      if (ts_env_has_func(env, full_name) || toad_find_builtin(full_name, env) ||
-          ts_resolves_core_compat_func(full_name)) {
-        args = ts_mir_runtime_call_value_args(node, env, &argc);
-        if (!args && node->data.member_call.arg_count > 0) return 0;
-        *out = toad_call_internal(full_name, argc, args, env);
-        ts_mir_runtime_value_args_free(args, argc);
-        return !env->aborted;
-      }
-
       *out = toad_member_call_checked_value_nodes(
           node->data.member_call.object->data.variable.name, node->data.member_call.method,
           node->data.member_call.object, node, env);
-      if (!env->aborted) return 1;
+      return !env->aborted;
     }
 
     if (!ts_mir_runtime_value_arg(node->data.member_call.object, env, &object)) {
-      *out = toad_eval(node, env);
-      return !env->aborted && env->flow != toad_FLOW_THROW;
+      return 0;
     }
     if (strcmp(node->data.member_call.method, "length") == 0 &&
         node->data.member_call.arg_count == 0) {
+      int matched = 1;
       if (object.type == TOAD_VAL_LIST || object.type == TOAD_VAL_SET) {
         *out = toad_val_num((double)object.data.list.count);
-        return 1;
-      }
-      if (object.type == TOAD_VAL_VECTOR) {
+      } else if (object.type == TOAD_VAL_VECTOR) {
         *out = toad_val_num((double)object.data.vector.size);
-        return 1;
-      }
-      if (object.type == TOAD_VAL_STRING) {
+      } else if (object.type == TOAD_VAL_STRING) {
         *out = toad_val_num((double)object.data.string.len);
-        return 1;
-      }
-      if (object.type == TOAD_VAL_BYTES) {
+      } else if (object.type == TOAD_VAL_BYTES) {
         *out = toad_val_num((double)object.data.bytes.len);
+      } else {
+        matched = 0;
+      }
+      if (matched) {
+        cmeta_data_value_destroy(toad_value_cmeta_data(), &object);
         return 1;
       }
     }
-    if (object.type == TOAD_VAL_INSTANCE || object.type == TOAD_VAL_CLASS ||
-        toad_value_is_object_like(&object) || object.type == TOAD_VAL_LIST ||
-        object.type == TOAD_VAL_SET || object.type == TOAD_VAL_VECTOR ||
-        object.type == TOAD_VAL_STRING || object.type == TOAD_VAL_BYTES) {
-      const char *temp_name = "__ts_mir_value_receiver";
-      toad_env_set(env, temp_name, object);
-      *out = toad_member_call_checked_value_nodes(temp_name, node->data.member_call.method,
-                                                    node->data.member_call.object, node, env);
-      return !env->aborted;
+
+    args = ts_mir_runtime_call_value_args(node, env, &argc);
+    if (!args && node->data.member_call.arg_count > 0) {
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &object);
+      return 0;
     }
-    return 0;
+    {
+      const char *temp_name = "__ts_mir_value_receiver";
+      toad_env_set_local(env, temp_name, object);
+      *out = toad_member_call_checked_values(temp_name, node->data.member_call.method,
+                                             node->data.member_call.object, argc, args, env);
+    }
+    ts_mir_runtime_value_args_free(args, argc);
+    return !env->aborted;
   }
 
   case TOAD_NODE_VECTOR: {
@@ -1850,47 +1884,67 @@ static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_val
   }
 
   case TOAD_NODE_INDEX: {
-    toad_value_t array;
-    toad_value_t index;
+    toad_value_t array = {0};
+    toad_value_t index = {0};
     int64_t idx = 0;
+    int ok = 0;
 
-    if (!ts_mir_runtime_value_arg(node->data.index_access.array, env, &array) ||
-        !ts_mir_runtime_value_arg(node->data.index_access.index, env, &index)) {
-      *out = toad_eval(node, env);
-      return !env->aborted && env->flow != toad_FLOW_THROW;
+    if (!ts_mir_runtime_value_arg(node->data.index_access.array, env, &array)) return 0;
+    if (!ts_mir_runtime_value_arg(node->data.index_access.index, env, &index)) {
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &array);
+      return 0;
     }
 
     if (index.type == TOAD_VAL_STRING && toad_value_is_object_like(&array)) {
-      *out = toad_map_get(&array, index.data.string.data);
-      return 1;
+      toad_value_t found = toad_map_get(&array, index.data.string.data);
+      ok = toad_value_copy_to_env(found, env, out) == 0;
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &index);
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &array);
+      return ok;
     }
 
-    idx = (int64_t)ts_mir_numeric_value(index);
+    if (index.type != TOAD_VAL_NUMBER && index.type != TOAD_VAL_INTEGER) {
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &index);
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &array);
+      snprintf(env->error_msg, sizeof(env->error_msg), "Invalid index type");
+      env->aborted = 1;
+      return 0;
+    }
+
+    idx = (index.type == TOAD_VAL_INTEGER) ? index.data.integer : (int64_t)index.data.number;
     if (idx < 0) {
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &index);
+      cmeta_data_value_destroy(toad_value_cmeta_data(), &array);
       *out = toad_val_num(0.0);
       return 1;
     }
     if (array.type == TOAD_VAL_VECTOR) {
       *out = (size_t)idx < array.data.vector.size ? toad_val_num(array.data.vector.data[idx])
                                                   : toad_val_num(0.0);
-      return 1;
-    }
-    if (array.type == TOAD_VAL_LIST) {
-      *out = toad_list_get(&array, (size_t)idx);
-      return 1;
-    }
-    if (array.type == TOAD_VAL_SET) {
-      *out = toad_list_get(&array, (size_t)idx);
-      return 1;
-    }
-    if (array.type == TOAD_VAL_BYTES) {
+      ok = 1;
+    } else if (array.type == TOAD_VAL_LIST || array.type == TOAD_VAL_SET) {
+      toad_value_t elem = toad_list_get(&array, (size_t)idx);
+      ok = toad_value_copy_to_env(elem, env, out) == 0;
+    } else if (array.type == TOAD_VAL_TYPED_ARRAY) {
+      if ((size_t)idx < array.data.typed_array.count) {
+        *out = toad_typed_array_get_value(array, (size_t)idx);
+        ok = 1;
+      } else {
+        snprintf(env->error_msg, sizeof(env->error_msg), "Typed array index out of bounds");
+        env->aborted = 1;
+      }
+    } else if (array.type == TOAD_VAL_BYTES) {
       *out = (size_t)idx < array.data.bytes.len
                  ? toad_val_int((unsigned char)array.data.bytes.data[idx])
                  : toad_val_num(0.0);
-      return 1;
+      ok = 1;
+    } else {
+      snprintf(env->error_msg, sizeof(env->error_msg), "Invalid indexing operation");
+      env->aborted = 1;
     }
-    *out = toad_eval(node, env);
-    return !env->aborted;
+    cmeta_data_value_destroy(toad_value_cmeta_data(), &index);
+    cmeta_data_value_destroy(toad_value_cmeta_data(), &array);
+    return ok;
   }
 
   case TOAD_NODE_SLICE: {
@@ -1976,6 +2030,11 @@ static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_val
     const char *member = node->data.member_access.member;
     if (!member || !ts_mir_runtime_value_arg(node->data.member_access.object, env, &object)) {
       return 0;
+    }
+    if (node->data.member_access.optional && object.type == TOAD_VAL_NULL) {
+      toad_value_t null_val = {.type = TOAD_VAL_NULL};
+      *out = null_val;
+      return 1;
     }
     if (strcmp(member, "length") == 0) {
       if (object.type == TOAD_VAL_LIST || object.type == TOAD_VAL_SET) {

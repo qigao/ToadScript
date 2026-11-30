@@ -382,7 +382,8 @@ static int ts_oop_inline_expr_supported(ts_mir_compiler_t *c, const char *class_
     return ts_inline_param_index(params, param_count, node->data.variable.name, NULL);
 
   case TOAD_NODE_MEMBER_ACCESS:
-    return node->data.member_access.object &&
+    return !node->data.member_access.optional &&
+           node->data.member_access.object &&
            node->data.member_access.object->type == TOAD_NODE_THIS &&
            node->data.member_access.member != NULL;
 

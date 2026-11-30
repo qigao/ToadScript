@@ -4,7 +4,8 @@ param(
   [string]$Rid,
   [string]$HostRid,
   [string]$Profile,
-  [switch]$Local
+  [switch]$Local,
+  [switch]$Clone
 )
 
 $ErrorActionPreference = 'Stop'
@@ -28,17 +29,23 @@ if ($Local) {
   throw 'GITHUB_ENV and GITHUB_PATH are required in CI'
 }
 
-$arguments = @((Join-Path $PSScriptRoot 'restore-native-sdks.py'), '--rid', $Rid)
-if ($HostRid) { $arguments += @('--host-rid', $HostRid) }
-if ($Profile) { $arguments += @('--profile', $Profile) }
-$restoredJson = & python @arguments
+$slateArgs = @('test', '--root', (Join-Path $repositoryRoot 'slates'), '--target', 'sync-deps')
+if ($Profile -eq 'windows-msvc-x64' -or ($Rid -eq 'windows-x64' -and -not $Profile)) {
+  $slateArgs += @('--preset', 'tools-msvc')
+}
+$slateArgs += @('--', '--rid', $Rid)
+if ($HostRid) { $slateArgs += @('--host-rid', $HostRid) }
+if ($Profile) { $slateArgs += @('--profile', $Profile) }
+if ($Clone) { $slateArgs += '--clone' }
+if (-not $Local) { $slateArgs += '--github-env' }
+
+& slate @slateArgs
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-$restored = ($restoredJson -join [Environment]::NewLine) | ConvertFrom-Json -AsHashtable
+
+$envFile = Join-Path $repositoryRoot 'build/native-sdk-environment.json'
+$restored = Get-Content -LiteralPath $envFile -Raw | ConvertFrom-Json -AsHashtable
 foreach ($key in $restored.Keys) {
   [Environment]::SetEnvironmentVariable($key, [string]$restored[$key], 'Process')
-  if (-not $Local) {
-    Add-Content -LiteralPath $env:GITHUB_ENV -Value "$key=$($restored[$key])"
-  }
 }
 $runtimeBins = @(
   (Join-Path $restored['RE2C_ROOT'] 'bin')
@@ -48,9 +55,4 @@ $runtimeBins = @(
   (Join-Path $restored['CHTTP_ROOT'] 'bin')
 )
 $env:PATH = ($runtimeBins -join [IO.Path]::PathSeparator) + [IO.Path]::PathSeparator + $env:PATH
-if (-not $Local) {
-  foreach ($runtimeBin in $runtimeBins) {
-    Add-Content -LiteralPath $env:GITHUB_PATH -Value $runtimeBin
-  }
-}
 Write-Host "Restored exact published SDKs for $Rid ($env:VCPKG_TARGET_TRIPLET)"

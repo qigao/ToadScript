@@ -4,9 +4,18 @@
 
 Toad no longer accepts or stores a CoroNet context, cancellation token,
 or callback-post executor. Each `toad_script_ctx_t` owns one Salts coroutine
-executor with exactly one shard. Script tasks and timers run only on that
-shard, so an Engine environment is never concurrently evaluated by two
+executor with exactly one shard and one re-entrant context evaluation mutex
+(`env_mutex`). Script tasks and timers run only on that shard, and both host
+thread execution and shard callbacks serialize root-environment access via
+`env_mutex` (releasing it across every coroutine yield/await suspension). An
+Engine environment is therefore never concurrently evaluated by two threads or
 callbacks.
+
+> [!NOTE]
+> Network I/O in `modules/net` (`CHttp`) is currently synchronous and
+> caller-driven. Invoking blocking HTTP/WebSocket calls inside a task or timer
+> blocks the sole executor shard until the I/O returns or times out; cooperative
+> cancellation does not interrupt in-flight `CHttp` socket waits.
 
 ## Data and ownership protocol
 
@@ -42,15 +51,17 @@ external timer wheel or CoroNet event loop to outlive context teardown.
 
 - Invalid capacity, executor creation failure, queue saturation, stale awaits,
   or a closed executor fail fast and leave callback ownership with the caller.
-- `toad_script_free` first closes both registries, requests cancellation for
-  their accepted jobs, waits for the executor drain, then releases registry
-  storage and destroys the executor. It is not callable from a script callback.
-- A task that never reaches an await/yield boundary cannot be pre-empted; this
-  is explicit cooperative cancellation, not a hidden fallback.
+- `toad_script_free` rejects self-reentrant calls from an executor callback on
+  the context's own shard (`TOAD_SCRIPT_ERROR_STATE`). Otherwise it first closes
+  both registries, requests cancellation for their accepted jobs, waits for the
+  executor drain, then releases registry storage and destroys the executor.
+- A task that never reaches an await/yield boundary (or blocks inside synchronous
+  `CHttp` I/O) cannot be pre-empted; this is explicit cooperative cancellation,
+  not a hidden fallback.
 
 ## Verification
 
 Cover admission limits, callback completion, timer firing, cancellation before
 and during await, join completion-before-suspend, executor shutdown drain, and
 interpreter/JIT equivalence. Run the focused Toad task, timer, basics,
-and JIT suites with the `win-dev-user` preset.
+and JIT suites with the `native-release-user` preset.

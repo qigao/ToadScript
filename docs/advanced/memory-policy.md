@@ -16,7 +16,7 @@ Toad 以一个 `toad_script_ctx_t` 作为状态事实源。内存策略在 conte
 | callback frame | script callback local env | callback 返回 | WebSocket 帧、临时解析结果 |
 | builtin scratch | 单次 builtin 调用 | builtin 返回后立即 destroy | 字符串构造、编码和算法临时结果 |
 | context scratch | `toad_script_ctx_t` | run 边界可 reset/trim | 路径、插件装载和宿主临时数据 |
-| external | 网络/宿主 | 明确回调期间 | CoroNet 接收缓冲区 |
+| external | 网络/宿主 | 明确回调期间 | `CHttp` / 宿主接收缓冲区 |
 
 跨边界只允许四种显式语义：borrow、copy、move、retain：
 
@@ -113,9 +113,9 @@ WebSocket 数据路径的候选方案：
 HTTP、timer 与 task 的同步脚本语义不变。迁移成本集中在 WebSocket 消费者；构建时
 对旧名称的查找失败，运行时调用旧名称也会明确报错。
 
-managed `toad_value_t` 元数据改变了 Native ABI，项目版本升为 3.0.0；Unix
-shared-library SOVERSION 也随 major version 改为 3。所有宿主 callback 和二进制
-插件必须重新编译，不能把 1.x/2.x 插件装入 3.x runtime，也不提供旧布局 adapter。
+managed `toad_value_t` 元数据改变了 Native ABI（`TOAD_SCRIPT_NATIVE_ABI_VERSION = 3`）；
+Toad 0.1.x 发布系列保持该 Native ABI v3 契约。所有宿主 callback 和二进制插件必须使用
+同一轮 ABI 编译，不提供旧布局 adapter。
 
 回滚只能整体回退本次 API/脚本迁移，不提供运行时 fallback。验证范围包括函数
 注册、并行 task 连接隔离、等待取消、帧配额、profile 校验、内存统计和 Polymarket

@@ -34,6 +34,89 @@ int ts_context_is_owner_thread(const toad_script_ctx_t *ctx) {
   return ctx && ctx->owner_thread_token == ts_context_current_thread_token();
 }
 
+void ts_env_lock(toad_script_ctx_t *ctx) {
+  const void *self;
+  if (!ctx || !ctx->env_mutex_initialized) return;
+  self = ts_context_current_thread_token();
+  if (atomic_load_explicit(&ctx->env_lock_owner, memory_order_relaxed) == self &&
+      ctx->env_lock_depth > 0) {
+    ctx->env_lock_depth++;
+    return;
+  }
+  sync_mutex_lock(&ctx->env_mutex);
+  atomic_store_explicit(&ctx->env_lock_owner, self, memory_order_relaxed);
+  ctx->env_lock_depth = 1;
+}
+
+void ts_env_unlock(toad_script_ctx_t *ctx) {
+  const void *self;
+  if (!ctx || !ctx->env_mutex_initialized) return;
+  self = ts_context_current_thread_token();
+  if (atomic_load_explicit(&ctx->env_lock_owner, memory_order_relaxed) != self ||
+      ctx->env_lock_depth == 0)
+    return;
+  if (--ctx->env_lock_depth == 0) {
+    atomic_store_explicit(&ctx->env_lock_owner, NULL, memory_order_relaxed);
+    sync_mutex_unlock(&ctx->env_mutex);
+  }
+}
+
+size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx) {
+  const void *self;
+  size_t depth;
+  if (!ctx || !ctx->env_mutex_initialized) return 0;
+  self = ts_context_current_thread_token();
+  if (atomic_load_explicit(&ctx->env_lock_owner, memory_order_relaxed) != self) return 0;
+  depth = ctx->env_lock_depth;
+  if (depth == 0) return 0;
+  ctx->env_lock_depth = 0;
+  atomic_store_explicit(&ctx->env_lock_owner, NULL, memory_order_relaxed);
+  sync_mutex_unlock(&ctx->env_mutex);
+  return depth;
+}
+
+void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth) {
+  if (!ctx || !ctx->env_mutex_initialized || saved_depth == 0) return;
+  sync_mutex_lock(&ctx->env_mutex);
+  atomic_store_explicit(&ctx->env_lock_owner, ts_context_current_thread_token(),
+                        memory_order_relaxed);
+  ctx->env_lock_depth = saved_depth;
+}
+
+int ts_executor_ensure_capacity(toad_script_ctx_t *ctx, size_t required_capacity) {
+  size_t queue_cap = 256u;
+  coro_executor_config_t executor_config = CORO_EXECUTOR_CONFIG_DEFAULT;
+  coro_executor_t *replacement;
+  coro_executor_t *previous;
+
+  if (!ctx || !ctx->executor) return -1;
+  if (required_capacity <= ctx->executor_queue_capacity) return 0;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire) ||
+      coro_executor_current() == ctx->executor ||
+      toad_script_task_active_count(ctx) != 0 ||
+      toad_script_timer_active_count(ctx) != 0)
+    return -1;
+
+  while (queue_cap < required_capacity) {
+    if (queue_cap > SIZE_MAX / 2u) return -1;
+    queue_cap *= 2u;
+  }
+
+  executor_config.worker_count = 1;
+  executor_config.queue_capacity_per_worker = queue_cap;
+  executor_config.coroutine_pool.max_capacity = queue_cap > 1024u ? 1024u : queue_cap;
+  replacement = coro_executor_create(&executor_config);
+  if (!replacement) return -1;
+
+  previous = ctx->executor;
+  ctx->executor = replacement;
+  ctx->executor_queue_capacity = queue_cap;
+  (void)coro_executor_shutdown(previous);
+  (void)coro_executor_wait(previous);
+  (void)coro_executor_destroy(previous);
+  return 0;
+}
+
 const char *toad_script_version(void) { return TOAD_SCRIPT_VERSION_STRING; }
 
 static int ts_copy_path(char *dst, size_t dst_size, const char *src) {
@@ -186,6 +269,10 @@ static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
 
   free(ctx->current_script_dir);
   mem_destroy(&ctx->scratch_arena);
+  if (ctx->env_mutex_initialized) {
+    sync_mutex_destroy(&ctx->env_mutex);
+    ctx->env_mutex_initialized = 0;
+  }
   free(ctx);
 }
 
@@ -202,6 +289,13 @@ void ts_context_release(toad_script_ctx_t *ctx) {
 
 void toad_script_free(toad_script_ctx_t *ctx) {
   if (!ctx) return;
+  /* Guard against self-deadlock if called from an executor callback on the
+   * context's own shard. */
+  if (ctx->executor && coro_executor_current() == ctx->executor) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
+              "toad_script_free cannot be called from an executor callback");
+    return;
+  }
   if (atomic_exchange_explicit(&ctx->closing, 1, memory_order_acq_rel)) return;
   ts_timer_scheduler_shutdown(ctx);
   ts_task_scheduler_shutdown(ctx);
@@ -301,29 +395,36 @@ int toad_script_memory_policy_init(toad_script_memory_profile_t profile,
 int toad_script_get_memory_stats(toad_script_ctx_t *ctx,
                                   toad_script_memory_stats_t *stats) {
   size_t root_bytes;
+  size_t closure_bytes;
   size_t task_bytes;
   size_t scratch_bytes;
   size_t total;
   if (!ctx || !stats) return -1;
-  /* Closure snapshots (function expressions, isolated imports, class closures)
-   * are attached to the root env closure chain and retained until the context
-   * is destroyed. Count their arenas so the context quota covers them too. */
-  root_bytes = mem_pool_total_used(&ctx->env.arena);
-  for (const toad_env_t *closure = ctx->env.next_closure; closure;
-       closure = closure->next_closure) {
-    if (root_bytes > SIZE_MAX - mem_pool_total_used(&closure->arena)) return -1;
-    root_bytes += mem_pool_total_used(&closure->arena);
+  ts_env_lock(ctx);
+  /* Count root env arena + live map/list containers, plus captured closure
+   * snapshots under the closure-chain lock. */
+  root_bytes = toad_env_retained_bytes(&ctx->env);
+  closure_bytes = toad_env_closure_chain_bytes(&ctx->env);
+  if (root_bytes == SIZE_MAX || closure_bytes == SIZE_MAX ||
+      closure_bytes > SIZE_MAX - root_bytes) {
+    ts_env_unlock(ctx);
+    return -1;
   }
+  root_bytes += closure_bytes;
   task_bytes = ts_task_memory_used(ctx);
   scratch_bytes = mem_pool_total_used(&ctx->scratch_arena);
-  if (root_bytes > SIZE_MAX - task_bytes || root_bytes + task_bytes > SIZE_MAX - scratch_bytes)
+  if (task_bytes == SIZE_MAX || root_bytes > SIZE_MAX - task_bytes ||
+      root_bytes + task_bytes > SIZE_MAX - scratch_bytes) {
+    ts_env_unlock(ctx);
     return -1;
+  }
   total = root_bytes + task_bytes + scratch_bytes;
   if (total > ctx->peak_context_bytes) ctx->peak_context_bytes = total;
   stats->context_bytes = root_bytes;
   stats->task_bytes = task_bytes;
   stats->scratch_bytes = scratch_bytes;
   stats->peak_context_bytes = ctx->peak_context_bytes;
+  ts_env_unlock(ctx);
   return 0;
 }
 
@@ -337,11 +438,13 @@ int toad_script_set_memory_policy(toad_script_ctx_t *ctx,
   if (toad_script_get_memory_stats(ctx, &stats) != 0 ||
       stats.context_bytes > policy->max_context_bytes ||
       stats.task_bytes > policy->max_context_bytes - stats.context_bytes ||
-      ts_task_memory_max_used(ctx) > policy->max_task_bytes ||
-      stats.scratch_bytes > policy->max_context_bytes)
+      stats.scratch_bytes > policy->max_context_bytes - stats.context_bytes - stats.task_bytes ||
+      ts_task_memory_max_used(ctx) > policy->max_task_bytes)
     return -1;
+  ts_env_lock(ctx);
   ctx->memory_policy = *policy;
   ctx->env.max_external_value_bytes = policy->max_external_value_bytes;
+  ts_env_unlock(ctx);
   return 0;
 }
 
@@ -362,7 +465,9 @@ int ts_memory_finish_run(toad_script_ctx_t *ctx, int result) {
   }
   if (toad_script_get_memory_stats(ctx, &stats) != 0 ||
       stats.context_bytes > ctx->memory_policy.max_context_bytes ||
-      stats.task_bytes > ctx->memory_policy.max_context_bytes - stats.context_bytes) {
+      stats.task_bytes > ctx->memory_policy.max_context_bytes - stats.context_bytes ||
+      stats.scratch_bytes >
+          ctx->memory_policy.max_context_bytes - stats.context_bytes - stats.task_bytes) {
     ctx->memory_exhausted = 1;
     set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "memory policy: context quota exceeded");
     ctx->env.aborted = 1;
@@ -379,129 +484,11 @@ int ts_memory_finish_run(toad_script_ctx_t *ctx, int result) {
     (ctx)->env.aborted = 1;                                                                        \
   } while (0)
 
-static int ts_is_ident_start(unsigned char c) { return isalpha(c) || c == '_'; }
-
-static int ts_is_ident_part(unsigned char c) { return isalnum(c) || c == '_'; }
-
-static const char *ts_skip_ws_and_comments(const char *p) {
-  for (;;) {
-    while (*p && isspace((unsigned char)*p)) ++p;
-    if (p[0] == '/' && p[1] == '/') {
-      p += 2;
-      while (*p && *p != '\n') ++p;
-      continue;
-    }
-    if (p[0] == '/' && p[1] == '*') {
-      p += 2;
-      while (*p && !(p[0] == '*' && p[1] == '/')) ++p;
-      if (*p) p += 2;
-      continue;
-    }
-    return p;
-  }
-}
-
-static int ts_brace_starts_map_arg(const char *brace) {
-  const char *p = ts_skip_ws_and_comments(brace + 1);
-  if (p[0] == '.' && p[1] == '.' && p[2] == '.') return 1;
-  if (!ts_is_ident_start((unsigned char)*p)) return 0;
-  ++p;
-  while (ts_is_ident_part((unsigned char)*p)) ++p;
-  p = ts_skip_ws_and_comments(p);
-  return *p == ':';
-}
-
-static char ts_prev_significant_char(const char *start, const char *p) {
-  while (p > start) {
-    --p;
-    if (!isspace((unsigned char)*p)) return *p;
-  }
-  return '\0';
-}
-
-static int ts_buf_append(char **buf, size_t *len, size_t *cap, const char *data, size_t n) {
-  if (n == 0) return 1;
-  if (*len + n + 1 > *cap) {
-    size_t new_cap = *cap ? *cap : 256;
-    char *new_buf;
-    while (*len + n + 1 > new_cap) new_cap *= 2;
-    new_buf = (char *)realloc(*buf, new_cap);
-    if (!new_buf) return 0;
-    *buf = new_buf;
-    *cap = new_cap;
-  }
-  memcpy(*buf + *len, data, n);
-  *len += n;
-  (*buf)[*len] = '\0';
-  return 1;
-}
-
-static char *ts_normalize_braced_map_args(const char *script, int *changed_out) {
-  const char *p = script;
-  const char *chunk = script;
-  char *out = NULL;
-  size_t out_len = 0;
-  size_t out_cap = 0;
-  int changed = 0;
-
-  if (changed_out) *changed_out = 0;
-
-  while (*p) {
-    if (*p == '"' || *p == '`' || *p == '\'') {
-      char quote = *p++;
-      while (*p) {
-        if (*p == '\\' && p[1]) {
-          p += 2;
-          continue;
-        }
-        if (*p++ == quote) break;
-      }
-      continue;
-    }
-    if (p[0] == '/' && p[1] == '/') {
-      p += 2;
-      while (*p && *p != '\n') ++p;
-      continue;
-    }
-    if (p[0] == '/' && p[1] == '*') {
-      p += 2;
-      while (*p && !(p[0] == '*' && p[1] == '/')) ++p;
-      if (*p) p += 2;
-      continue;
-    }
-    if (*p == '{') {
-      char prev = ts_prev_significant_char(script, p);
-      if ((prev == '(' || prev == ',') && ts_brace_starts_map_arg(p)) {
-        if (!ts_buf_append(&out, &out_len, &out_cap, chunk, (size_t)(p - chunk)) ||
-            !ts_buf_append(&out, &out_len, &out_cap, "map", 3)) {
-          free(out);
-          if (changed_out) *changed_out = 1;
-          return NULL;
-        }
-        chunk = p;
-        changed = 1;
-      }
-    }
-    ++p;
-  }
-
-  if (!changed) return NULL;
-  if (changed_out) *changed_out = 1;
-  if (!ts_buf_append(&out, &out_len, &out_cap, chunk, (size_t)(p - chunk))) {
-    free(out);
-    return NULL;
-  }
-  return out;
-}
-
 static toad_node_t *ts_parse_with_error_impl(toad_script_ctx_t *ctx,
                                                const char *script,
                                                int fail_arena_allocation) {
   mem_pool_t *arena = NULL;
   toad_node_t *root = NULL;
-  char *normalized = NULL;
-  const char *parse_script = script;
-  int normalized_changed = 0;
   int err = 0;
 
   if (!ctx || !script) return NULL;
@@ -519,17 +506,7 @@ static toad_node_t *ts_parse_with_error_impl(toad_script_ctx_t *ctx,
     return NULL;
   }
 
-  normalized = ts_normalize_braced_map_args(script, &normalized_changed);
-  if (normalized_changed && !normalized) {
-    mem_destroy(arena);
-    free(arena);
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "Out of memory");
-    return NULL;
-  }
-  if (normalized) parse_script = normalized;
-
-  root = toad_parse_ext(parse_script, 0, arena, &err, ctx->error_msg, sizeof(ctx->error_msg));
-  free(normalized);
+  root = toad_parse_ext(script, 0, arena, &err, ctx->error_msg, sizeof(ctx->error_msg));
   if (!err && root) return root;
 
   if (ctx->error_msg[0] == '\0') set_error(ctx, TOAD_SCRIPT_ERROR_PARSE, "Parse error");
@@ -681,14 +658,15 @@ static int ts_load_plugin(toad_script_ctx_t *ctx, const char *name,
   }
   if (!h) return TOAD_PLUGIN_LOAD_FAILED;
 
-  if (toad_plugin_init_ex(h, &ctx->env, &ctx->scratch_arena, plugin_error) !=
-      TOAD_PLUGIN_ERROR_NONE) {
+  loaded_name = strdup(name);
+  if (!loaded_name) {
     toad_plugin_unload(h);
     return TOAD_PLUGIN_LOAD_FAILED;
   }
 
-  loaded_name = strdup(name);
-  if (!loaded_name) {
+  if (toad_plugin_init_ex(h, &ctx->env, &ctx->scratch_arena, plugin_error) !=
+      TOAD_PLUGIN_ERROR_NONE) {
+    free(loaded_name);
     toad_plugin_unload(h);
     return TOAD_PLUGIN_LOAD_FAILED;
   }
@@ -1236,15 +1214,21 @@ toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
 
   atomic_init(&ctx->ref_count, 1U);
   atomic_init(&ctx->closing, 0);
+  sync_mutex_init(&ctx->env_mutex);
+  ctx->env_mutex_initialized = 1;
+  atomic_init(&ctx->env_lock_owner, NULL);
+  ctx->env_lock_depth = 0;
   ctx->owner_thread_token = ts_context_current_thread_token();
   ctx->plugin_authorizer = authorizer;
   ctx->plugin_authorizer_data = user_data;
   if (toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_SERVICE,
                                       &ctx->memory_policy) != 0) {
+    sync_mutex_destroy(&ctx->env_mutex);
     free(ctx);
     return NULL;
   }
   if (ts_host_registry_init(ctx) != TOAD_SCRIPT_STATUS_OK) {
+    sync_mutex_destroy(&ctx->env_mutex);
     free(ctx);
     return NULL;
   }
@@ -1258,6 +1242,7 @@ toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
     executor_config.queue_capacity_per_worker = 256;
     executor_config.coroutine_pool.max_capacity = 128;
     ctx->executor = coro_executor_create(&executor_config);
+    ctx->executor_queue_capacity = executor_config.queue_capacity_per_worker;
   }
   if (!ctx->executor) {
     toad_script_free(ctx);
@@ -1304,6 +1289,7 @@ int toad_script_load_plugin(toad_script_ctx_t *ctx, const char *name) {
   int load_result;
   toad_plugin_error_t plugin_error = {0};
   if (!ctx) return -1;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   if (!name || !*name) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "plugin name is empty");
     return -1;
@@ -1312,39 +1298,60 @@ int toad_script_load_plugin(toad_script_ctx_t *ctx, const char *name) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "invalid plugin name");
     return -1;
   }
+  ts_env_lock(ctx);
   clear_error(ctx);
   load_result = ts_load_plugin(ctx, name, &plugin_error);
   if (load_result != TOAD_PLUGIN_LOAD_OK) {
     ts_set_plugin_load_error(ctx, "load plugin", name, load_result, &plugin_error);
+    ts_env_unlock(ctx);
     return -1;
   }
+  ts_env_unlock(ctx);
   return 0;
 }
 
 int toad_script_run(toad_script_ctx_t *ctx, const char *script) {
+  int result;
   if (!ctx) return -1;
   if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
+  ts_env_lock(ctx);
   if (ctx->memory_exhausted) {
     set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
               "memory policy: context is exhausted and must be recreated");
+    ts_env_unlock(ctx);
     return -1;
   }
   if (!script) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "script is NULL");
+    ts_env_unlock(ctx);
     return -1;
   }
   clear_error(ctx);
 
   if (ts_prepare_expr(ctx, script) != 0) {
+    ts_env_unlock(ctx);
     return -1;
   }
-  return ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, script));
+  result = ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, script));
+  ts_env_unlock(ctx);
+  return result;
 }
 
 int toad_run(toad_script_ctx_t *ctx, const char *script) {
+  double mir_result = 0.0;
+  int ret;
   if (!ctx) return -1;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
+  ts_env_lock(ctx);
+  if (ctx->memory_exhausted) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
+              "memory policy: context is exhausted and must be recreated");
+    ts_env_unlock(ctx);
+    return -1;
+  }
   if (!script) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "script is NULL");
+    ts_env_unlock(ctx);
     return -1;
   }
 
@@ -1357,11 +1364,11 @@ int toad_run(toad_script_ctx_t *ctx, const char *script) {
   ctx->env.curr_recursion = 0;
 
   if (ts_prepare_expr(ctx, script) != 0) {
+    ts_env_unlock(ctx);
     return -1;
   }
 
-  double mir_result = 0.0;
-  int ret = toad_script_compile_mir_interp_ast(ctx, ctx->expr, script);
+  ret = toad_script_compile_mir_interp_ast(ctx, ctx->expr, script);
   if (ret == 0) ret = toad_script_exec_mir_interp_result(ctx, &mir_result);
   if (!ctx->env.aborted && ctx->expr) {
     int is_block = ctx->expr->type == TOAD_NODE_BLOCK;
@@ -1373,7 +1380,8 @@ int toad_run(toad_script_ctx_t *ctx, const char *script) {
     }
   }
 
-  toad_env_sweep_closures(&ctx->env);
+  ret = ts_memory_finish_run(ctx, ret);
+  ts_env_unlock(ctx);
   return ret;
 }
 
@@ -1420,18 +1428,24 @@ toad_script_compiled_t *toad_script_compile(toad_script_ctx_t *ctx, const char *
 }
 
 int toad_script_exec(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled) {
+  int result;
   if (!ctx) return -1;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   if (!compiled || !compiled->source) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "compiled script is NULL");
     return -1;
   }
 
+  ts_env_lock(ctx);
   if (ctx->memory_exhausted) {
     set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
               "memory policy: context is exhausted and must be recreated");
+    ts_env_unlock(ctx);
     return -1;
   }
-  return ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, compiled->source));
+  result = ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, compiled->source));
+  ts_env_unlock(ctx);
+  return result;
 }
 
 bool toad_script_value_as_bool(toad_value_t val) {
@@ -1516,26 +1530,35 @@ int toad_script_run_file(toad_script_ctx_t *ctx, const char *filename) {
 
 void toad_script_bind_num(toad_script_ctx_t *ctx, const char *name, double value) {
   if (!ctx) return;
+  ts_env_lock(ctx);
   toad_value_t v = {TOAD_VAL_NUMBER, .data.number = value};
   toad_env_set(&ctx->env, name, v);
+  ts_env_unlock(ctx);
 }
 
 void toad_script_bind_str(toad_script_ctx_t *ctx, const char *name, const char *value) {
   if (!ctx || !name || !value) return;
+  ts_env_lock(ctx);
   toad_value_t owned;
   if (toad_value_copy_to_env(toad_val_str(vstr_from_cstr(value)), &ctx->env,
-                               &owned) != 0)
+                               &owned) != 0) {
+    ts_env_unlock(ctx);
     return;
+  }
   toad_env_set(&ctx->env, name, owned);
+  ts_env_unlock(ctx);
 }
 
 double toad_script_get_num(toad_script_ctx_t *ctx, const char *name) {
+  double out = 0.0;
   if (!ctx) return 0.0;
+  ts_env_lock(ctx);
   toad_value_t v = toad_env_get(&ctx->env, name);
-  if (v.type == TOAD_VAL_NUMBER) return v.data.number;
-  if (v.type == TOAD_VAL_INTEGER) return (double)v.data.integer;
-  if (v.type == TOAD_VAL_BOOL) return v.data.boolean ? 1.0 : 0.0;
-  return 0.0;
+  if (v.type == TOAD_VAL_NUMBER) out = v.data.number;
+  else if (v.type == TOAD_VAL_INTEGER) out = (double)v.data.integer;
+  else if (v.type == TOAD_VAL_BOOL) out = v.data.boolean ? 1.0 : 0.0;
+  ts_env_unlock(ctx);
+  return out;
 }
 
 const char *toad_script_get_error(toad_script_ctx_t *ctx) { return ctx ? ctx->error_msg : ""; }
@@ -1546,33 +1569,47 @@ toad_script_error_code_t toad_script_get_error_code(toad_script_ctx_t *ctx) {
 
 int toad_script_bind_vec(toad_script_ctx_t *ctx, const char *name, const double *data, size_t len) {
   if (!ctx || !name || !data || len == 0) return -1;
+  ts_env_lock(ctx);
   toad_value_t owned;
-  if (toad_value_copy_to_env(toad_val_vec((double *)data, len), &ctx->env, &owned) != 0)
+  if (toad_value_copy_to_env(toad_val_vec((double *)data, len), &ctx->env, &owned) != 0) {
+    ts_env_unlock(ctx);
     return -1;
+  }
   toad_env_set(&ctx->env, name, owned);
+  ts_env_unlock(ctx);
   return 0;
 }
 
 int toad_script_get_vec(toad_script_ctx_t *ctx, const char *name, const double **data, size_t *len) {
   if (!ctx || !name || !data || !len) return -1;
+  ts_env_lock(ctx);
   toad_value_t v = toad_env_get(&ctx->env, name);
-  if (v.type != TOAD_VAL_VECTOR) return -1;
+  if (v.type != TOAD_VAL_VECTOR) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
   *data = v.data.vector.data;
   *len = v.data.vector.size;
+  ts_env_unlock(ctx);
   return 0;
 }
 
 const char *toad_script_get_str(toad_script_ctx_t *ctx, const char *name) {
+  const char *out = NULL;
   if (!ctx || !name) return NULL;
+  ts_env_lock(ctx);
   toad_value_t v = toad_env_get(&ctx->env, name);
-  if (v.type != TOAD_VAL_STRING) return NULL;
-  return v.data.string.data;
+  if (v.type == TOAD_VAL_STRING) out = v.data.string.data;
+  ts_env_unlock(ctx);
+  return out;
 }
 
 void toad_script_bind_func(toad_script_ctx_t *ctx, const char *name, toad_script_func_t fn,
                   void *user_data) {
   if (!ctx || !name || !fn) return;
+  ts_env_lock(ctx);
   toad_env_register_func(&ctx->env, name, fn, user_data);
+  ts_env_unlock(ctx);
 }
 
 toad_value_t toad_script_value_map(void) { return toad_val_map(); }

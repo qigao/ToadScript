@@ -14,7 +14,7 @@ Current module ownership:
 - `runtime.c`: MIR external prototypes, external symbol loading,
   and general runtime bridge functions.
 - `value_runtime.c`: dynamic value evaluation bridges used when
-  MIR lowering must preserve non-numeric values or execute AST interpreter paths.
+  MIR lowering must preserve non-numeric values (with no AST evaluator fallback).
 
 `../mir.c` still owns the main AST lowering and compile/execute entry
 points. Move additional code only as coherent ownership groups; avoid keeping

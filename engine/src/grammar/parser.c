@@ -25,9 +25,16 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
 
     switch (src->type) {
         case TOAD_NODE_NUMBER:
+        case TOAD_NODE_INTEGER:
+        case TOAD_NODE_NULL:
+        case TOAD_NODE_THIS:
+        case TOAD_NODE_REST_PARAMETER:
+            break;
+
         case TOAD_NODE_VARIABLE:
-            if (src->type == TOAD_NODE_VARIABLE && src->data.variable.name) {
+            if (src->data.variable.name) {
                 dst->data.variable.name = mem_strdup(dest_arena, src->data.variable.name);
+                if (!dst->data.variable.name) return NULL;
             }
             break;
 
@@ -40,6 +47,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             if (src->data.function.name) dst->data.function.name = mem_strdup(dest_arena, src->data.function.name);
             if (src->data.function.arg_count > 0) {
                 dst->data.function.args = (toad_node_t**)mem_alloc(dest_arena, src->data.function.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.function.args) return NULL;
                 for (size_t i = 0; i < src->data.function.arg_count; ++i) {
                     dst->data.function.args[i] = toad_node_copy(src->data.function.args[i], dest_arena);
                 }
@@ -73,6 +81,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
         case TOAD_NODE_BLOCK:
             if (src->data.block.count > 0) {
                 dst->data.block.statements = (toad_node_t**)mem_alloc(dest_arena, src->data.block.count * sizeof(toad_node_t*));
+                if (!dst->data.block.statements) return NULL;
                 for (size_t i = 0; i < src->data.block.count; ++i) {
                     dst->data.block.statements[i] = toad_node_copy(src->data.block.statements[i], dest_arena);
                 }
@@ -86,6 +95,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
         case TOAD_NODE_STRING:
             if (src->data.string.value.data) {
                 char *buf = (char*)mem_alloc(dest_arena, src->data.string.value.len + 1);
+                if (!buf) return NULL;
                 memcpy(buf, src->data.string.value.data, src->data.string.value.len);
                 buf[src->data.string.value.len] = '\0';
                 dst->data.string.value.data = buf;
@@ -95,6 +105,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
         case TOAD_NODE_VECTOR:
             if (src->data.vector.count > 0) {
                 dst->data.vector.elements = (toad_node_t**)mem_alloc(dest_arena, src->data.vector.count * sizeof(toad_node_t*));
+                if (!dst->data.vector.elements) return NULL;
                 for (size_t i = 0; i < src->data.vector.count; ++i) {
                     dst->data.vector.elements[i] = toad_node_copy(src->data.vector.elements[i], dest_arena);
                 }
@@ -117,6 +128,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             if (src->data.func_def.name) dst->data.func_def.name = mem_strdup(dest_arena, src->data.func_def.name);
             if (src->data.func_def.arg_count > 0) {
                 dst->data.func_def.arg_params = (toad_node_t**)mem_alloc(dest_arena, src->data.func_def.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.func_def.arg_params) return NULL;
                 for (size_t i = 0; i < src->data.func_def.arg_count; ++i) {
                     dst->data.func_def.arg_params[i] = toad_node_copy(src->data.func_def.arg_params[i], dest_arena);
                 }
@@ -131,6 +143,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             if (src->data.member_call.arg_count > 0) {
                 dst->data.member_call.args = (toad_node_t**)mem_alloc(dest_arena,
                     src->data.member_call.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.member_call.args) return NULL;
                 for (size_t i = 0; i < src->data.member_call.arg_count; ++i)
                     dst->data.member_call.args[i] = toad_node_copy(src->data.member_call.args[i], dest_arena);
             }
@@ -156,14 +169,11 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             dst->data.destructuring.is_constant = src->data.destructuring.is_constant;
             break;
 
-        case TOAD_NODE_REST_PARAMETER:
-            /* No extra data to copy besides type and positional info done in entry */
-            break;
-
         case TOAD_NODE_SWITCH:
             dst->data.switch_stmt.value = toad_node_copy(src->data.switch_stmt.value, dest_arena);
             if (src->data.switch_stmt.case_count > 0) {
                 dst->data.switch_stmt.cases = (toad_node_t**)mem_alloc(dest_arena, src->data.switch_stmt.case_count * 2 * sizeof(toad_node_t*));
+                if (!dst->data.switch_stmt.cases) return NULL;
                 for (size_t i = 0; i < src->data.switch_stmt.case_count * 2; ++i) {
                     dst->data.switch_stmt.cases[i] = toad_node_copy(src->data.switch_stmt.cases[i], dest_arena);
                 }
@@ -182,8 +192,11 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             if (src->data.map_literal.count > 0) {
                 dst->data.map_literal.keys = (char**)mem_alloc(dest_arena, src->data.map_literal.count * sizeof(char*));
                 dst->data.map_literal.values = (toad_node_t**)mem_alloc(dest_arena, src->data.map_literal.count * sizeof(toad_node_t*));
+                if (!dst->data.map_literal.keys || !dst->data.map_literal.values) return NULL;
                 for (size_t i = 0; i < src->data.map_literal.count; ++i) {
-                    dst->data.map_literal.keys[i] = mem_strdup(dest_arena, src->data.map_literal.keys[i]);
+                    dst->data.map_literal.keys[i] = src->data.map_literal.keys[i]
+                        ? mem_strdup(dest_arena, src->data.map_literal.keys[i])
+                        : NULL;
                     dst->data.map_literal.values[i] = toad_node_copy(src->data.map_literal.values[i], dest_arena);
                 }
             }
@@ -193,6 +206,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             dst->data.member_access.object = toad_node_copy(src->data.member_access.object, dest_arena);
             if (src->data.member_access.member)
                 dst->data.member_access.member = mem_strdup(dest_arena, src->data.member_access.member);
+            dst->data.member_access.optional = src->data.member_access.optional;
             break;
 
         case TOAD_NODE_MEMBER_SET:
@@ -207,10 +221,6 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
                 dst->data.for_in.var_name = mem_strdup(dest_arena, src->data.for_in.var_name);
             dst->data.for_in.collection = toad_node_copy(src->data.for_in.collection, dest_arena);
             dst->data.for_in.body = toad_node_copy(src->data.for_in.body, dest_arena);
-            break;
-
-        case TOAD_NODE_NULL:
-            /* No data to copy */
             break;
 
         case TOAD_NODE_TEMPLATE_STRING:
@@ -229,6 +239,122 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
 
         case TOAD_NODE_THROW:
             dst->data.throw_stmt.value = toad_node_copy(src->data.throw_stmt.value, dest_arena);
+            break;
+
+        case TOAD_NODE_YIELD:
+            if (src->data.yield_expr.value)
+                dst->data.yield_expr.value = toad_node_copy(src->data.yield_expr.value, dest_arena);
+            break;
+
+        case TOAD_NODE_GENERATOR_FUNCTION:
+            if (src->data.generator_def.name)
+                dst->data.generator_def.name = mem_strdup(dest_arena, src->data.generator_def.name);
+            if (src->data.generator_def.arg_count > 0) {
+                dst->data.generator_def.arg_params = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.generator_def.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.generator_def.arg_params) return NULL;
+                for (size_t i = 0; i < src->data.generator_def.arg_count; ++i) {
+                    dst->data.generator_def.arg_params[i] =
+                        toad_node_copy(src->data.generator_def.arg_params[i], dest_arena);
+                }
+            }
+            dst->data.generator_def.body = toad_node_copy(src->data.generator_def.body, dest_arena);
+            break;
+
+        case TOAD_NODE_CLASS_DEF:
+            if (src->data.class_def.name)
+                dst->data.class_def.name = mem_strdup(dest_arena, src->data.class_def.name);
+            if (src->data.class_def.constructor)
+                dst->data.class_def.constructor =
+                    toad_node_copy(src->data.class_def.constructor, dest_arena);
+            if (src->data.class_def.method_count > 0) {
+                dst->data.class_def.methods = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.class_def.method_count * sizeof(toad_node_t*));
+                if (!dst->data.class_def.methods) return NULL;
+                for (size_t i = 0; i < src->data.class_def.method_count; ++i) {
+                    dst->data.class_def.methods[i] =
+                        toad_node_copy(src->data.class_def.methods[i], dest_arena);
+                }
+            }
+            if (src->data.class_def.static_method_count > 0) {
+                dst->data.class_def.static_methods = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.class_def.static_method_count * sizeof(toad_node_t*));
+                if (!dst->data.class_def.static_methods) return NULL;
+                for (size_t i = 0; i < src->data.class_def.static_method_count; ++i) {
+                    dst->data.class_def.static_methods[i] =
+                        toad_node_copy(src->data.class_def.static_methods[i], dest_arena);
+                }
+            }
+            if (src->data.class_def.parent_name)
+                dst->data.class_def.parent_name =
+                    mem_strdup(dest_arena, src->data.class_def.parent_name);
+            if (src->data.class_def.interface_count > 0) {
+                dst->data.class_def.interface_names = (char**)mem_alloc(
+                    dest_arena, src->data.class_def.interface_count * sizeof(char*));
+                if (!dst->data.class_def.interface_names) return NULL;
+                for (size_t i = 0; i < src->data.class_def.interface_count; ++i) {
+                    dst->data.class_def.interface_names[i] =
+                        src->data.class_def.interface_names[i]
+                            ? mem_strdup(dest_arena, src->data.class_def.interface_names[i])
+                            : NULL;
+                }
+            }
+            break;
+
+        case TOAD_NODE_METHOD:
+            if (src->data.method.name)
+                dst->data.method.name = mem_strdup(dest_arena, src->data.method.name);
+            if (src->data.method.arg_count > 0) {
+                dst->data.method.arg_params = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.method.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.method.arg_params) return NULL;
+                for (size_t i = 0; i < src->data.method.arg_count; ++i) {
+                    dst->data.method.arg_params[i] =
+                        toad_node_copy(src->data.method.arg_params[i], dest_arena);
+                }
+            }
+            if (src->data.method.body)
+                dst->data.method.body = toad_node_copy(src->data.method.body, dest_arena);
+            break;
+
+        case TOAD_NODE_FIELD_DECL:
+            if (src->data.field_decl.name)
+                dst->data.field_decl.name = mem_strdup(dest_arena, src->data.field_decl.name);
+            if (src->data.field_decl.declared_type)
+                dst->data.field_decl.declared_type =
+                    mem_strdup(dest_arena, src->data.field_decl.declared_type);
+            if (src->data.field_decl.initializer)
+                dst->data.field_decl.initializer =
+                    toad_node_copy(src->data.field_decl.initializer, dest_arena);
+            break;
+
+        case TOAD_NODE_NEW:
+            if (src->data.new_expr.class_name)
+                dst->data.new_expr.class_name =
+                    mem_strdup(dest_arena, src->data.new_expr.class_name);
+            if (src->data.new_expr.arg_count > 0) {
+                dst->data.new_expr.args = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.new_expr.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.new_expr.args) return NULL;
+                for (size_t i = 0; i < src->data.new_expr.arg_count; ++i) {
+                    dst->data.new_expr.args[i] =
+                        toad_node_copy(src->data.new_expr.args[i], dest_arena);
+                }
+            }
+            break;
+
+        case TOAD_NODE_SUPER:
+            if (src->data.super_expr.member)
+                dst->data.super_expr.member = mem_strdup(dest_arena, src->data.super_expr.member);
+            if (src->data.super_expr.arg_count > 0) {
+                dst->data.super_expr.args = (toad_node_t**)mem_alloc(
+                    dest_arena, src->data.super_expr.arg_count * sizeof(toad_node_t*));
+                if (!dst->data.super_expr.args) return NULL;
+                for (size_t i = 0; i < src->data.super_expr.arg_count; ++i) {
+                    dst->data.super_expr.args[i] =
+                        toad_node_copy(src->data.super_expr.args[i], dest_arena);
+                }
+            }
             break;
     }
     return dst;
@@ -347,9 +473,12 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
     }
 
     toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_BINARY_OP);
+    if (!n) return NULL;
     n->data.binary.op = op;
     n->data.binary.left = left;
     n->data.binary.right = right;
+    n->line = left->line;
+    n->column = left->column;
     return n;
 }
 
@@ -359,37 +488,62 @@ toad_node_t *toad_fold_unary(toad_parse_ctx_t *ctx, int op, toad_node_t *child) 
         double v = child->data.number;
         if (op == toad_TOKEN_MINUS) {
             toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
+            if (!n) return NULL;
             n->data.number = -v;
+            n->line = child->line;
+            n->column = child->column;
             return n;
         }
         if (op == toad_TOKEN_PLUS) return child;
         if (op == toad_TOKEN_NOT) {
             toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
-            n->data.number = (fabs(v) < 1e-9 ? 1.0 : 0.0);
+            if (!n) return NULL;
+            n->data.number = (v == 0.0 ? 1.0 : 0.0);
+            n->line = child->line;
+            n->column = child->column;
+            return n;
+        }
+    }
+    if (child->type == TOAD_NODE_INTEGER) {
+        int64_t v = child->data.integer;
+        if (op == toad_TOKEN_MINUS && v != INT64_MIN) {
+            toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_INTEGER);
+            if (!n) return NULL;
+            n->data.integer = -v;
+            n->line = child->line;
+            n->column = child->column;
+            return n;
+        }
+        if (op == toad_TOKEN_PLUS) return child;
+        if (op == toad_TOKEN_NOT) {
+            toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
+            if (!n) return NULL;
+            n->data.number = (v == 0 ? 1.0 : 0.0);
+            n->line = child->line;
+            n->column = child->column;
             return n;
         }
     }
 
     toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_BINARY_OP);
+    if (!n) return NULL;
     n->data.binary.op = op;
     n->data.binary.left = NULL;
     n->data.binary.right = child;
+    n->line = child->line;
+    n->column = child->column;
     return n;
 }
 
 toad_node_t *toad_fold_if(toad_parse_ctx_t *ctx, toad_node_t *cond, toad_node_t *if_branch, toad_node_t *else_branch) {
-    if (cond->type == TOAD_NODE_NUMBER) {
-        double v = cond->data.number;
-        if (fabs(v) > 1e-9) {
-            return if_branch;
-        } else {
-            return else_branch ? else_branch : toad_node_create(ctx->arena, TOAD_NODE_BLOCK);
-        }
-    }
+    if (!cond) return NULL;
     toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_IF);
+    if (!n) return NULL;
     n->data.if_stmt.condition = cond;
     n->data.if_stmt.if_branch = if_branch;
     n->data.if_stmt.else_branch = else_branch;
+    n->line = cond->line;
+    n->column = cond->column;
     return n;
 }
 
@@ -582,10 +736,55 @@ size_t toad_node_count(const toad_node_t *node) {
         case TOAD_NODE_THROW:
             if (node->data.throw_stmt.value) count += toad_node_count(node->data.throw_stmt.value);
             break;
-
+        case TOAD_NODE_YIELD:
+            if (node->data.yield_expr.value) count += toad_node_count(node->data.yield_expr.value);
+            break;
+        case TOAD_NODE_GENERATOR_FUNCTION:
+            for (size_t i = 0; i < node->data.generator_def.arg_count; ++i) {
+                count += toad_node_count(node->data.generator_def.arg_params[i]);
+            }
+            count += toad_node_count(node->data.generator_def.body);
+            break;
+        case TOAD_NODE_CLASS_DEF:
+            if (node->data.class_def.constructor) count += toad_node_count(node->data.class_def.constructor);
+            for (size_t i = 0; i < node->data.class_def.method_count; ++i) {
+                count += toad_node_count(node->data.class_def.methods[i]);
+            }
+            for (size_t i = 0; i < node->data.class_def.static_method_count; ++i) {
+                count += toad_node_count(node->data.class_def.static_methods[i]);
+            }
+            break;
+        case TOAD_NODE_METHOD:
+            for (size_t i = 0; i < node->data.method.arg_count; ++i) {
+                count += toad_node_count(node->data.method.arg_params[i]);
+            }
+            if (node->data.method.body) count += toad_node_count(node->data.method.body);
+            break;
+        case TOAD_NODE_FIELD_DECL:
+            if (node->data.field_decl.initializer) count += toad_node_count(node->data.field_decl.initializer);
+            break;
+        case TOAD_NODE_NEW:
+            for (size_t i = 0; i < node->data.new_expr.arg_count; ++i) {
+                count += toad_node_count(node->data.new_expr.args[i]);
+            }
+            break;
+        case TOAD_NODE_SUPER:
+            for (size_t i = 0; i < node->data.super_expr.arg_count; ++i) {
+                count += toad_node_count(node->data.super_expr.args[i]);
+            }
+            break;
+        case TOAD_NODE_INSTANCEOF:
+            count += toad_node_count(node->data.instanceof_expr.object);
+            count += toad_node_count(node->data.instanceof_expr.class_expr);
+            break;
+        case TOAD_NODE_NUMBER:
+        case TOAD_NODE_INTEGER:
+        case TOAD_NODE_VARIABLE:
+        case TOAD_NODE_STRING:
+        case TOAD_NODE_TEMPLATE_STRING:
+        case TOAD_NODE_THIS:
         case TOAD_NODE_NULL:
             break;
-        default: break;
     }
     return count;
 }
@@ -711,10 +910,51 @@ size_t toad_node_depth(const toad_node_t *node) {
         case TOAD_NODE_THROW:
             if (node->data.throw_stmt.value) { d = toad_node_depth(node->data.throw_stmt.value); if (d > max_d) max_d = d; }
             break;
-
+        case TOAD_NODE_YIELD:
+            if (node->data.yield_expr.value) { d = toad_node_depth(node->data.yield_expr.value); if (d > max_d) max_d = d; }
+            break;
+        case TOAD_NODE_GENERATOR_FUNCTION:
+            for (size_t i = 0; i < node->data.generator_def.arg_count; ++i) {
+                d = toad_node_depth(node->data.generator_def.arg_params[i]); if (d > max_d) max_d = d;
+            }
+            d = toad_node_depth(node->data.generator_def.body); if (d > max_d) max_d = d;
+            break;
+        case TOAD_NODE_CLASS_DEF:
+            if (node->data.class_def.constructor) { d = toad_node_depth(node->data.class_def.constructor); if (d > max_d) max_d = d; }
+            for (size_t i = 0; i < node->data.class_def.method_count; ++i) {
+                d = toad_node_depth(node->data.class_def.methods[i]); if (d > max_d) max_d = d;
+            }
+            for (size_t i = 0; i < node->data.class_def.static_method_count; ++i) {
+                d = toad_node_depth(node->data.class_def.static_methods[i]); if (d > max_d) max_d = d;
+            }
+            break;
+        case TOAD_NODE_METHOD:
+            for (size_t i = 0; i < node->data.method.arg_count; ++i) {
+                d = toad_node_depth(node->data.method.arg_params[i]); if (d > max_d) max_d = d;
+            }
+            if (node->data.method.body) { d = toad_node_depth(node->data.method.body); if (d > max_d) max_d = d; }
+            break;
+        case TOAD_NODE_FIELD_DECL:
+            if (node->data.field_decl.initializer) { d = toad_node_depth(node->data.field_decl.initializer); if (d > max_d) max_d = d; }
+            break;
+        case TOAD_NODE_NEW:
+            for (size_t i = 0; i < node->data.new_expr.arg_count; ++i) {
+                d = toad_node_depth(node->data.new_expr.args[i]); if (d > max_d) max_d = d;
+            }
+            break;
+        case TOAD_NODE_SUPER:
+            for (size_t i = 0; i < node->data.super_expr.arg_count; ++i) {
+                d = toad_node_depth(node->data.super_expr.args[i]); if (d > max_d) max_d = d;
+            }
+            break;
+        case TOAD_NODE_NUMBER:
+        case TOAD_NODE_INTEGER:
+        case TOAD_NODE_VARIABLE:
+        case TOAD_NODE_STRING:
+        case TOAD_NODE_TEMPLATE_STRING:
+        case TOAD_NODE_THIS:
         case TOAD_NODE_NULL:
             break;
-        default: break;
     }
     return 1 + max_d;
 }

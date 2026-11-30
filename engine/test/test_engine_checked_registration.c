@@ -1,6 +1,6 @@
 #include "tinytest.h"
 
-#include "../src/runtime_internal.h"
+#include <toad/engine.h>
 
 typedef struct registration_fault_s {
     size_t fail_at;

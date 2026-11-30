@@ -146,6 +146,7 @@ int ts_mir_runtime_define_func_in_env(toad_env_t *env, toad_node_t *node) {
     curr->next = env->funcs;
     env->funcs = curr;
   }
+  env->structure_epoch++;
 
   curr->is_script = 1;
   curr->owner_class = NULL;

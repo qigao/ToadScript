@@ -6,6 +6,7 @@
 #include <toad/class.h>
 #include <toad/engine.h>
 #include <cstl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -33,7 +34,7 @@ typedef struct {
  * Internal Helpers
  * ======================================================================== */
 
-static uint64_t next_class_type_id = 1;
+static atomic_uint_fast64_t next_class_type_id = 1;
 
 static void class_invalidate_cmeta(toad_class_t *klass) {
     if (klass) {
@@ -1119,7 +1120,7 @@ toad_class_t *toad_class_create(
 
     // Initialize prototype chain
     klass->prototype = NULL;
-    klass->type_id = next_class_type_id++;
+    klass->type_id = (uint64_t)atomic_fetch_add_explicit(&next_class_type_id, 1u, memory_order_relaxed);
     klass->static_field_version = 1;
     klass->is_abstract = 0;
     klass->is_interface = 0;

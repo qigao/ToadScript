@@ -249,6 +249,53 @@ spec("toad_script_basics") {
       check_true(after.context_bytes > before.context_bytes + 1024);
       toad_script_free(ctx);
     }
+
+    it("should count map containers in context_bytes and reject run_and_print when exhausted") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_memory_policy_t policy;
+      toad_script_memory_stats_t before;
+      toad_script_memory_stats_t after;
+
+      check_not_null(ctx);
+      check((toad_script_get_memory_stats(ctx, &before)) == (0));
+      check((toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_SANDBOX, &policy)) == (0));
+      policy.max_external_value_bytes = 64U * 1024U;
+      policy.max_task_bytes = 128U * 1024U;
+      policy.max_context_bytes = before.context_bytes + 256U * 1024U;
+      check((toad_script_set_memory_policy(ctx, &policy)) == (0));
+
+      check((toad_script_run(
+                 ctx,
+                 "bag = list();"
+                 "for (i = 0; i < 10; i = i + 1) { bag.push(map { payload: repeat(\"a\", 256) }); }")) ==
+            (0));
+      check((toad_script_get_memory_stats(ctx, &after)) == (0));
+      check_true(after.context_bytes > before.context_bytes + 8U * 1024U);
+
+      /* Exceed max_context_bytes via list/map container storage. */
+      check((toad_script_run(
+                 ctx,
+                 "for (i = 10; i < 200; i = i + 1) { bag.push(map { payload: repeat(\"b\", 256) }); }")) ==
+            (-1));
+      check((toad_script_get_error_code(ctx)) == (TOAD_SCRIPT_ERROR_OOM));
+      /* Exhausted context must also reject toad_script_run_and_print. */
+      check((toad_script_run_and_print(ctx, "x = 1;")) == (-1));
+      check((toad_script_get_error_code(ctx)) == (TOAD_SCRIPT_ERROR_STATE));
+      toad_script_free(ctx);
+    }
+
+    it("should invalidate JIT cache when environment functions are redefined") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check((toad_script_run_jit(ctx, "func f(x) { return x + 1; }")) == (0));
+      check((toad_script_run_jit(ctx, "ans = f(10);")) == (0));
+      check((int)toad_script_get_num(ctx, "ans") == 11);
+
+      check((toad_script_run_jit(ctx, "func f(x) { return x * 10; }")) == (0));
+      check((toad_script_run_jit(ctx, "ans = f(10);")) == (0));
+      check((int)toad_script_get_num(ctx, "ans") == 100);
+      toad_script_free(ctx);
+    }
   }
 
   describe("Context interruption") {
@@ -546,6 +593,118 @@ spec("toad_script_basics") {
       check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_PARSE));
       check_not_null(strstr(toad_script_get_error(ctx), "line 1"));
       check_not_null(strstr(toad_script_get_error(ctx), "near '*'"));
+      toad_script_free(ctx);
+    }
+
+    it("should reject invalid index l-value assignment without crashing") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check((toad_script_run(ctx, "bag = map {}; bag[\"k1\"] = repeat(\"a\", 16);")) == (-1));
+      check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_PARSE));
+      check_not_null(strstr(toad_script_get_error(ctx), "Invalid l-value"));
+      toad_script_free(ctx);
+    }
+
+    it("should evaluate chained member calls and typed array indexing in MIR without AST fallback") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check((toad_script_run(
+                 ctx,
+                 "n = list(1, 2, 3).length();"
+                 "ta = typed.i32([10, 20, 30]);"
+                 "v = ta[1];")) == (0));
+      check((int)toad_script_get_num(ctx, "n") == 3);
+      check((int)toad_script_get_num(ctx, "v") == 20);
+      check((toad_script_run(ctx, "bad = (123)[0];")) == (-1));
+      toad_script_free(ctx);
+    }
+
+    it("should evaluate optional chaining receivers once and support cross-run OOP functions") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *opt_script =
+          "class Probe {"
+          "  constructor() { this.calls = 0; }"
+          "  get(v) { this.calls += 1; return v; }"
+          "}"
+          "p = Probe();"
+          "r1 = p.get(map{a: map{b: 7}})?.a?.b;"
+          "r2 = p.get(null)?.a?.b;"
+          "r2_is_null = (r2 == null);"
+          "total_calls = p.calls;";
+      check_not_null(ctx);
+      check_not_null(ctx_jit);
+
+      check((toad_script_run(ctx, opt_script)) == (0));
+      check((int)toad_script_get_num(ctx, "total_calls") == 2);
+      check((int)toad_script_get_num(ctx, "r1") == 7);
+      check((int)toad_script_get_num(ctx, "r2_is_null") == 1);
+
+      check((toad_script_run_jit(ctx_jit, opt_script)) == (0));
+      check((int)toad_script_get_num(ctx_jit, "total_calls") == 2);
+      check((int)toad_script_get_num(ctx_jit, "r1") == 7);
+      check((int)toad_script_get_num(ctx_jit, "r2_is_null") == 1);
+
+      /* Cross-run persisted function body containing `new Box(v)` (exercises toad_node_copy) */
+      check((toad_script_run(
+                 ctx,
+                 "class Box { constructor(v) { this.v = v; } bump(d) { this.v += d; return this.v; } }"
+                 "func make_box(v) { return new Box(v); }")) == (0));
+      check((toad_script_run(ctx, "b = make_box(40); out = b.bump(2);")) == (0));
+      check((int)toad_script_get_num(ctx, "out") == 42);
+
+      toad_script_free(ctx_jit);
+      toad_script_free(ctx);
+    }
+
+    it("should support pipe with member calls, bare return, empty for, for-var-in, and bare map args") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+
+      check((toad_script_run(
+                 ctx,
+                 "func early(flag) { if (flag) { return; } return 9; }"
+                 "func read_opt(opts) { return opts.timeout + opts[\"extra-ms\"]; }"
+                 "v = [1, 2, 3, 4] |> vec.sum();"
+                 "s = 0; for (var x in [10, 20, 30]) { s += x; }"
+                 "n = 0; for (;;) { n += 1; if (n == 3) { break; } }"
+                 "e0 = early(1); e1 = early(0);"
+                 "opt_total = read_opt({timeout: 500, \"extra-ms\": 25});")) == (0));
+      check((int)toad_script_get_num(ctx, "v") == 10);
+      check((int)toad_script_get_num(ctx, "s") == 60);
+      check((int)toad_script_get_num(ctx, "n") == 3);
+      check((int)toad_script_get_num(ctx, "e0") == 0);
+      check((int)toad_script_get_num(ctx, "e1") == 9);
+      check((int)toad_script_get_num(ctx, "opt_total") == 525);
+
+      toad_script_free(ctx);
+    }
+
+    it("should reject duplicate default/rest/method params, stray break/continue, and invalid map ops in return") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+
+      check((toad_script_run(ctx, "func f(a = 1, a = 2) { return a; }")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "Duplicate parameter"));
+
+      check((toad_script_run(ctx, "func g(a, ...a) { return a; }")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "Duplicate parameter"));
+
+      check((toad_script_run(ctx, "class C { m(x, x) { return x; } }")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "Duplicate parameter"));
+
+      check((toad_script_run(ctx, "break;")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "break"));
+
+      check((toad_script_run(ctx, "continue;")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "continue"));
+
+      check((toad_script_run(ctx, "func bad() { return map{} + 1; }")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "Map"));
+
+      check((toad_script_run(ctx, "var map{a: 1 + 2} = map{a: 1};")) == (-1));
+      check_not_null(strstr(toad_script_get_error(ctx), "destructuring"));
+
       toad_script_free(ctx);
     }
   }

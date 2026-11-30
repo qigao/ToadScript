@@ -812,12 +812,17 @@ static uint64_t ts_hash_script(const char *s) {
 
 TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *script) {
   uint64_t exec_start_time = 0;
+  uint64_t env_epoch = 0;
+  int result;
 
   if (!ctx) return -1;
+  if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
+  ts_env_lock(ctx);
   if (ctx->memory_exhausted) {
     ctx->error_code = TOAD_SCRIPT_ERROR_STATE;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg),
              "memory policy: context is exhausted and must be recreated");
+    ts_env_unlock(ctx);
     return -1;
   }
   ctx->error_code = TOAD_SCRIPT_ERROR_NONE;
@@ -825,14 +830,17 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
   if (!script) {
     ctx->error_code = TOAD_SCRIPT_ERROR_ARGUMENT;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg), "JIT run error: script is NULL");
+    ts_env_unlock(ctx);
     return -1;
   }
 
-  /*  Check compile cache — skip parse/compile on hit */
+  /*  Check compile cache — skip parse/compile on hit when env structure matches */
   uint64_t hash = ts_hash_script(script);
   uint32_t slot = (uint32_t)(hash % TS_JIT_CACHE_SIZE);
-  if (ctx->jit_cache[slot].hash == hash && ctx->jit_cache[slot].script &&
-      strcmp(ctx->jit_cache[slot].script, script) == 0 && ctx->jit_cache[slot].fn_ptr) {
+  env_epoch = ctx->env.structure_epoch;
+  if (ctx->jit_cache[slot].hash == hash && ctx->jit_cache[slot].env_epoch == env_epoch &&
+      ctx->jit_cache[slot].script && strcmp(ctx->jit_cache[slot].script, script) == 0 &&
+      ctx->jit_cache[slot].fn_ptr) {
     ctx->jit_cache[slot].access_count++; // 直接映射缓存；access_count 仅供未来 LRU 使用
 
     // 记录缓存命中统计
@@ -842,14 +850,16 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
       exec_start_time = ts_get_time_us();
     }
 
-    int result = ts_jit_exec_fn(ctx, ctx->jit_cache[slot].fn_ptr);
+    result = ts_jit_exec_fn(ctx, ctx->jit_cache[slot].fn_ptr);
 
     // 记录执行时间
     if (ctx->jit_stats_enabled) {
       ctx->jit_stats.total_exec_time_us += ts_get_time_us() - exec_start_time;
     }
 
-    return ts_memory_finish_run(ctx, result);
+    result = ts_memory_finish_run(ctx, result);
+    ts_env_unlock(ctx);
+    return result;
   }
 
   // 记录缓存未命中
@@ -859,7 +869,10 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
 
   /* Cache miss — full compile. Unsupported scripts must fail instead of
    * silently running through the interpreter. */
-  if (toad_script_compile_mir(ctx, script) != 0) return -1;
+  if (toad_script_compile_mir(ctx, script) != 0) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
 
   /* Store in cache. A failed script copy leaves the slot empty so a later
    * lookup cannot match a partial (script == NULL) entry. */
@@ -867,10 +880,12 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
   ctx->jit_cache[slot].script = strdup(script);
   if (!ctx->jit_cache[slot].script) {
     ctx->jit_cache[slot].hash = 0;
+    ctx->jit_cache[slot].env_epoch = 0;
     ctx->jit_cache[slot].fn_ptr = NULL;
     ctx->jit_cache[slot].access_count = 0;
   } else {
     ctx->jit_cache[slot].hash = hash;
+    ctx->jit_cache[slot].env_epoch = env_epoch;
     ctx->jit_cache[slot].fn_ptr = ctx->mir_last_fn;
     ctx->jit_cache[slot].access_count = 1; // 初始化访问计数
   }
@@ -881,12 +896,14 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
     exec_start_time = ts_get_time_us();
   }
 
-  int result = toad_script_exec_jit(ctx);
+  result = toad_script_exec_jit(ctx);
 
   // 记录执行时间
   if (ctx->jit_stats_enabled) {
     ctx->jit_stats.total_exec_time_us += ts_get_time_us() - exec_start_time;
   }
 
-  return ts_memory_finish_run(ctx, result);
+  result = ts_memory_finish_run(ctx, result);
+  ts_env_unlock(ctx);
+  return result;
 }

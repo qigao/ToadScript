@@ -3,9 +3,9 @@
  * @brief Toad host adapter over the canonical Salts plugin registry.
  */
 #include <toad/plugin_loader.h>
+#include <toad/engine.h>
 #include "plugin_databind.h"
 #include "plugin_function.h"
-#include "../../../engine/src/runtime_internal.h"
 
 #include <float.h>
 #include <limits.h>

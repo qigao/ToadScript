@@ -1,0 +1,47 @@
+{
+  "include": ["Platforms.json", "Tools.json"],
+  "env": [
+    "LLVM_MINGW_ROOT",
+    "VSDEVCMD_BAT",
+    "ANDROID_NDK_TOOLCHAIN_DIR",
+    "VCPKG_INSTALLED_DIR",
+    "SALTS_BASE_ROOT",
+    "CMETA_ROOT",
+    "SALTS_UTILS_ROOT",
+    "SALTSCORE_ROOT",
+    "CHTTP_ROOT",
+    "TURBOSCRIPT_MSVC_VCPKG_INSTALLED_DIR",
+    "TURBOSCRIPT_MSVC_SALTS_BASE_ROOT",
+    "TURBOSCRIPT_MSVC_CMETA_ROOT",
+    "TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT",
+    "TURBOSCRIPT_MSVC_SALTSCORE_ROOT",
+    "TURBOSCRIPT_MSVC_CHTTP_ROOT",
+    "TURBOSCRIPT_RE2C_ROOT",
+    "LEMON_ROOT"
+  ],
+  "tools": {
+    "deps-sync": {
+      "program": "python",
+      "args": ["$root/scripts/sync_deps.py", "--manifest", "$root/ExternalDeps.json"]
+    }
+  },
+  "defaultPreset": "tools",
+  "modules": ["tools"],
+  "presets": {
+    "tools": {
+      "config": "release",
+      "buildDir": "../build/slate-tools",
+      "cStd": "gnu11",
+      "cxxStd": "gnu++17",
+      "tests": true
+    },
+    "tools-msvc": {
+      "inherits": "tools",
+      "targetPlatform": "windows-x64",
+      "toolchain": "msvc-win64",
+      "vsDevCmd": "${envPath:VSDEVCMD_BAT}",
+      "cStd": "c11",
+      "cxxStd": "c++17"
+    }
+  }
+}

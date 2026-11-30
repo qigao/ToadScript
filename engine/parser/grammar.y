@@ -7,7 +7,7 @@
 %token_prefix toad_TOKEN_
 %token_type {toad_token_t}
 %default_type {toad_node_t*}
-%stack_size 256
+%stack_size 1024
 
 %extra_argument {toad_parse_ctx_t *ctx}
 
@@ -75,8 +75,12 @@ static vstr toad_unescape_to_arena(toad_parse_ctx_t *ctx, const char *s, size_t 
                 case 'n': d[len++] = '\n'; break;
                 case 'r': d[len++] = '\r'; break;
                 case 't': d[len++] = '\t'; break;
+                case 'b': d[len++] = '\b'; break;
+                case 'f': d[len++] = '\f'; break;
+                case 'v': d[len++] = '\v'; break;
                 case '\\': d[len++] = '\\'; break;
                 case '"': d[len++] = '"'; break;
+                case '\'': d[len++] = '\''; break;
                 case '0': d[len++] = '\0'; break;
                 default: d[len++] = s[i]; break;
             }
@@ -86,6 +90,134 @@ static vstr toad_unescape_to_arena(toad_parse_ctx_t *ctx, const char *s, size_t 
     }
     d[len] = '\0';
     return vstr_from_buf(d, len);
+}
+
+static void toad_record_parse_error(toad_parse_ctx_t *ctx, int fatal, const char *fmt, ...);
+
+static char *toad_unescape_cstr(toad_parse_ctx_t *ctx, const char *s, size_t n) {
+    vstr unescaped = toad_unescape_to_arena(ctx, s, n);
+    return (char*)unescaped.data;
+}
+
+static int toad_arena_push_node(toad_parse_ctx_t *ctx, toad_node_t ***items,
+                                size_t *count, toad_node_t *elem) {
+    size_t old_count;
+    if (!ctx || !items || !count) return 0;
+    old_count = *count;
+    if (old_count == 0) {
+        toad_node_t **buf = (toad_node_t**)mem_alloc(ctx->arena, 4 * sizeof(toad_node_t*));
+        if (!buf) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        buf[0] = elem;
+        *items = buf;
+        *count = 1;
+        return 1;
+    }
+    if (old_count >= 4 && (old_count & (old_count - 1)) == 0) {
+        size_t new_cap = old_count * 2;
+        if (new_cap < old_count || new_cap > SIZE_MAX / sizeof(toad_node_t*)) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        toad_node_t **buf = (toad_node_t**)mem_alloc(ctx->arena, new_cap * sizeof(toad_node_t*));
+        if (!buf) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        if (*items) memcpy(buf, *items, old_count * sizeof(toad_node_t*));
+        *items = buf;
+    }
+    (*items)[old_count] = elem;
+    *count = old_count + 1;
+    return 1;
+}
+
+static int toad_arena_push_map_entry(toad_parse_ctx_t *ctx, toad_node_t *map_node,
+                                     char *key, toad_node_t *value) {
+    size_t old_count;
+    if (!ctx || !map_node) return 0;
+    old_count = map_node->data.map_literal.count;
+    if (old_count == 0) {
+        char **keys = (char**)mem_alloc(ctx->arena, 4 * sizeof(char*));
+        toad_node_t **vals = (toad_node_t**)mem_alloc(ctx->arena, 4 * sizeof(toad_node_t*));
+        if (!keys || !vals) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        keys[0] = key;
+        vals[0] = value;
+        map_node->data.map_literal.keys = keys;
+        map_node->data.map_literal.values = vals;
+        map_node->data.map_literal.count = 1;
+        return 1;
+    }
+    if (old_count >= 4 && (old_count & (old_count - 1)) == 0) {
+        size_t new_cap = old_count * 2;
+        if (new_cap < old_count || new_cap > SIZE_MAX / sizeof(toad_node_t*)) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        char **keys = (char**)mem_alloc(ctx->arena, new_cap * sizeof(char*));
+        toad_node_t **vals = (toad_node_t**)mem_alloc(ctx->arena, new_cap * sizeof(toad_node_t*));
+        if (!keys || !vals) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        if (map_node->data.map_literal.keys) {
+            memcpy(keys, map_node->data.map_literal.keys, old_count * sizeof(char*));
+        }
+        if (map_node->data.map_literal.values) {
+            memcpy(vals, map_node->data.map_literal.values, old_count * sizeof(toad_node_t*));
+        }
+        map_node->data.map_literal.keys = keys;
+        map_node->data.map_literal.values = vals;
+    }
+    map_node->data.map_literal.keys[old_count] = key;
+    map_node->data.map_literal.values[old_count] = value;
+    map_node->data.map_literal.count = old_count + 1;
+    return 1;
+}
+
+static int toad_arena_push_switch_case(toad_parse_ctx_t *ctx, toad_node_t *sw,
+                                       toad_node_t *case_val, toad_node_t *case_body) {
+    size_t old_count;
+    if (!ctx || !sw) return 0;
+    old_count = sw->data.switch_stmt.case_count;
+    if (old_count == 0) {
+        toad_node_t **buf = (toad_node_t**)mem_alloc(ctx->arena, 8 * sizeof(toad_node_t*));
+        if (!buf) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        buf[0] = case_val;
+        buf[1] = case_body;
+        sw->data.switch_stmt.cases = buf;
+        sw->data.switch_stmt.case_count = 1;
+        return 1;
+    }
+    if (old_count >= 4 && (old_count & (old_count - 1)) == 0) {
+        size_t new_cap = old_count * 2;
+        if (new_cap < old_count || new_cap > SIZE_MAX / (2 * sizeof(toad_node_t*))) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        toad_node_t **buf =
+            (toad_node_t**)mem_alloc(ctx->arena, new_cap * 2 * sizeof(toad_node_t*));
+        if (!buf) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            return 0;
+        }
+        if (sw->data.switch_stmt.cases) {
+            memcpy(buf, sw->data.switch_stmt.cases, old_count * 2 * sizeof(toad_node_t*));
+        }
+        sw->data.switch_stmt.cases = buf;
+    }
+    sw->data.switch_stmt.cases[old_count * 2] = case_val;
+    sw->data.switch_stmt.cases[old_count * 2 + 1] = case_body;
+    sw->data.switch_stmt.case_count = old_count + 1;
+    return 1;
 }
 
 static void toad_record_parse_error(toad_parse_ctx_t *ctx, int fatal, const char *fmt, ...) {
@@ -318,31 +450,117 @@ static toad_node_t *toad_make_type_name(toad_parse_ctx_t *ctx, const char *name,
     return node;
 }
 
+static toad_node_t *toad_copy_compound_receiver(toad_parse_ctx_t *ctx, const toad_node_t *node) {
+    if (!ctx || !node) return NULL;
+    if (node->type == TOAD_NODE_VARIABLE) {
+        return toad_copy_variable(ctx, node);
+    }
+    if (node->type == TOAD_NODE_THIS) {
+        toad_node_t *copy = toad_node_new(ctx, TOAD_NODE_THIS);
+        if (copy) toad_node_copy_pos(copy, node);
+        return copy;
+    }
+    return NULL;
+}
+
 static toad_node_t *toad_make_compound_assign(toad_parse_ctx_t *ctx, toad_node_t *target,
                                                   int op, toad_node_t *value,
                                                   const toad_token_t *token) {
     toad_node_t *expr = NULL;
     toad_node_t *assign = NULL;
 
-    if (!target || target->type != TOAD_NODE_VARIABLE) {
+    if (!target || !value) {
         toad_record_parse_error(ctx, 1, "Invalid assignment target");
         return NULL;
     }
 
-    expr = toad_node_new(ctx, TOAD_NODE_BINARY_OP);
-    if (!expr) return NULL;
-    expr->data.binary.op = op;
-    expr->data.binary.left = toad_copy_variable(ctx, target);
-    expr->data.binary.right = value;
-    toad_node_set_pos(expr, token);
+    if (target->type == TOAD_NODE_VARIABLE) {
+        toad_node_t *lhs_copy = toad_copy_variable(ctx, target);
+        if (!lhs_copy) return NULL;
 
-    assign = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
-    if (!assign) return NULL;
-    assign->data.assignment.name =
-        toad_strdup(ctx, target->data.variable.name, strlen(target->data.variable.name));
-    assign->data.assignment.value = expr;
-    toad_node_set_pos(assign, token);
-    return assign;
+        expr = toad_node_new(ctx, TOAD_NODE_BINARY_OP);
+        if (!expr) return NULL;
+        expr->data.binary.op = op;
+        expr->data.binary.left = lhs_copy;
+        expr->data.binary.right = value;
+        toad_node_set_pos(expr, token);
+
+        assign = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
+        if (!assign) return NULL;
+        assign->data.assignment.name =
+            toad_strdup(ctx, target->data.variable.name, strlen(target->data.variable.name));
+        assign->data.assignment.value = expr;
+        toad_node_set_pos(assign, token);
+        return assign;
+    }
+
+    if (target->type == TOAD_NODE_MEMBER_ACCESS &&
+        !target->data.member_access.optional &&
+        target->data.member_access.object &&
+        target->data.member_access.member) {
+        toad_node_t *recv_copy = toad_copy_compound_receiver(ctx, target->data.member_access.object);
+        if (!recv_copy) {
+            toad_record_parse_error(ctx, 1, "Invalid compound assignment receiver");
+            return NULL;
+        }
+        toad_node_t *read_member = toad_node_new(ctx, TOAD_NODE_MEMBER_ACCESS);
+        if (!read_member) return NULL;
+        read_member->data.member_access.object = recv_copy;
+        read_member->data.member_access.member =
+            toad_strdup(ctx, target->data.member_access.member,
+                        strlen(target->data.member_access.member));
+        read_member->data.member_access.optional = 0;
+        toad_node_copy_pos(read_member, target);
+
+        expr = toad_node_new(ctx, TOAD_NODE_BINARY_OP);
+        if (!expr) return NULL;
+        expr->data.binary.op = op;
+        expr->data.binary.left = read_member;
+        expr->data.binary.right = value;
+        toad_node_set_pos(expr, token);
+
+        assign = toad_node_new(ctx, TOAD_NODE_MEMBER_SET);
+        if (!assign) return NULL;
+        assign->data.member_set.object = target->data.member_access.object;
+        assign->data.member_set.member =
+            toad_strdup(ctx, target->data.member_access.member,
+                        strlen(target->data.member_access.member));
+        assign->data.member_set.value = expr;
+        toad_node_set_pos(assign, token);
+        return assign;
+    }
+
+    toad_record_parse_error(ctx, 1, "Invalid assignment target");
+    return NULL;
+}
+
+static int toad_apply_access_modifier(toad_parse_ctx_t *ctx, int *slot, int level) {
+    if (!slot) return 0;
+    if (*slot != -1) {
+        toad_record_parse_error(ctx, 1, "Duplicate or conflicting access modifier");
+        return 0;
+    }
+    *slot = level;
+    return 1;
+}
+
+static int toad_apply_flag_modifier(toad_parse_ctx_t *ctx, int *slot, const char *name) {
+    if (!slot) return 0;
+    if (*slot != 0) {
+        toad_record_parse_error(ctx, 1, "Duplicate '%s' modifier", name);
+        return 0;
+    }
+    *slot = 1;
+    return 1;
+}
+
+static void toad_finalize_member_access(toad_node_t *member) {
+    if (!member) return;
+    if (member->type == TOAD_NODE_METHOD && member->data.method.access_level < 0) {
+        member->data.method.access_level = TOAD_ACCESS_PUBLIC;
+    } else if (member->type == TOAD_NODE_FIELD_DECL && member->data.field_decl.access_level < 0) {
+        member->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
+    }
 }
 
 static void toad_init_class_def(toad_node_t *node) {
@@ -383,6 +601,7 @@ static void toad_set_class_interfaces(toad_parse_ctx_t *ctx,
 %token ASYNC.
 %token AWAIT.
 %token REGEX.
+%token STRUCT.
 // TODO: 协程语法暂时禁用，存在 16 个解析冲突
 // %token YIELD.
 // %token FUNC_GENERATOR.
@@ -407,14 +626,14 @@ static void toad_set_class_interfaces(toad_parse_ctx_t *ctx,
 
 // Precedence (lowest to highest)
 %left SEMICOLON.
-%left RETURN BREAK CONTINUE FUNC MAP TRY CATCH THROW. // Low precedence for flow control
+%left RETURN BREAK CONTINUE FUNC MAP STRUCT TRY CATCH THROW. // Low precedence for flow control
 %right EQUAL ASSIGN_ADD ASSIGN_SUB ASSIGN_MUL ASSIGN_DIV.
 %right ARROW.
 %right QUESTION. // Ternary operator
 %nonassoc LOWER_THAN_ELSE.
 %nonassoc ELSE ELIF.
+%left PIPE. // Pipe operator |> (lower than logical/comparison/arithmetic, above assignment)
 %left OR.
-%left PIPE. // Pipe operator |>
 %left AND.
 %left EQ NE.
 %left INSTANCEOF. // instanceof operator (same level as equality)
@@ -436,8 +655,10 @@ start ::= block_content(E). {
 // Block Content (Handles optional trailing semicolon and empty blocks)
 block_content(A) ::= . {
     A = toad_node_new(ctx, TOAD_NODE_BLOCK);
-    A->data.block.count = 0;
-    A->data.block.statements = NULL;
+    if (A) {
+        A->data.block.count = 0;
+        A->data.block.statements = NULL;
+    }
 }
 
 block_content(A) ::= stmts(S). {
@@ -463,30 +684,31 @@ block(A) ::= LBRACE error RBRACE(OP). {
 }
 
 stmts(A) ::= stmt(S). {
-    A = toad_node_new(ctx, TOAD_NODE_BLOCK);
-    if (A) {
-        if (S->type == TOAD_NODE_BLOCK && S->data.block.count == 0) {
+    if (!S) {
+        A = NULL;
+    } else {
+        A = toad_node_new(ctx, TOAD_NODE_BLOCK);
+        if (A) {
             A->data.block.count = 0;
             A->data.block.statements = NULL;
-        } else {
-            A->data.block.count = 1;
-            A->data.block.statements = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-            A->data.block.statements[0] = S;
+            if (!(S->type == TOAD_NODE_BLOCK && S->data.block.count == 0)) {
+                if (!toad_arena_push_node(ctx, &A->data.block.statements, &A->data.block.count, S)) {
+                    A = NULL;
+                }
+            }
+            toad_node_copy_pos(A, S);
         }
-        toad_node_copy_pos(A, S);
     }
 }
 
 stmts(A) ::= stmts(L) stmt(R). {
     A = L;
-    if (R->type == TOAD_NODE_BLOCK && R->data.block.count == 0) {
+    if (!L || !R) {
+        A = NULL;
+    } else if (R->type == TOAD_NODE_BLOCK && R->data.block.count == 0) {
         // Skip empty statement
-    } else {
-        A->data.block.count++;
-        toad_node_t **new_stmts = (toad_node_t**)mem_alloc(ctx->arena, A->data.block.count * sizeof(toad_node_t*));
-        memcpy(new_stmts, L->data.block.statements, (A->data.block.count-1) * sizeof(toad_node_t*));
-        new_stmts[A->data.block.count-1] = R;
-        A->data.block.statements = new_stmts;
+    } else if (!toad_arena_push_node(ctx, &A->data.block.statements, &A->data.block.count, R)) {
+        A = NULL;
     }
 }
 
@@ -538,7 +760,10 @@ expr(A) ::= WHILE(OP) LPAREN expr(C) RPAREN expr(B). {
     }
 }
 
-expr(A) ::= FOR(OP) LPAREN expr(I) SEMICOLON expr(C) SEMICOLON expr(P) RPAREN expr(B). {
+for_expr_opt(A) ::= . { A = NULL; }
+for_expr_opt(A) ::= expr(E). { A = E; }
+
+expr(A) ::= FOR(OP) LPAREN for_expr_opt(I) SEMICOLON for_expr_opt(C) SEMICOLON for_expr_opt(P) RPAREN expr(B). {
     A = toad_node_new(ctx, TOAD_NODE_FOR);
     if (A) {
         A->data.for_loop.init = I;
@@ -549,8 +774,18 @@ expr(A) ::= FOR(OP) LPAREN expr(I) SEMICOLON expr(C) SEMICOLON expr(P) RPAREN ex
     }
 }
 
-// For-in loop: for (x in collection) { ... }
+// For-in loop: for (x in collection) { ... } and for (var x in collection) { ... }
 expr(A) ::= FOR(OP) LPAREN VARIABLE(V) IN expr(C) RPAREN expr(B). {
+    A = toad_node_new(ctx, TOAD_NODE_FOR_IN);
+    if (A) {
+        A->data.for_in.var_name = toad_strdup(ctx, V.start, V.length);
+        A->data.for_in.collection = C;
+        A->data.for_in.body = B;
+        toad_node_set_pos(A, &OP);
+    }
+}
+
+expr(A) ::= FOR(OP) LPAREN VAR VARIABLE(V) IN expr(C) RPAREN expr(B). {
     A = toad_node_new(ctx, TOAD_NODE_FOR_IN);
     if (A) {
         A->data.for_in.var_name = toad_strdup(ctx, V.start, V.length);
@@ -571,37 +806,38 @@ expr(A) ::= DO(OP) expr(B) WHILE LPAREN expr(C) RPAREN. {
 
 expr(A) ::= SWITCH(OP) LPAREN expr(V) RPAREN LBRACE switch_cases(C) RBRACE. {
     A = toad_node_new(ctx, TOAD_NODE_SWITCH);
-    if (A) {
+    if (A && C) {
         A->data.switch_stmt.value = V;
         A->data.switch_stmt.cases = C->data.switch_stmt.cases;
         A->data.switch_stmt.case_count = C->data.switch_stmt.case_count;
         A->data.switch_stmt.default_case = C->data.switch_stmt.default_case;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
 switch_cases(A) ::= . {
     A = toad_node_new(ctx, TOAD_NODE_SWITCH);
-    A->data.switch_stmt.cases = NULL;
-    A->data.switch_stmt.case_count = 0;
-    A->data.switch_stmt.default_case = NULL;
+    if (A) {
+        A->data.switch_stmt.cases = NULL;
+        A->data.switch_stmt.case_count = 0;
+        A->data.switch_stmt.default_case = NULL;
+    }
 }
 
 switch_cases(A) ::= switch_cases(L) CASE expr(V) COLON block_content(B). {
     A = L;
-    A->data.switch_stmt.case_count++;
-    toad_node_t **new_cases = (toad_node_t**)mem_alloc(ctx->arena, A->data.switch_stmt.case_count * 2 * sizeof(toad_node_t*));
-    if (A->data.switch_stmt.case_count > 1) {
-        memcpy(new_cases, A->data.switch_stmt.cases, (A->data.switch_stmt.case_count - 1) * 2 * sizeof(toad_node_t*));
+    if (!A || !toad_arena_push_switch_case(ctx, A, V, B)) {
+        A = NULL;
     }
-    new_cases[(A->data.switch_stmt.case_count - 1) * 2] = V;
-    new_cases[(A->data.switch_stmt.case_count - 1) * 2 + 1] = B;
-    A->data.switch_stmt.cases = new_cases;
 }
 
 switch_cases(A) ::= switch_cases(L) DEFAULT COLON block_content(B). {
     A = L;
-    A->data.switch_stmt.default_case = B;
+    if (A) {
+        A->data.switch_stmt.default_case = B;
+    }
 }
 
 expr(A) ::= BREAK(OP). {
@@ -625,6 +861,15 @@ expr(A) ::= RETURN(OP) expr(V). {
     if (A) {
         A->data.flow.type = toad_TOKEN_RETURN;
         A->data.flow.value = V;
+        toad_node_set_pos(A, &OP);
+    }
+}
+
+stmt(A) ::= RETURN(OP) SEMICOLON. {
+    A = toad_node_new(ctx, TOAD_NODE_FLOW);
+    if (A) {
+        A->data.flow.type = toad_TOKEN_RETURN;
+        A->data.flow.value = NULL;
         toad_node_set_pos(A, &OP);
     }
 }
@@ -828,28 +1073,28 @@ expr(A) ::= YIELD(OP). {
 
 // Support JS-style assignment: x = 10 or f(x) = ...
 expr(A) ::= expr(B) EQUAL(OP) expr(C). {
-    if (B->type == TOAD_NODE_VARIABLE) {
-        if (C && C->type == TOAD_NODE_FUNCTION_DEFINITION && C->data.func_def.name == NULL) {
-            // Assigning anonymous function to a variable natively names the function
-            C->data.func_def.name = toad_strdup(ctx, B->data.variable.name, strlen(B->data.variable.name));
-            A = C; // Just emit it directly as a named function definition!
+    if (!B || !C) {
+        A = NULL;
+    } else if (B->type == TOAD_NODE_VARIABLE) {
+        A = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
+        if (A) {
+            A->data.assignment.name = toad_strdup(ctx, B->data.variable.name, strlen(B->data.variable.name));
+            A->data.assignment.value = C;
             toad_node_set_pos(A, &OP);
-        } else {
-            A = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
-            if (A) {
-                A->data.assignment.name = toad_strdup(ctx, B->data.variable.name, strlen(B->data.variable.name));
-                A->data.assignment.value = C;
-                toad_node_set_pos(A, &OP);
-            }
         }
     } else if (B->type == TOAD_NODE_MEMBER_ACCESS) {
-        // Member assignment: obj.key = val
-        A = toad_node_new(ctx, TOAD_NODE_MEMBER_SET);
-        if (A) {
-            A->data.member_set.object = B->data.member_access.object;
-            A->data.member_set.member = toad_strdup(ctx, B->data.member_access.member, strlen(B->data.member_access.member));
-            A->data.member_set.value = C;
-            toad_node_set_pos(A, &OP);
+        if (B->data.member_access.optional) {
+            toad_record_parse_error(ctx, 1, "Invalid l-value for assignment");
+            A = NULL;
+        } else {
+            // Member assignment: obj.key = val
+            A = toad_node_new(ctx, TOAD_NODE_MEMBER_SET);
+            if (A) {
+                A->data.member_set.object = B->data.member_access.object;
+                A->data.member_set.member = toad_strdup(ctx, B->data.member_access.member, strlen(B->data.member_access.member));
+                A->data.member_set.value = C;
+                toad_node_set_pos(A, &OP);
+            }
         }
     } else if (B->type == TOAD_NODE_SUPER &&
                B->data.super_expr.member != NULL &&
@@ -876,7 +1121,9 @@ expr(A) ::= expr(B) EQUAL(OP) expr(C). {
         int valid = 1;
         for (size_t i = 0; i < B->data.function.arg_count; ++i) {
             toad_node_t *arg = B->data.function.args[i];
-            if (arg->type != TOAD_NODE_VARIABLE && arg->type != TOAD_NODE_VECTOR && arg->type != TOAD_NODE_MAP_LITERAL) {
+            if (!arg || (arg->type != TOAD_NODE_VARIABLE &&
+                         arg->type != TOAD_NODE_VECTOR &&
+                         arg->type != TOAD_NODE_MAP_LITERAL)) {
                 valid = 0;
                 break;
             }
@@ -889,12 +1136,22 @@ expr(A) ::= expr(B) EQUAL(OP) expr(C). {
             if (A) {
                 A->data.func_def.name = toad_strdup(ctx, B->data.function.name, strlen(B->data.function.name));
                 A->data.func_def.arg_count = B->data.function.arg_count;
-                A->data.func_def.arg_params = (toad_node_t**)mem_alloc(ctx->arena, A->data.func_def.arg_count * sizeof(toad_node_t*));
-                for (size_t i = 0; i < A->data.func_def.arg_count; ++i) {
-                    A->data.func_def.arg_params[i] = B->data.function.args[i];
+                A->data.func_def.arg_params = NULL;
+                if (A->data.func_def.arg_count > 0) {
+                    A->data.func_def.arg_params = (toad_node_t**)mem_alloc(ctx->arena, A->data.func_def.arg_count * sizeof(toad_node_t*));
+                    if (!A->data.func_def.arg_params) {
+                        toad_record_parse_error(ctx, 1, "Parser out of memory");
+                        A = NULL;
+                    } else {
+                        for (size_t i = 0; i < A->data.func_def.arg_count; ++i) {
+                            A->data.func_def.arg_params[i] = B->data.function.args[i];
+                        }
+                    }
                 }
-                A->data.func_def.body = C;
-                toad_node_set_pos(A, &OP);
+                if (A) {
+                    A->data.func_def.body = C;
+                    toad_node_set_pos(A, &OP);
+                }
             }
         }
     } else {
@@ -904,75 +1161,75 @@ expr(A) ::= expr(B) EQUAL(OP) expr(C). {
 }
 
 expr(A) ::= VAR(OP) VARIABLE(V) EQUAL expr(C). {
-    if (C && C->type == TOAD_NODE_FUNCTION_DEFINITION && C->data.func_def.name == NULL) {
-        C->data.func_def.name = toad_strdup(ctx, V.start, V.length);
-        A = C;
+    A = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
+    if (A) {
+        A->data.assignment.name = toad_strdup(ctx, V.start, V.length);
+        A->data.assignment.value = C;
         toad_node_set_pos(A, &OP);
-    } else {
-        A = toad_node_new(ctx, TOAD_NODE_ASSIGNMENT);
-        if (A) {
-            A->data.assignment.name = toad_strdup(ctx, V.start, V.length);
-            A->data.assignment.value = C;
-            toad_node_set_pos(A, &OP);
-        }
     }
 }
 
 expr(A) ::= VAR(OP) LBRACKET vector_elements(V) RBRACKET EQUAL expr(C). {
     toad_node_t *lhs = toad_node_new(ctx, TOAD_NODE_VECTOR);
-    lhs->data.vector.elements = V->data.vector.elements;
-    lhs->data.vector.count = V->data.vector.count;
-
     A = toad_node_new(ctx, TOAD_NODE_DESTRUCTURING_ASSIGNMENT);
-    A->data.destructuring.targets = lhs;
-    A->data.destructuring.value = C;
-    A->data.destructuring.is_constant = 0;
-    toad_node_set_pos(A, &OP);
+    if (A && lhs && V) {
+        lhs->data.vector.elements = V->data.vector.elements;
+        lhs->data.vector.count = V->data.vector.count;
+        A->data.destructuring.targets = lhs;
+        A->data.destructuring.value = C;
+        A->data.destructuring.is_constant = 0;
+        toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
+    }
 }
 
 expr(A) ::= VAR(OP) MAP LBRACE map_entries(E) RBRACE EQUAL expr(C). {
     A = toad_node_new(ctx, TOAD_NODE_DESTRUCTURING_ASSIGNMENT);
-    A->data.destructuring.targets = E;
-    A->data.destructuring.value = C;
-    A->data.destructuring.is_constant = 0;
-    toad_node_set_pos(A, &OP);
+    if (A && E) {
+        A->data.destructuring.targets = E;
+        A->data.destructuring.value = C;
+        A->data.destructuring.is_constant = 0;
+        toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
+    }
 }
 
 expr(A) ::= CONST(OP) VARIABLE(V) EQUAL expr(C). {
-    if (C && C->type == TOAD_NODE_FUNCTION_DEFINITION && C->data.func_def.name == NULL) {
-        C->data.func_def.name = toad_strdup(ctx, V.start, V.length);
-        // We can't easily mark function definitions as "constant" in the same way as variables
-        // but since we don't have function re-assignment checks yet, this is fine.
-        A = C;
+    A = toad_node_new(ctx, TOAD_NODE_CONSTANT_DECL);
+    if (A) {
+        A->data.assignment.name = toad_strdup(ctx, V.start, V.length);
+        A->data.assignment.value = C;
         toad_node_set_pos(A, &OP);
-    } else {
-        A = toad_node_new(ctx, TOAD_NODE_CONSTANT_DECL);
-        if (A) {
-            A->data.assignment.name = toad_strdup(ctx, V.start, V.length);
-            A->data.assignment.value = C;
-            toad_node_set_pos(A, &OP);
-        }
     }
 }
 
 expr(A) ::= CONST(OP) LBRACKET vector_elements(V) RBRACKET EQUAL expr(C). {
     toad_node_t *lhs = toad_node_new(ctx, TOAD_NODE_VECTOR);
-    lhs->data.vector.elements = V->data.vector.elements;
-    lhs->data.vector.count = V->data.vector.count;
-
     A = toad_node_new(ctx, TOAD_NODE_DESTRUCTURING_ASSIGNMENT);
-    A->data.destructuring.targets = lhs;
-    A->data.destructuring.value = C;
-    A->data.destructuring.is_constant = 1;
-    toad_node_set_pos(A, &OP);
+    if (A && lhs && V) {
+        lhs->data.vector.elements = V->data.vector.elements;
+        lhs->data.vector.count = V->data.vector.count;
+        A->data.destructuring.targets = lhs;
+        A->data.destructuring.value = C;
+        A->data.destructuring.is_constant = 1;
+        toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
+    }
 }
 
 expr(A) ::= CONST(OP) MAP LBRACE map_entries(E) RBRACE EQUAL expr(C). {
     A = toad_node_new(ctx, TOAD_NODE_DESTRUCTURING_ASSIGNMENT);
-    A->data.destructuring.targets = E;
-    A->data.destructuring.value = C;
-    A->data.destructuring.is_constant = 1;
-    toad_node_set_pos(A, &OP);
+    if (A && E) {
+        A->data.destructuring.targets = E;
+        A->data.destructuring.value = C;
+        A->data.destructuring.is_constant = 1;
+        toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
+    }
 }
 
 // Assignment - Compound (e.g. +=) maps to x := x + c
@@ -1063,14 +1320,18 @@ expr(A) ::= LPAREN expr(B) RPAREN. {
 
 expr(A) ::= NUMBER(N). {
     A = toad_node_new(ctx, TOAD_NODE_NUMBER);
-    A->data.number = N.num_value;
-    toad_node_set_pos(A, &N);
+    if (A) {
+        A->data.number = N.num_value;
+        toad_node_set_pos(A, &N);
+    }
 }
 
 expr(A) ::= INTEGER(N). {
     A = toad_node_new(ctx, TOAD_NODE_INTEGER);
-    A->data.integer = (int64_t)N.num_value;
-    toad_node_set_pos(A, &N);
+    if (A) {
+        A->data.integer = N.int_value;
+        toad_node_set_pos(A, &N);
+    }
 }
 
 expr(A) ::= STRING(S). {
@@ -1108,7 +1369,7 @@ expr(A) ::= VARIABLE(V). {
 }
 
 expr(A) ::= expr(F) LPAREN expr(E) RPAREN. {
-    if (F->type != TOAD_NODE_VARIABLE) {
+    if (!F || F->type != TOAD_NODE_VARIABLE) {
         toad_record_parse_error(ctx, 1, "Invalid function call");
         A = NULL;
     } else {
@@ -1117,14 +1378,19 @@ expr(A) ::= expr(F) LPAREN expr(E) RPAREN. {
             A->data.function.name = toad_strdup(ctx, F->data.variable.name, strlen(F->data.variable.name));
             A->data.function.arg_count = 1;
             A->data.function.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-            A->data.function.args[0] = E;
-            toad_node_copy_pos(A, F);
+            if (!A->data.function.args) {
+                toad_record_parse_error(ctx, 1, "Parser out of memory");
+                A = NULL;
+            } else {
+                A->data.function.args[0] = E;
+                toad_node_copy_pos(A, F);
+            }
         }
     }
 }
 
 expr(A) ::= expr(F) LPAREN expr_list_2plus(L) RPAREN. {
-    if (F->type != TOAD_NODE_VARIABLE) {
+    if (!F || !L || F->type != TOAD_NODE_VARIABLE) {
         toad_record_parse_error(ctx, 1, "Invalid function call");
         A = NULL;
     } else {
@@ -1139,7 +1405,7 @@ expr(A) ::= expr(F) LPAREN expr_list_2plus(L) RPAREN. {
 }
 
 expr(A) ::= expr(F) LPAREN RPAREN. {
-    if (F->type != TOAD_NODE_VARIABLE) {
+    if (!F || F->type != TOAD_NODE_VARIABLE) {
         toad_record_parse_error(ctx, 1, "Invalid function call");
         A = NULL;
     } else {
@@ -1159,18 +1425,25 @@ expr(A) ::= MAP(OP) LPAREN expr(E) RPAREN. {
         A->data.function.name = toad_strdup(ctx, "map", 3);
         A->data.function.arg_count = 1;
         A->data.function.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.function.args[0] = E;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.function.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.function.args[0] = E;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= MAP(OP) LPAREN expr_list_2plus(L) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_FUNCTION_CALL);
-    if (A) {
+    if (A && L) {
         A->data.function.name = toad_strdup(ctx, "map", 3);
         A->data.function.args = L->data.function.args;
         A->data.function.arg_count = L->data.function.arg_count;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -1190,18 +1463,25 @@ expr(A) ::= MAP(OP) DOT VARIABLE(V) LPAREN expr(E) RPAREN. {
         A->data.function.name = toad_prefixed_name(ctx, "map", 3, &V);
         A->data.function.arg_count = 1;
         A->data.function.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.function.args[0] = E;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.function.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.function.args[0] = E;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= MAP(OP) DOT VARIABLE(V) LPAREN expr_list_2plus(L) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_FUNCTION_CALL);
-    if (A) {
+    if (A && L) {
         A->data.function.name = toad_prefixed_name(ctx, "map", 3, &V);
         A->data.function.args = L->data.function.args;
         A->data.function.arg_count = L->data.function.arg_count;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -1231,19 +1511,26 @@ expr(A) ::= NEW(OP) VARIABLE(Name) LPAREN expr(E) RPAREN. {
     if (A) {
         A->data.new_expr.class_name = toad_strdup(ctx, Name.start, Name.length);
         A->data.new_expr.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.new_expr.args[0] = E;
-        A->data.new_expr.arg_count = 1;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.new_expr.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.new_expr.args[0] = E;
+            A->data.new_expr.arg_count = 1;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= NEW(OP) VARIABLE(Name) LPAREN expr_list_2plus(L) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_NEW);
-    if (A) {
+    if (A && L) {
         A->data.new_expr.class_name = toad_strdup(ctx, Name.start, Name.length);
         A->data.new_expr.args = L->data.function.args;
         A->data.new_expr.arg_count = L->data.function.arg_count;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -1255,8 +1542,13 @@ expr(A) ::= expr(B) DOT(OP) VARIABLE(V) LPAREN expr(E) RPAREN. {
         A->data.member_call.method = toad_strdup(ctx, V.start, V.length);
         A->data.member_call.arg_count = 1;
         A->data.member_call.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.member_call.args[0] = E;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.member_call.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.member_call.args[0] = E;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
@@ -1267,19 +1559,26 @@ expr(A) ::= expr(B) DOT(OP) MAP LPAREN expr(E) RPAREN. {
         A->data.member_call.method = toad_strdup(ctx, "map", 3);
         A->data.member_call.arg_count = 1;
         A->data.member_call.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.member_call.args[0] = E;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.member_call.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.member_call.args[0] = E;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= expr(B) DOT(OP) MAP LPAREN expr_list_2plus(L) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_MEMBER_CALL);
-    if (A) {
+    if (A && L) {
         A->data.member_call.object = B;
         A->data.member_call.method = toad_strdup(ctx, "map", 3);
         A->data.member_call.args = L->data.function.args;
         A->data.member_call.arg_count = L->data.function.arg_count;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -1335,61 +1634,60 @@ expr(A) ::= expr(B) DOT(OP) MAP. [MEMBER_PREC] {
     }
 }
 
-// Optional chaining: obj?.key → if (obj == null) null else obj.key
-// Desugars to an IF node at the AST level for zero evaluator changes
+// Optional chaining: obj?.key (evaluates obj exactly once in backend)
 expr(A) ::= expr(B) QUESTION_DOT(OP) VARIABLE(V). [MEMBER_PREC] {
-    // Build: if (B == null) { null } else { B.member }
-    // Note: B is evaluated twice in this desugaring, but for typical use (variable access)
-    // this is acceptable.
-    toad_node_t *null_node = toad_node_new(ctx, TOAD_NODE_NULL);
-    toad_node_set_pos(null_node, &OP);
-
-    // condition: B == null
-    toad_node_t *cond = toad_node_new(ctx, TOAD_NODE_BINARY_OP);
-    cond->data.binary.op = toad_TOKEN_EQ;
-    cond->data.binary.left = B;
-    cond->data.binary.right = toad_node_new(ctx, TOAD_NODE_NULL);
-    toad_node_set_pos(cond, &OP);
-
-    // else branch: B.member (we reuse B, which is fine for simple expressions)
-    toad_node_t *access = toad_node_new(ctx, TOAD_NODE_MEMBER_ACCESS);
-    access->data.member_access.object = B;
-    access->data.member_access.member = toad_strdup(ctx, V.start, V.length);
-    toad_node_set_pos(access, &OP);
-
-    // null result for if-true
-    toad_node_t *null_result = toad_node_new(ctx, TOAD_NODE_NULL);
-    toad_node_set_pos(null_result, &OP);
-
-    A = toad_node_new(ctx, TOAD_NODE_IF);
-    A->data.if_stmt.condition = cond;
-    A->data.if_stmt.if_branch = null_result;
-    A->data.if_stmt.else_branch = access;
-    toad_node_set_pos(A, &OP);
-}
-
-// Pipe operator: expr |> f(args) → f(expr, args)
-// This rewrites the RHS function call to prepend the LHS as the first argument.
-expr(A) ::= expr(B) PIPE(OP) expr(C). {
-    if (!C || C->type != TOAD_NODE_FUNCTION_CALL) {
-        toad_record_parse_error(ctx, 1, "Pipe operator requires a function call on the right side");
-        A = NULL;
-    } else {
-        // Prepend B as first argument to C's function call
-        size_t new_count = C->data.function.arg_count + 1;
-        toad_node_t **new_args = (toad_node_t**)mem_alloc(ctx->arena, new_count * sizeof(toad_node_t*));
-        new_args[0] = B;
-        for (size_t i = 0; i < C->data.function.arg_count; ++i) {
-            new_args[i + 1] = C->data.function.args[i];
-        }
-        C->data.function.args = new_args;
-        C->data.function.arg_count = new_count;
-        A = C;
+    A = toad_node_new(ctx, TOAD_NODE_MEMBER_ACCESS);
+    if (A) {
+        A->data.member_access.object = B;
+        A->data.member_access.member = toad_strdup(ctx, V.start, V.length);
+        A->data.member_access.optional = 1;
         toad_node_set_pos(A, &OP);
     }
 }
 
-// Map literal: map{key: val, key2: val2}
+// Pipe operator: expr |> f(args) → f(expr, args) and expr |> mod.f(args) → mod.f(expr, args)
+expr(A) ::= expr(B) PIPE(OP) expr(C). {
+    if (!B || !C) {
+        A = NULL;
+    } else if (C->type == TOAD_NODE_FUNCTION_CALL) {
+        size_t new_count = C->data.function.arg_count + 1;
+        toad_node_t **new_args = (toad_node_t**)mem_alloc(ctx->arena, new_count * sizeof(toad_node_t*));
+        if (!new_args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            new_args[0] = B;
+            for (size_t i = 0; i < C->data.function.arg_count; ++i) {
+                new_args[i + 1] = C->data.function.args[i];
+            }
+            C->data.function.args = new_args;
+            C->data.function.arg_count = new_count;
+            A = C;
+            toad_node_set_pos(A, &OP);
+        }
+    } else if (C->type == TOAD_NODE_MEMBER_CALL) {
+        size_t new_count = C->data.member_call.arg_count + 1;
+        toad_node_t **new_args = (toad_node_t**)mem_alloc(ctx->arena, new_count * sizeof(toad_node_t*));
+        if (!new_args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            new_args[0] = B;
+            for (size_t i = 0; i < C->data.member_call.arg_count; ++i) {
+                new_args[i + 1] = C->data.member_call.args[i];
+            }
+            C->data.member_call.args = new_args;
+            C->data.member_call.arg_count = new_count;
+            A = C;
+            toad_node_set_pos(A, &OP);
+        }
+    } else {
+        toad_record_parse_error(ctx, 1, "Pipe operator requires a function call on the right side");
+        A = NULL;
+    }
+}
+
+// Map literal: map{key: val, ...}, struct{key: val, ...}, and bare {key: val, ...}
 expr(A) ::= MAP LBRACE map_entries(E) RBRACE. {
     A = E;
 }
@@ -1404,114 +1702,189 @@ expr(A) ::= MAP(OP) LBRACE RBRACE. {
     }
 }
 
-map_entries(A) ::= VARIABLE(K). {
+expr(A) ::= STRUCT LBRACE map_entries(E) RBRACE. {
+    A = E;
+}
+
+expr(A) ::= STRUCT(OP) LBRACE RBRACE. {
     A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
     if (A) {
-        A->data.map_literal.count = 1;
-        A->data.map_literal.keys = (char**)mem_alloc(ctx->arena, sizeof(char*));
-        A->data.map_literal.keys[0] = toad_strdup(ctx, K.start, K.length);
-        A->data.map_literal.values = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
+        A->data.map_literal.keys = NULL;
+        A->data.map_literal.values = NULL;
+        A->data.map_literal.count = 0;
+        toad_node_set_pos(A, &OP);
+    }
+}
 
-        toad_node_t *v = toad_node_new(ctx, TOAD_NODE_VARIABLE);
+expr(A) ::= LBRACE bare_map_entries(E) RBRACE. {
+    A = E;
+}
+
+bare_map_entries(A) ::= VARIABLE(K) COLON expr(V). {
+    A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
+    if (A) {
+        if (!toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), V)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &K);
+        }
+    }
+}
+
+bare_map_entries(A) ::= STRING(K) COLON expr(V). {
+    A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
+    if (A) {
+        char *key = toad_unescape_cstr(ctx, K.start + 1, K.length - 2);
+        if (!key || !toad_arena_push_map_entry(ctx, A, key, V)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &K);
+        }
+    }
+}
+
+bare_map_entries(A) ::= bare_map_entries(L) COMMA VARIABLE(K). {
+    A = L;
+    toad_node_t *v = toad_node_new(ctx, TOAD_NODE_VARIABLE);
+    if (A && v) {
         v->data.variable.name = toad_strdup(ctx, K.start, K.length);
-        A->data.map_literal.values[0] = v;
+        toad_node_set_pos(v, &K);
+        if (!toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), v)) {
+            A = NULL;
+        }
+    } else {
+        A = NULL;
+    }
+}
 
-        toad_node_set_pos(A, &K);
+bare_map_entries(A) ::= bare_map_entries(L) COMMA VARIABLE(K) COLON expr(V). {
+    A = L;
+    if (!A || !toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), V)) {
+        A = NULL;
+    }
+}
+
+bare_map_entries(A) ::= bare_map_entries(L) COMMA STRING(K) COLON expr(V). {
+    A = L;
+    char *key = toad_unescape_cstr(ctx, K.start + 1, K.length - 2);
+    if (!A || !key || !toad_arena_push_map_entry(ctx, A, key, V)) {
+        A = NULL;
+    }
+}
+
+bare_map_entries(A) ::= bare_map_entries(L) COMMA SPREAD(OP) expr(E). {
+    A = L;
+    if (!A || !toad_arena_push_map_entry(ctx, A, NULL, E)) {
+        A = NULL;
+    }
+    (void)OP;
+}
+
+map_entries(A) ::= VARIABLE(K). {
+    A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
+    toad_node_t *v = toad_node_new(ctx, TOAD_NODE_VARIABLE);
+    if (A && v) {
+        v->data.variable.name = toad_strdup(ctx, K.start, K.length);
+        toad_node_set_pos(v, &K);
+        if (!toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), v)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &K);
+        }
+    } else {
+        A = NULL;
     }
 }
 
 map_entries(A) ::= VARIABLE(K) COLON expr(V). {
     A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
     if (A) {
-        A->data.map_literal.count = 1;
-        A->data.map_literal.keys = (char**)mem_alloc(ctx->arena, sizeof(char*));
-        A->data.map_literal.keys[0] = toad_strdup(ctx, K.start, K.length);
-        A->data.map_literal.values = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.map_literal.values[0] = V;
-        toad_node_set_pos(A, &K);
+        if (!toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), V)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &K);
+        }
+    }
+}
+
+map_entries(A) ::= STRING(K) COLON expr(V). {
+    A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
+    if (A) {
+        char *key = toad_unescape_cstr(ctx, K.start + 1, K.length - 2);
+        if (!key || !toad_arena_push_map_entry(ctx, A, key, V)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &K);
+        }
     }
 }
 
 map_entries(A) ::= SPREAD(OP) expr(E). {
     A = toad_node_new(ctx, TOAD_NODE_MAP_LITERAL);
     if (A) {
-        A->data.map_literal.count = 1;
-        A->data.map_literal.keys = (char**)mem_alloc(ctx->arena, sizeof(char*));
-        A->data.map_literal.keys[0] = NULL; // Spread marker
-        A->data.map_literal.values = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.map_literal.values[0] = E;
-        toad_node_set_pos(A, &OP);
+        if (!toad_arena_push_map_entry(ctx, A, NULL, E)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 map_entries(A) ::= map_entries(L) COMMA VARIABLE(K). {
     A = L;
-    A->data.map_literal.count++;
-    size_t c = A->data.map_literal.count;
-    char **new_keys = (char**)mem_alloc(ctx->arena, c * sizeof(char*));
-    toad_node_t **new_vals = (toad_node_t**)mem_alloc(ctx->arena, c * sizeof(toad_node_t*));
-    if (L->data.map_literal.keys) memcpy(new_keys, L->data.map_literal.keys, (c-1) * sizeof(char*));
-    if (L->data.map_literal.values) memcpy(new_vals, L->data.map_literal.values, (c-1) * sizeof(toad_node_t*));
-
-    new_keys[c-1] = toad_strdup(ctx, K.start, K.length);
     toad_node_t *v = toad_node_new(ctx, TOAD_NODE_VARIABLE);
-    v->data.variable.name = toad_strdup(ctx, K.start, K.length);
-    new_vals[c-1] = v;
-
-    A->data.map_literal.keys = new_keys;
-    A->data.map_literal.values = new_vals;
+    if (A && v) {
+        v->data.variable.name = toad_strdup(ctx, K.start, K.length);
+        toad_node_set_pos(v, &K);
+        if (!toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), v)) {
+            A = NULL;
+        }
+    } else {
+        A = NULL;
+    }
 }
 
 map_entries(A) ::= map_entries(L) COMMA VARIABLE(K) COLON expr(V). {
     A = L;
-    A->data.map_literal.count++;
-    size_t c = A->data.map_literal.count;
-    char **new_keys = (char**)mem_alloc(ctx->arena, c * sizeof(char*));
-    toad_node_t **new_vals = (toad_node_t**)mem_alloc(ctx->arena, c * sizeof(toad_node_t*));
-    if (L->data.map_literal.keys) memcpy(new_keys, L->data.map_literal.keys, (c-1) * sizeof(char*));
-    if (L->data.map_literal.values) memcpy(new_vals, L->data.map_literal.values, (c-1) * sizeof(toad_node_t*));
-    new_keys[c-1] = toad_strdup(ctx, K.start, K.length);
-    new_vals[c-1] = V;
-    A->data.map_literal.keys = new_keys;
-    A->data.map_literal.values = new_vals;
+    if (!A || !toad_arena_push_map_entry(ctx, A, toad_strdup(ctx, K.start, K.length), V)) {
+        A = NULL;
+    }
+}
+
+map_entries(A) ::= map_entries(L) COMMA STRING(K) COLON expr(V). {
+    A = L;
+    char *key = toad_unescape_cstr(ctx, K.start + 1, K.length - 2);
+    if (!A || !key || !toad_arena_push_map_entry(ctx, A, key, V)) {
+        A = NULL;
+    }
 }
 
 map_entries(A) ::= map_entries(L) COMMA SPREAD(OP) expr(E). {
     A = L;
-    A->data.map_literal.count++;
-    size_t c = A->data.map_literal.count;
-    char **new_keys = (char**)mem_alloc(ctx->arena, c * sizeof(char*));
-    toad_node_t **new_vals = (toad_node_t**)mem_alloc(ctx->arena, c * sizeof(toad_node_t*));
-    if (L->data.map_literal.keys) memcpy(new_keys, L->data.map_literal.keys, (c-1) * sizeof(char*));
-    if (L->data.map_literal.values) memcpy(new_vals, L->data.map_literal.values, (c-1) * sizeof(toad_node_t*));
-    new_keys[c-1] = NULL; // Spread marker
-    new_vals[c-1] = E;
-    A->data.map_literal.keys = new_keys;
-    A->data.map_literal.values = new_vals;
+    if (!A || !toad_arena_push_map_entry(ctx, A, NULL, E)) {
+        A = NULL;
+    }
     (void)OP;
 }
 
 expr_list_2plus(A) ::= expr(E1) COMMA(OP) expr(E2). {
     A = toad_node_new(ctx, TOAD_NODE_FUNCTION_CALL);
     if (A) {
-        A->data.function.arg_count = 2;
-        A->data.function.args = (toad_node_t**)mem_alloc(ctx->arena, 2 * sizeof(toad_node_t*));
-        A->data.function.args[0] = E1;
-        A->data.function.args[1] = E2;
-        toad_node_set_pos(A, &OP);
+        A->data.function.arg_count = 0;
+        A->data.function.args = NULL;
+        if (!toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, E1) ||
+            !toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, E2)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr_list_2plus(A) ::= expr_list_2plus(L) COMMA expr(E). {
     A = L;
-    if (A) {
-        A->data.function.arg_count++;
-        toad_node_t **new_args = (toad_node_t**)mem_alloc(ctx->arena, A->data.function.arg_count * sizeof(toad_node_t*));
-        if (new_args && A->data.function.args) {
-            memcpy(new_args, A->data.function.args, (A->data.function.arg_count-1) * sizeof(toad_node_t*));
-            new_args[A->data.function.arg_count-1] = E;
-            A->data.function.args = new_args;
-        }
+    if (!A || !toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, E)) {
+        A = NULL;
     }
 }
 
@@ -1555,20 +1928,21 @@ vector_content(A) ::= vector_elements(E). {
 vector_elements(A) ::= expr(E). {
     A = toad_node_new(ctx, TOAD_NODE_VECTOR);
     if (A) {
-        A->data.vector.count = 1;
-        A->data.vector.elements = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.vector.elements[0] = E;
-        toad_node_copy_pos(A, E);
+        A->data.vector.count = 0;
+        A->data.vector.elements = NULL;
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, E)) {
+            A = NULL;
+        } else {
+            toad_node_copy_pos(A, E);
+        }
     }
 }
 
 vector_elements(A) ::= vector_elements(L) COMMA expr(R). {
     A = L;
-    A->data.vector.count++;
-    toad_node_t **new_elements = (toad_node_t**)mem_alloc(ctx->arena, A->data.vector.count * sizeof(toad_node_t*));
-    memcpy(new_elements, A->data.vector.elements, (A->data.vector.count - 1) * sizeof(toad_node_t*));
-    new_elements[A->data.vector.count - 1] = R;
-    A->data.vector.elements = new_elements;
+    if (!A || !toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, R)) {
+        A = NULL;
+    }
 }
 
 %syntax_error {
@@ -1580,6 +1954,10 @@ vector_elements(A) ::= vector_elements(L) COMMA expr(R). {
         toad_record_parse_error(ctx, 0, "Syntax error at line %d, col %d",
                                   TOKEN.line, TOKEN.column);
     }
+}
+
+%stack_overflow {
+    toad_record_parse_error(ctx, 1, "Parser stack overflow (expression nested too deeply)");
 }
 
 %parse_failure {
@@ -1778,60 +2156,61 @@ expr(A) ::= INTERFACE(OP) VARIABLE(Name) EXTENDS interface_name_list(Interfaces)
 // so overloads and modifiers use the same path as other methods.
 class_body(A) ::= method_list(Methods). {
     A = toad_node_new(ctx, TOAD_NODE_CLASS_DEF);
-    if (A) {
+    if (A && Methods) {
         toad_init_class_def(A);
         A->data.class_def.constructor = NULL;
         A->data.class_def.methods = Methods->data.vector.elements;
         A->data.class_def.method_count = Methods->data.vector.count;
         A->data.class_def.static_methods = NULL;
         A->data.class_def.static_method_count = 0;
+    } else {
+        A = NULL;
     }
 }
 
 interface_name_list(A) ::= VARIABLE(Name). {
     A = toad_node_new(ctx, TOAD_NODE_VECTOR);
-    if (A) {
-        toad_node_t *entry = toad_node_new(ctx, TOAD_NODE_VARIABLE);
-        if (entry) {
-            entry->data.variable.name = toad_strdup(ctx, Name.start, Name.length);
-            toad_node_set_pos(entry, &Name);
+    toad_node_t *entry = toad_node_new(ctx, TOAD_NODE_VARIABLE);
+    if (A && entry) {
+        entry->data.variable.name = toad_strdup(ctx, Name.start, Name.length);
+        toad_node_set_pos(entry, &Name);
+        A->data.vector.count = 0;
+        A->data.vector.elements = NULL;
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, entry)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &Name);
         }
-        A->data.vector.count = 1;
-        A->data.vector.elements = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        if (A->data.vector.elements) A->data.vector.elements[0] = entry;
-        toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
 interface_name_list(A) ::= interface_name_list(L) COMMA VARIABLE(Name). {
     A = L;
-    if (A) {
-        toad_node_t *entry = toad_node_new(ctx, TOAD_NODE_VARIABLE);
-        if (entry) {
-            entry->data.variable.name = toad_strdup(ctx, Name.start, Name.length);
-            toad_node_set_pos(entry, &Name);
+    toad_node_t *entry = toad_node_new(ctx, TOAD_NODE_VARIABLE);
+    if (A && entry) {
+        entry->data.variable.name = toad_strdup(ctx, Name.start, Name.length);
+        toad_node_set_pos(entry, &Name);
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, entry)) {
+            A = NULL;
         }
-        A->data.vector.count++;
-        toad_node_t **new_names = (toad_node_t**)mem_alloc(ctx->arena,
-            A->data.vector.count * sizeof(toad_node_t*));
-        if (new_names) {
-            memcpy(new_names, L->data.vector.elements,
-                (A->data.vector.count - 1) * sizeof(toad_node_t*));
-            new_names[A->data.vector.count - 1] = entry;
-            A->data.vector.elements = new_names;
-        }
+    } else {
+        A = NULL;
     }
 }
 
 interface_body(A) ::= interface_method_list(Methods). {
     A = toad_node_new(ctx, TOAD_NODE_CLASS_DEF);
-    if (A) {
+    if (A && Methods) {
         toad_init_class_def(A);
         A->data.class_def.constructor = NULL;
         A->data.class_def.methods = Methods->data.vector.elements;
         A->data.class_def.method_count = Methods->data.vector.count;
         A->data.class_def.static_methods = NULL;
         A->data.class_def.static_method_count = 0;
+    } else {
+        A = NULL;
     }
 }
 
@@ -1846,28 +2225,34 @@ interface_method_list(A) ::= . {
 interface_method_list(A) ::= interface_method_list(L) interface_method_def(M). {
     A = L;
     if (A && M) {
-        A->data.vector.count++;
-        toad_node_t **new_methods = (toad_node_t**)mem_alloc(ctx->arena,
-            A->data.vector.count * sizeof(toad_node_t*));
-        if (L->data.vector.elements) {
-            memcpy(new_methods, L->data.vector.elements,
-                (A->data.vector.count - 1) * sizeof(toad_node_t*));
+        toad_finalize_member_access(M);
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, M)) {
+            A = NULL;
         }
-        new_methods[A->data.vector.count - 1] = M;
-        A->data.vector.elements = new_methods;
+    } else {
+        A = NULL;
     }
 }
 
 interface_method_def(A) ::= PUBLIC(OP) interface_method_def(M). {
     A = M;
-    if (A) toad_node_set_pos(A, &OP);
+    if (A) {
+        if (!toad_apply_access_modifier(ctx, &A->data.method.access_level, TOAD_ACCESS_PUBLIC)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
+    }
 }
 
 interface_method_def(A) ::= STATIC(OP) interface_method_def(M). {
     A = M;
     if (A) {
-        A->data.method.is_static = 1;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_flag_modifier(ctx, &A->data.method.is_static, "static")) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
@@ -1880,7 +2265,7 @@ interface_method_def(A) ::= VARIABLE(Name) LPAREN RPAREN SEMICOLON. {
         A->data.method.body = NULL;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &Name);
@@ -1892,31 +2277,38 @@ interface_method_def(A) ::= VARIABLE(Name) LPAREN method_param(Param) RPAREN SEM
     if (A) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.method.arg_params[0] = Param;
-        A->data.method.arg_count = 1;
-        A->data.method.body = NULL;
-        A->data.method.is_static = 0;
-        A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        A->data.method.is_override = 0;
-        A->data.method.is_final = 0;
-        toad_node_set_pos(A, &Name);
+        if (!A->data.method.arg_params) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.method.arg_params[0] = Param;
+            A->data.method.arg_count = 1;
+            A->data.method.body = NULL;
+            A->data.method.is_static = 0;
+            A->data.method.is_abstract = 1;
+            A->data.method.access_level = -1;
+            A->data.method.is_override = 0;
+            A->data.method.is_final = 0;
+            toad_node_set_pos(A, &Name);
+        }
     }
 }
 
 interface_method_def(A) ::= VARIABLE(Name) LPAREN method_param_list_2plus(Params) RPAREN SEMICOLON. {
     A = toad_node_new(ctx, TOAD_NODE_METHOD);
-    if (A) {
+    if (A && Params) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = Params->data.function.args;
         A->data.method.arg_count = Params->data.function.arg_count;
         A->data.method.body = NULL;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
@@ -1932,62 +2324,68 @@ method_list(A) ::= . {
 method_list(A) ::= method_list(L) method_def(M). {
     A = L;
     if (A && M) {
-        A->data.vector.count++;
-        toad_node_t **new_methods = (toad_node_t**)mem_alloc(ctx->arena,
-            A->data.vector.count * sizeof(toad_node_t*));
-        if (L->data.vector.elements) {
-            memcpy(new_methods, L->data.vector.elements,
-                (A->data.vector.count - 1) * sizeof(toad_node_t*));
+        toad_finalize_member_access(M);
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, M)) {
+            A = NULL;
         }
-        new_methods[A->data.vector.count - 1] = M;
-        A->data.vector.elements = new_methods;
+    } else {
+        A = NULL;
     }
 }
 
 method_list(A) ::= method_list(L) field_def(F). {
     A = L;
     if (A && F) {
-        A->data.vector.count++;
-        toad_node_t **new_members = (toad_node_t**)mem_alloc(ctx->arena,
-            A->data.vector.count * sizeof(toad_node_t*));
-        if (L->data.vector.elements) {
-            memcpy(new_members, L->data.vector.elements,
-                (A->data.vector.count - 1) * sizeof(toad_node_t*));
+        toad_finalize_member_access(F);
+        if (!toad_arena_push_node(ctx, &A->data.vector.elements, &A->data.vector.count, F)) {
+            A = NULL;
         }
-        new_members[A->data.vector.count - 1] = F;
-        A->data.vector.elements = new_members;
+    } else {
+        A = NULL;
     }
 }
 
 field_def(A) ::= PUBLIC(OP) field_def(F). {
     A = F;
     if (A) {
-        A->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.field_decl.access_level, TOAD_ACCESS_PUBLIC)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 field_def(A) ::= PROTECTED(OP) field_def(F). {
     A = F;
     if (A) {
-        A->data.field_decl.access_level = TOAD_ACCESS_PROTECTED;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.field_decl.access_level, TOAD_ACCESS_PROTECTED)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 field_def(A) ::= PRIVATE(OP) field_def(F). {
     A = F;
     if (A) {
-        A->data.field_decl.access_level = TOAD_ACCESS_PRIVATE;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.field_decl.access_level, TOAD_ACCESS_PRIVATE)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 field_def(A) ::= STATIC(OP) field_def(F). {
     A = F;
     if (A) {
-        A->data.field_decl.is_static = 1;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_flag_modifier(ctx, &A->data.field_decl.is_static, "static")) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
@@ -1998,7 +2396,7 @@ field_def(A) ::= VARIABLE(Name) SEMICOLON. {
         A->data.field_decl.declared_type = NULL;
         A->data.field_decl.initializer = NULL;
         A->data.field_decl.is_static = 0;
-        A->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.field_decl.access_level = -1;
         toad_node_set_pos(A, &Name);
     }
 }
@@ -2010,7 +2408,7 @@ field_def(A) ::= VARIABLE(Name) EQUAL expr(Init) SEMICOLON. {
         A->data.field_decl.declared_type = NULL;
         A->data.field_decl.initializer = Init;
         A->data.field_decl.is_static = 0;
-        A->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.field_decl.access_level = -1;
         toad_node_set_pos(A, &Name);
     }
 }
@@ -2023,8 +2421,10 @@ field_def(A) ::= VARIABLE(Name) COLON method_type_name(Type) SEMICOLON. {
             Type->data.variable.name, strlen(Type->data.variable.name));
         A->data.field_decl.initializer = NULL;
         A->data.field_decl.is_static = 0;
-        A->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.field_decl.access_level = -1;
         toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2036,8 +2436,10 @@ field_def(A) ::= VARIABLE(Name) COLON method_type_name(Type) EQUAL expr(Init) SE
             Type->data.variable.name, strlen(Type->data.variable.name));
         A->data.field_decl.initializer = Init;
         A->data.field_decl.is_static = 0;
-        A->data.field_decl.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.field_decl.access_level = -1;
         toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2072,13 +2474,15 @@ method_type_name(A) ::= NULL(Type). {
 method_param(A) ::= VARIABLE(Name) COLON method_type_name(Type). {
     toad_node_t *name_node = toad_node_new(ctx, TOAD_NODE_VARIABLE);
     A = toad_node_new(ctx, TOAD_NODE_MEMBER_ACCESS);
-    if (A && name_node) {
+    if (A && name_node && Type) {
         name_node->data.variable.name = toad_strdup(ctx, Name.start, Name.length);
         toad_node_set_pos(name_node, &Name);
         A->data.member_access.object = name_node;
         A->data.member_access.member =
             toad_strdup(ctx, Type->data.variable.name, strlen(Type->data.variable.name));
         toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2086,23 +2490,19 @@ method_param_list_2plus(A) ::= method_param(P) COMMA method_param(Q). {
     A = toad_node_new(ctx, TOAD_NODE_FUNCTION_CALL);
     if (A) {
         A->data.function.name = NULL;
-        A->data.function.arg_count = 2;
-        A->data.function.args = (toad_node_t**)mem_alloc(ctx->arena, 2 * sizeof(toad_node_t*));
-        A->data.function.args[0] = P;
-        A->data.function.args[1] = Q;
+        A->data.function.arg_count = 0;
+        A->data.function.args = NULL;
+        if (!toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, P) ||
+            !toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, Q)) {
+            A = NULL;
+        }
     }
 }
 
 method_param_list_2plus(A) ::= method_param_list_2plus(L) COMMA method_param(P). {
     A = L;
-    if (A) {
-        A->data.function.arg_count++;
-        toad_node_t **new_args = (toad_node_t**)mem_alloc(ctx->arena,
-            A->data.function.arg_count * sizeof(toad_node_t*));
-        memcpy(new_args, A->data.function.args,
-            (A->data.function.arg_count - 1) * sizeof(toad_node_t*));
-        new_args[A->data.function.arg_count - 1] = P;
-        A->data.function.args = new_args;
+    if (!A || !toad_arena_push_node(ctx, &A->data.function.args, &A->data.function.arg_count, P)) {
+        A = NULL;
     }
 }
 
@@ -2110,40 +2510,55 @@ method_param_list_2plus(A) ::= method_param_list_2plus(L) COMMA method_param(P).
 method_def(A) ::= PUBLIC(OP) method_def(M). {
     A = M;
     if (A) {
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.method.access_level, TOAD_ACCESS_PUBLIC)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= PROTECTED(OP) method_def(M). {
     A = M;
     if (A) {
-        A->data.method.access_level = TOAD_ACCESS_PROTECTED;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.method.access_level, TOAD_ACCESS_PROTECTED)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= PRIVATE(OP) method_def(M). {
     A = M;
     if (A) {
-        A->data.method.access_level = TOAD_ACCESS_PRIVATE;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_access_modifier(ctx, &A->data.method.access_level, TOAD_ACCESS_PRIVATE)) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= OVERRIDE(OP) method_def(M). {
     A = M;
     if (A) {
-        A->data.method.is_override = 1;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_flag_modifier(ctx, &A->data.method.is_override, "override")) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= FINAL(OP) method_def(M). {
     A = M;
     if (A) {
-        A->data.method.is_final = 1;
-        toad_node_set_pos(A, &OP);
+        if (!toad_apply_flag_modifier(ctx, &A->data.method.is_final, "final")) {
+            A = NULL;
+        } else {
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
@@ -2156,7 +2571,7 @@ method_def(A) ::= ABSTRACT(OP) VARIABLE(Name) LPAREN RPAREN SEMICOLON. {
         A->data.method.body = NULL;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
@@ -2168,31 +2583,38 @@ method_def(A) ::= ABSTRACT(OP) VARIABLE(Name) LPAREN method_param(Param) RPAREN 
     if (A) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.method.arg_params[0] = Param;
-        A->data.method.arg_count = 1;
-        A->data.method.body = NULL;
-        A->data.method.is_static = 0;
-        A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        A->data.method.is_override = 0;
-        A->data.method.is_final = 0;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.method.arg_params) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.method.arg_params[0] = Param;
+            A->data.method.arg_count = 1;
+            A->data.method.body = NULL;
+            A->data.method.is_static = 0;
+            A->data.method.is_abstract = 1;
+            A->data.method.access_level = -1;
+            A->data.method.is_override = 0;
+            A->data.method.is_final = 0;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= ABSTRACT(OP) VARIABLE(Name) LPAREN method_param_list_2plus(Params) RPAREN SEMICOLON. {
     A = toad_node_new(ctx, TOAD_NODE_METHOD);
-    if (A) {
+    if (A && Params) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = Params->data.function.args;
         A->data.method.arg_count = Params->data.function.arg_count;
         A->data.method.body = NULL;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 1;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2205,7 +2627,7 @@ method_def(A) ::= CONSTRUCTOR(OP) LPAREN RPAREN block(Body). {
         A->data.method.body = Body;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
@@ -2217,31 +2639,38 @@ method_def(A) ::= CONSTRUCTOR(OP) LPAREN method_param(Param) RPAREN block(Body).
     if (A) {
         A->data.method.name = toad_strdup(ctx, "constructor", 11);
         A->data.method.arg_params = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.method.arg_params[0] = Param;
-        A->data.method.arg_count = 1;
-        A->data.method.body = Body;
-        A->data.method.is_static = 0;
-        A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        A->data.method.is_override = 0;
-        A->data.method.is_final = 0;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.method.arg_params) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.method.arg_params[0] = Param;
+            A->data.method.arg_count = 1;
+            A->data.method.body = Body;
+            A->data.method.is_static = 0;
+            A->data.method.is_abstract = 0;
+            A->data.method.access_level = -1;
+            A->data.method.is_override = 0;
+            A->data.method.is_final = 0;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= CONSTRUCTOR(OP) LPAREN method_param_list_2plus(Params) RPAREN block(Body). {
     A = toad_node_new(ctx, TOAD_NODE_METHOD);
-    if (A) {
+    if (A && Params) {
         A->data.method.name = toad_strdup(ctx, "constructor", 11);
         A->data.method.arg_params = Params->data.function.args;
         A->data.method.arg_count = Params->data.function.arg_count;
         A->data.method.body = Body;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2254,7 +2683,7 @@ method_def(A) ::= VARIABLE(Name) LPAREN RPAREN block(Body). {
         A->data.method.body = Body;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &Name);
@@ -2266,31 +2695,38 @@ method_def(A) ::= VARIABLE(Name) LPAREN method_param(Param) RPAREN block(Body). 
     if (A) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.method.arg_params[0] = Param;
-        A->data.method.arg_count = 1;
-        A->data.method.body = Body;
-        A->data.method.is_static = 0;
-        A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        A->data.method.is_override = 0;
-        A->data.method.is_final = 0;
-        toad_node_set_pos(A, &Name);
+        if (!A->data.method.arg_params) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.method.arg_params[0] = Param;
+            A->data.method.arg_count = 1;
+            A->data.method.body = Body;
+            A->data.method.is_static = 0;
+            A->data.method.is_abstract = 0;
+            A->data.method.access_level = -1;
+            A->data.method.is_override = 0;
+            A->data.method.is_final = 0;
+            toad_node_set_pos(A, &Name);
+        }
     }
 }
 
 method_def(A) ::= VARIABLE(Name) LPAREN method_param_list_2plus(Params) RPAREN block(Body). {
     A = toad_node_new(ctx, TOAD_NODE_METHOD);
-    if (A) {
+    if (A && Params) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = Params->data.function.args;
         A->data.method.arg_count = Params->data.function.arg_count;
         A->data.method.body = Body;
         A->data.method.is_static = 0;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &Name);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2304,7 +2740,7 @@ method_def(A) ::= STATIC(OP) VARIABLE(Name) LPAREN RPAREN block(Body). {
         A->data.method.body = Body;
         A->data.method.is_static = 1;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
@@ -2316,31 +2752,38 @@ method_def(A) ::= STATIC(OP) VARIABLE(Name) LPAREN method_param(Param) RPAREN bl
     if (A) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.method.arg_params[0] = Param;
-        A->data.method.arg_count = 1;
-        A->data.method.body = Body;
-        A->data.method.is_static = 1;
-        A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
-        A->data.method.is_override = 0;
-        A->data.method.is_final = 0;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.method.arg_params) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.method.arg_params[0] = Param;
+            A->data.method.arg_count = 1;
+            A->data.method.body = Body;
+            A->data.method.is_static = 1;
+            A->data.method.is_abstract = 0;
+            A->data.method.access_level = -1;
+            A->data.method.is_override = 0;
+            A->data.method.is_final = 0;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 method_def(A) ::= STATIC(OP) VARIABLE(Name) LPAREN method_param_list_2plus(Params) RPAREN block(Body). {
     A = toad_node_new(ctx, TOAD_NODE_METHOD);
-    if (A) {
+    if (A && Params) {
         A->data.method.name = toad_strdup(ctx, Name.start, Name.length);
         A->data.method.arg_params = Params->data.function.args;
         A->data.method.arg_count = Params->data.function.arg_count;
         A->data.method.body = Body;
         A->data.method.is_static = 1;
         A->data.method.is_abstract = 0;
-        A->data.method.access_level = TOAD_ACCESS_PUBLIC;
+        A->data.method.access_level = -1;
         A->data.method.is_override = 0;
         A->data.method.is_final = 0;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
@@ -2371,32 +2814,40 @@ expr(A) ::= SUPER(OP) LPAREN expr(Arg) RPAREN. {
     if (A) {
         A->data.super_expr.member = NULL;
         A->data.super_expr.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.super_expr.args[0] = Arg;
-        A->data.super_expr.arg_count = 1;
-        A->data.super_expr.is_call = 1;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.super_expr.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.super_expr.args[0] = Arg;
+            A->data.super_expr.arg_count = 1;
+            A->data.super_expr.is_call = 1;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= SUPER(OP) LPAREN expr_list_2plus(Args) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_SUPER);
-    if (A) {
+    if (A && Args) {
         A->data.super_expr.member = NULL;
         A->data.super_expr.args = Args->data.function.args;
         A->data.super_expr.arg_count = Args->data.function.arg_count;
         A->data.super_expr.is_call = 1;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 
 // 'super' member access: super.method
-expr(A) ::= SUPER DOT VARIABLE(Member). [MEMBER_PREC] {
+expr(A) ::= SUPER(OP) DOT VARIABLE(Member). [MEMBER_PREC] {
     A = toad_node_new(ctx, TOAD_NODE_SUPER);
     if (A) {
         A->data.super_expr.member = toad_strdup(ctx, Member.start, Member.length);
         A->data.super_expr.args = NULL;
         A->data.super_expr.arg_count = 0;
         A->data.super_expr.is_call = 0;
+        toad_node_set_pos(A, &OP);
     }
 }
 
@@ -2416,21 +2867,28 @@ expr(A) ::= SUPER(OP) DOT VARIABLE(Member) LPAREN expr(Arg) RPAREN. {
     if (A) {
         A->data.super_expr.member = toad_strdup(ctx, Member.start, Member.length);
         A->data.super_expr.args = (toad_node_t**)mem_alloc(ctx->arena, sizeof(toad_node_t*));
-        A->data.super_expr.args[0] = Arg;
-        A->data.super_expr.arg_count = 1;
-        A->data.super_expr.is_call = 1;
-        toad_node_set_pos(A, &OP);
+        if (!A->data.super_expr.args) {
+            toad_record_parse_error(ctx, 1, "Parser out of memory");
+            A = NULL;
+        } else {
+            A->data.super_expr.args[0] = Arg;
+            A->data.super_expr.arg_count = 1;
+            A->data.super_expr.is_call = 1;
+            toad_node_set_pos(A, &OP);
+        }
     }
 }
 
 expr(A) ::= SUPER(OP) DOT VARIABLE(Member) LPAREN expr_list_2plus(Args) RPAREN. {
     A = toad_node_new(ctx, TOAD_NODE_SUPER);
-    if (A) {
+    if (A && Args) {
         A->data.super_expr.member = toad_strdup(ctx, Member.start, Member.length);
         A->data.super_expr.args = Args->data.function.args;
         A->data.super_expr.arg_count = Args->data.function.arg_count;
         A->data.super_expr.is_call = 1;
         toad_node_set_pos(A, &OP);
+    } else {
+        A = NULL;
     }
 }
 

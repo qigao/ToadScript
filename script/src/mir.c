@@ -572,6 +572,7 @@ int ts_expr_contains_value_call(ts_mir_compiler_t *c, toad_node_t *node) {
     return 1;
 
   case TOAD_NODE_MEMBER_ACCESS:
+    if (node->data.member_access.optional) return 1;
     if (node->data.member_access.object &&
         node->data.member_access.object->type == TOAD_NODE_VARIABLE &&
         ts_mir_var_is_dynamic(c, node->data.member_access.object->data.variable.name)) {
@@ -1179,6 +1180,10 @@ static MIR_reg_t ts_emit_assignment(ts_mir_compiler_t *c, toad_node_t *node) {
   }
   if (rhs && rhs->type == TOAD_NODE_MEMBER_ACCESS && rhs->data.member_access.object &&
       rhs->data.member_access.member) {
+    if (rhs->data.member_access.optional) {
+      ts_mir_clear_var_class(c, node->data.assignment.name);
+      return ts_emit_value_expr_assign(c, node->data.assignment.name, rhs);
+    }
     if (rhs->data.member_access.object->type == TOAD_NODE_MAP_LITERAL) {
       toad_node_t *value =
           ts_find_map_literal_member(rhs->data.member_access.object, rhs->data.member_access.member);
@@ -1382,6 +1387,10 @@ static int ts_compile_data_access_and_assignment(ts_mir_compiler_t *c, toad_node
 
   case TOAD_NODE_MEMBER_ACCESS:
     if (node->data.member_access.object && node->data.member_access.member) {
+      if (node->data.member_access.optional) {
+        *out = ts_emit_runtime_value_node(c, node);
+        return 1;
+      }
       if (node->data.member_access.object->type == TOAD_NODE_MAP_LITERAL) {
         toad_node_t *value =
             ts_find_map_literal_member(node->data.member_access.object,

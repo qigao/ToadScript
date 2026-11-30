@@ -446,7 +446,7 @@ TOAD_SCRIPT_C_API void toad_script_print_jit_stats(toad_script_ctx_t *ctx, FILE 
  * Non-OK status never authorizes use of an output handle or value. Use the result
  * error getter for diagnostics when the operation could validate that result.
  * Interpreter and JIT use the same ABI; selecting JIT does not permit fallback.
- * See docs/superpowers/specs/2026-08-25-toad-host-module-abi-design.md.
+ * See docs/ARCHITECTURE.md and docs/PLUGIN_SYSTEM.md.
  */
 #define TOAD_SCRIPT_HOST_ABI_VERSION 1u
 

@@ -38,4 +38,44 @@ suite("Toad Executor timers") {
     check_equal(toad_script_timer_active_count(ctx), (size_t)0);
     toad_script_free(ctx);
   }
+
+  it("serializes host runs and memory stats against active interval timers") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    toad_script_memory_stats_t stats;
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "ticks = 0;"
+            "tid = timer.every(5, () => { ticks = ticks + 1; f = (x) => x + ticks; return list(ticks); });"),
+        0);
+    for (int i = 0; i < 20; ++i) {
+      check_equal(toad_script_run(ctx, "host_step = ticks + 1;"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &stats), 0);
+      check_true(stats.context_bytes > 0);
+      sleep_ms(2);
+    }
+    check_equal(toad_script_set_timer_capacity(ctx, 8), -1);
+    check_equal(toad_script_run(ctx, "timer.cancel(tid);"), 0);
+    wait_for_timers(ctx);
+    check_equal(toad_script_timer_active_count(ctx), (size_t)0);
+    check_equal(toad_script_set_timer_capacity(ctx, 8), 0);
+    toad_script_free(ctx);
+  }
+
+  it("handles rapid cancel and reschedule without slot corruption") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(toad_script_set_timer_capacity(ctx, 4), 0);
+    for (int i = 0; i < 12; ++i) {
+      check_equal(
+          toad_script_run(ctx, "id = timer.every(500, () => 1); timer.cancel(id);"),
+          0);
+      wait_for_timers(ctx);
+      check_equal(toad_script_timer_active_count(ctx), (size_t)0);
+    }
+    toad_script_free(ctx);
+  }
 }

@@ -74,7 +74,14 @@
 
 ## 构建与验证
 
-使用 `cmake-presets` 执行构建、测试、安装与打包；使用 `tinytest` 编写或修改 C/C++ 测试、benchmark 和 Mock。现有脚本测试沿用所属模块的正式测试入口。准确的 preset、target、测试名及 helper 签名以当前 checkout 为准。
+本地开发、测试、安装与导出优先使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`）：
+
+- 本地开发、测试、安装与 CI 发布统一使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`，CI 从 `qigao/slates-build` 下载并校验 SHA-256 后执行 `slate doctor / test / build / install`）。
+- 常用入口：`slate test --root slates --target sync-deps -- ...`（通过 [slates/slate.json](slates/slate.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
+- Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LEMON_ROOT`、`LLVM_MINGW_ROOT` 等）。
+- 测试专用及示例 target 在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出干净的 SDK / 运行时产物。
+- 现有 CMake 构建文件暂保留作兼容参考；涉及新增源文件或测试时同步更新对应的 `module.json` 与 `CMakeLists.txt`。
+- 使用 `tinytest` 编写或修改 C/C++ 测试、benchmark 和 Mock。现有脚本测试沿用所属模块的正式测试入口。准确的 preset、target、测试名及 helper 签名以当前 checkout 为准。
 
 - 禁止生成、新增或恢复 install/installer、consumer、installed-consumer、smoke 等独立验证工程；不得通过改名、换目录、放入 CI 或临时分支绕过。验证复用本项目的构建目标和正式测试入口。正常的 install/package 命令及发布流程不属于此禁令。
 - 需要仅用于本次验证的临时改动时，可在单独分支中实现，通过本项目 presets 和测试入口验证；完成后记录命令、结果与限制，删除临时验证改动及该分支，不合入交付分支。若创建了临时 worktree，也一并清理；只清理本任务创建的内容，保留用户已有分支、工作树和未提交改动。长期需要的正式回归测试仍归属现有测试套件。

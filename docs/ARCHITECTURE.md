@@ -29,14 +29,16 @@ the zero/default behavior. `reserved0` remains a source-compatible alias; all
 other reserved fields must remain zero. Unknown flag bits fail admission.
 
 An explicit-call module closes its callable set over top-level named functions,
-the `list` constructor and host functions registered before compilation. The
-compiler rejects ambient builtins (including filesystem, process and clock
-helpers), imports, unknown calls, callable rebinding/shadowing, nested/anonymous
-functions, dynamic member calls, template evaluation, destructuring and OOP or
-generator forms before MIR lowering. A bounded table admits at most
-`max_exports` named functions, including unexported helpers, with a hard cap of
-256. Both interpreter and JIT execute the admitted module through the same Host
-ABI. Existing modules with flags zero retain their established language behavior.
+the `list` constructor and host functions registered before compilation (excluding
+names that collide with global engine builtins so direct builtin lowering cannot
+shadow host callbacks). The compiler rejects ambient builtins (including
+filesystem, process and clock helpers), imports, unknown calls, callable
+rebinding/shadowing, nested/anonymous functions, dynamic member calls, template
+evaluation, destructuring and OOP or generator forms before MIR lowering. A
+bounded table admits at most `max_exports` named functions, including unexported
+helpers, with a hard cap of 256. Both interpreter and JIT execute the admitted
+module through the same Host ABI. Existing modules with flags zero retain their
+established language behavior.
 
 This is capability admission for trusted embedded computation, not process
 isolation. The host owns the effects of callbacks it explicitly registers.
@@ -165,8 +167,7 @@ selecting the prior coherent SDK family with its matching source revision and
 separate installation directories, then configuring fresh; never combine ABI
 families or overwrite another version's SDK.
 
-The current published CHttp 2.1.0-rc.6 package still discovers monolithic Salts.
-Windows MSVC configuration reaches that required lookup and stops. The
-migration's compilation, linking, runtime suites and other platforms remain
-unqualified until a compatible CHttp release is available. Published SDK
-restoration and a successful upstream producer CI do not qualify Toad.
+Split SDK migration was subsequently qualified and published starting with
+Toad 0.1.0 (using CHttp 0.1.0, CNet 0.1.12, SaltsUtils 0.1.4, CMeta 0.1.7,
+SaltsBase 0.1.8, and vcpkg-cache 0.1.3). See `docs/releases/` for exact
+per-release verification records.

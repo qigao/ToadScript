@@ -275,14 +275,11 @@ static toad_script_status_t ts_host_instance_validate_name(toad_script_string_vi
 }
 
 static size_t ts_host_instance_retained_bytes(const toad_script_ctx_t *runtime) {
-  size_t total = mem_pool_total_used(&runtime->env.arena);
-  for (const toad_env_t *closure = runtime->env.next_closure; closure;
-       closure = closure->next_closure) {
-    size_t bytes = mem_pool_total_used(&closure->arena);
-    if (total > SIZE_MAX - bytes) return SIZE_MAX;
-    total += bytes;
-  }
-  return total;
+  size_t env_bytes = toad_env_retained_bytes(&runtime->env);
+  size_t closure_bytes = toad_env_closure_chain_bytes(&runtime->env);
+  if (env_bytes == SIZE_MAX || closure_bytes == SIZE_MAX || closure_bytes > SIZE_MAX - env_bytes)
+    return SIZE_MAX;
+  return env_bytes + closure_bytes;
 }
 
 static void ts_host_instance_runtime_destroy(toad_script_ctx_t *runtime) {

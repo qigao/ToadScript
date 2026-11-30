@@ -267,6 +267,7 @@ int             toad_map_set(toad_value_t *map, const char *key, toad_value_t va
 int             toad_map_has(const toad_value_t *map, const char *key);
 int             toad_map_delete(toad_value_t *map, const char *key);
 size_t          toad_map_count(const toad_value_t *map);
+size_t          toad_map_storage_bytes(const toad_value_t *map);
 void            toad_map_free(toad_value_t *map);
 
 /* Returns a pointer to the value inside the hash table (for JIT direct memory access).

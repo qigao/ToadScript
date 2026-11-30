@@ -163,6 +163,7 @@ struct toad_node_s {
     struct {
       toad_node_t *object;
       char *member;
+      int optional; // 1 for optional chaining (?.)
     } member_access;
     struct {
       toad_node_t *object;
@@ -556,6 +557,9 @@ typedef struct toad_env_s {
   /* Appended to preserve the offsets of the established environment ABI. */
   toad_safe_point_fn safe_point;
   void *safe_point_user_data;
+  /* Monotonic structural version bumped on function/class/module mutation so
+   * compiled caches can detect invalidated environment bindings. */
+  uint64_t structure_epoch;
 } toad_env_t;
 
 // Simple context for parser
@@ -572,7 +576,8 @@ typedef struct {
   int type; // Token ID (from Lemon)
   const char *start;
   size_t length;
-  double num_value; // For numbers
+  double num_value;  // For floating-point numbers
+  int64_t int_value; // Exact 64-bit integer value for INTEGER tokens
   int line;
   int column;
 } toad_token_t;

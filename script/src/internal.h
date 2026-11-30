@@ -10,6 +10,7 @@
 #include <toad/plugin_loader.h>
 #include "memory/buffer.h"
 #include "salts/coro_executor.h"
+#include "threads/threads.h"
 #include <toad/script.h>
 #include <mir.h>
 #include <cstl.h>
@@ -104,6 +105,11 @@ struct toad_script_ctx_s {
 
   /* The context owns one serialized Executor shard for all script callbacks. */
   coro_executor_t *executor;
+  size_t executor_queue_capacity;
+  sync_mutex_t env_mutex;
+  int env_mutex_initialized;
+  _Atomic(const void *) env_lock_owner;
+  size_t env_lock_depth;
   ts_timer_scheduler_t *timer_scheduler;
   ts_task_scheduler_t *task_scheduler;
 
@@ -140,6 +146,7 @@ struct toad_script_ctx_s {
 
   struct {
     uint64_t hash;
+    uint64_t env_epoch;
     void *fn_ptr;
     uint32_t access_count; // LRU 访问计数
     char *script;          // Copy of script string to prevent hash collisions
@@ -183,10 +190,18 @@ TOAD_SCRIPT_C_API int toad_script_run_mir_interp(toad_script_ctx_t *ctx, const c
 /* Internal REPL helper */
 int toad_run(toad_script_ctx_t *ctx, const char *script);
 
-/* Context references protect accepted executor tasks during deferred shutdown. */
+/* Context references keep ctx alive while Host ABI modules or results exist. */
 void ts_context_retain(toad_script_ctx_t *ctx);
 void ts_context_release(toad_script_ctx_t *ctx);
 int ts_context_is_owner_thread(const toad_script_ctx_t *ctx);
+
+/* Serialize root-environment evaluation between the host thread and the
+ * executor shard. Coroutines must suspend-unlock before yielding/awaiting. */
+void ts_env_lock(toad_script_ctx_t *ctx);
+void ts_env_unlock(toad_script_ctx_t *ctx);
+size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx);
+void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth);
+int ts_executor_ensure_capacity(toad_script_ctx_t *ctx, size_t required_capacity);
 
 /* Returns the caller environment owned by the currently running managed task,
  * or the root environment when execution is not inside one. */

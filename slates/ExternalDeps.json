@@ -1,0 +1,148 @@
+{
+  "schema": 1,
+  "destination": "build/dependencies",
+  "environmentOutput": "build/native-sdk-environment.json",
+  "hostRids": [
+    "windows-x64",
+    "linux-x64",
+    "linux-arm64",
+    "macos-arm64"
+  ],
+  "defaultProfileByRid": {
+    "windows-x64": "windows-msvc-x64",
+    "linux-x64": "linux-clang-x64",
+    "linux-arm64": "linux-clang-arm64",
+    "macos-arm64": "macos-clang-arm64",
+    "android-arm64-v8a": "android-arm64"
+  },
+  "profiles": {
+    "windows-msvc-x64": {
+      "rid": "windows-x64",
+      "triplet": "x64-windows"
+    },
+    "windows-llvm-mingw-x64": {
+      "rid": "windows-x64",
+      "triplet": "qigao-x64-windows-llvm-mingw"
+    },
+    "linux-clang-x64": {
+      "rid": "linux-x64",
+      "triplet": "x64-linux"
+    },
+    "linux-gcc-x64": {
+      "rid": "linux-x64",
+      "triplet": "x64-linux"
+    },
+    "linux-clang-arm64": {
+      "rid": "linux-arm64",
+      "triplet": "arm64-linux"
+    },
+    "macos-clang-arm64": {
+      "rid": "macos-arm64",
+      "triplet": "arm64-osx"
+    },
+    "android-arm64": {
+      "rid": "android-arm64-v8a",
+      "triplet": "arm64-android"
+    }
+  },
+  "repos": [
+    {
+      "name": "vcpkg-cache",
+      "github": "qigao/vcpkg-cache",
+      "url": "https://github.com/qigao/vcpkg-cache.git",
+      "versionEnv": "VCPKG_CACHE_VERSION",
+      "tagPrefix": "v",
+      "rootEnv": "VCPKG_CACHE_REPOSITORY_ROOT",
+      "defaultPath": "build/infrastructure"
+    }
+  ],
+  "sdks": [
+    {
+      "name": "salts-base",
+      "github": "qigao/salts-base",
+      "versionEnv": "SALTS_BASE_VERSION",
+      "rootEnv": "SALTS_BASE_ROOT",
+      "requiredFile": "lib/cmake/SaltsBase/SaltsBaseConfig.cmake",
+      "manifestPolicy": "salts-base",
+      "pathBin": true
+    },
+    {
+      "name": "cmeta",
+      "github": "qigao/cmeta",
+      "versionEnv": "CMETA_VERSION",
+      "rootEnv": "CMETA_ROOT",
+      "requiredFile": "lib/cmake/CMeta/CMetaConfig.cmake",
+      "manifestPolicy": "cmeta",
+      "pathBin": false
+    },
+    {
+      "name": "salts-utils",
+      "github": "qigao/salts-utils",
+      "versionEnv": "SALTS_UTILS_VERSION",
+      "rootEnv": "SALTS_UTILS_ROOT",
+      "requiredFile": "lib/cmake/SaltsUtils/SaltsUtilsConfig.cmake",
+      "manifestPolicy": "none",
+      "pathBin": true
+    },
+    {
+      "name": "salts-cnet",
+      "github": "qigao/salts-cnet",
+      "versionEnv": "SALTS_CORE_VERSION",
+      "rootEnv": "SALTSCORE_ROOT",
+      "requiredFile": "lib/cmake/SaltsCNet/SaltsCNetConfig.cmake",
+      "manifestPolicy": "none",
+      "profileMap": {
+        "windows-llvm-mingw-x64": "windows-x64",
+        "linux-clang-x64": "linux-x64",
+        "linux-clang-arm64": "linux-arm64",
+        "macos-clang-arm64": "macos-arm64"
+      },
+      "pathBin": true
+    },
+    {
+      "name": "chttp",
+      "github": "qigao/chttp",
+      "versionEnv": "CHTTP_VERSION",
+      "rootEnv": "CHTTP_ROOT",
+      "requiredFile": "lib/cmake/Chttp/ChttpConfig.cmake",
+      "manifestPolicy": "chttp",
+      "pathBin": true
+    }
+  ],
+  "vcpkgCache": {
+    "repo": "vcpkg-cache",
+    "descriptor": "cmake/dependencies/vcpkg-cache.json",
+    "payload": "vcpkg_installed",
+    "requiredFileTemplate": "{triplet}/include/zstd.h",
+    "rootEnv": "VCPKG_INSTALLED_DIR"
+  },
+  "hostTools": [
+    {
+      "name": "re2c",
+      "github": "qigao/vcpkg-cache",
+      "versionEnv": "VCPKG_CACHE_VERSION",
+      "packageId": "Qigao.Re2c.Binary",
+      "packageVersion": "4.6.7",
+      "payloadTemplate": "tools/{host_rid}",
+      "requiredBinary": "bin/re2c",
+      "rootEnvs": [
+        "RE2C_ROOT",
+        "TURBOSCRIPT_RE2C_ROOT"
+      ],
+      "pathBin": true
+    },
+    {
+      "name": "lemon",
+      "github": "qigao/vcpkg-cache",
+      "versionEnv": "VCPKG_CACHE_VERSION",
+      "packageId": "Qigao.Lemon.Binary",
+      "packageVersion": "1.0.0",
+      "payloadTemplate": "tools/{host_rid}",
+      "requiredBinary": "bin/lemon",
+      "rootEnvs": [
+        "LEMON_ROOT"
+      ],
+      "pathBin": false
+    }
+  ]
+}

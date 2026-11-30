@@ -3,6 +3,15 @@
     "cmake": {
       "program": "cmake"
     },
+    "python": {
+      "program": "python"
+    },
+    "git": {
+      "program": "git"
+    },
+    "gh": {
+      "program": "gh"
+    },
     "re2c": {
       "program": "${envPath:TURBOSCRIPT_RE2C_ROOT}/bin/re2c${host:exe}"
     },

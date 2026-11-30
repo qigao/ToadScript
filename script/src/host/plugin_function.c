@@ -1,5 +1,5 @@
 #include "plugin_function.h"
-#include "../../../engine/src/runtime_internal.h"
+#include <toad/engine.h>
 #include <float.h>
 #include <limits.h>
 #include <math.h>

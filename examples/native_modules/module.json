@@ -2,6 +2,7 @@
   "targets": {
     "example_calibration": {
       "kind": "cmeta_plugin",
+      "testOnly": true,
       "outputPrefix": "",
       "sources": {
         "files": ["calibration.c"]
@@ -23,6 +24,7 @@
     },
     "example_maintenance": {
       "kind": "cmeta_plugin",
+      "testOnly": true,
       "outputPrefix": "",
       "sources": {
         "files": ["maintenance.cpp"]
@@ -44,6 +46,7 @@
     },
     "example_native_modules": {
       "kind": "executable",
+      "testOnly": true,
       "sources": {
         "files": ["host.c"]
       },
@@ -67,6 +70,7 @@
     },
     "example_native_modules_case": {
       "kind": "header_only",
+      "testOnly": true,
       "when": {
         "native": true
       },

@@ -175,8 +175,11 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
       if (!ts_host_ast_usage(node->data.func_def.arg_params[i], usage, options)) return 0;
     return ts_host_ast_usage(node->data.func_def.body, usage, options);
   case TOAD_NODE_FUNCTION_CALL:
-    if (node->data.function.name && strcmp(node->data.function.name, "import") == 0 &&
-        !ts_host_charge(&usage->imports, 1, options->max_imports)) return 0;
+    if (node->data.function.name &&
+        (strcmp(node->data.function.name, "import") == 0 ||
+         strcmp(node->data.function.name, "import_module") == 0) &&
+        !ts_host_charge(&usage->imports, 1, options->max_imports))
+      return 0;
     for (size_t i = 0; i < node->data.function.arg_count; ++i)
       if (!ts_host_ast_usage(node->data.function.args[i], usage, options)) return 0;
     return 1;

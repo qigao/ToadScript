@@ -38,6 +38,7 @@
     },
     "toad_net_plugin_lib": {
       "kind": "static",
+      "testOnly": true,
       "sources": {
         "files": ["src/mod_http.c", "src/net_plugin.c"]
       },

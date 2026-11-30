@@ -5,7 +5,6 @@
 
 #include <toad/engine.h>
 #include "internal.h"
-#include "runtime_internal.h"
 #include <toad/class.h>
 #include <cstl.h>
 #include <ctype.h>
@@ -904,6 +903,115 @@ void toad_env_sweep_closures(toad_env_t *root) {
     }
 }
 
+static size_t toad_add_bytes_sat(size_t total, size_t add) {
+    if (total == SIZE_MAX || add > SIZE_MAX - total) return SIZE_MAX;
+    return total + add;
+}
+
+static size_t toad_value_retained_bytes_inner(const toad_value_t *value,
+                                              toad_release_state_t *seen,
+                                              size_t depth) {
+    size_t total = 0;
+    if (!value || !seen || depth > 64u) return 0;
+
+    switch (value->type) {
+        case TOAD_VAL_MAP:
+        case TOAD_VAL_OBJECT: {
+            if (!value->data.map.htab) return 0;
+            if (!ptr_set_mark_seen(&seen->maps, value->data.map.htab)) return 0;
+            total = toad_add_bytes_sat(total, toad_map_storage_bytes(value));
+            if (total == SIZE_MAX) return SIZE_MAX;
+            toad_map_iter_t it = toad_map_iter_begin(value);
+            const char *key = NULL;
+            toad_value_t child;
+            while (toad_map_iter_next(&it, &key, &child)) {
+                size_t child_bytes = toad_value_retained_bytes_inner(&child, seen, depth + 1u);
+                total = toad_add_bytes_sat(total, child_bytes);
+                if (total == SIZE_MAX) return SIZE_MAX;
+            }
+            return total;
+        }
+        case TOAD_VAL_LIST:
+        case TOAD_VAL_SET: {
+            if (value->data.list.items &&
+                !ptr_set_mark_seen(&seen->lists, value->data.list.items))
+                return 0;
+            if (value->data.list.heap_owned && value->data.list.capacity > 0) {
+                if (value->data.list.capacity > SIZE_MAX / sizeof(toad_value_t))
+                    return SIZE_MAX;
+                total = toad_add_bytes_sat(total, value->data.list.capacity * sizeof(toad_value_t));
+            }
+            if (value->data.list.value_pool) {
+                total = toad_add_bytes_sat(total, mem_pool_total_used(value->data.list.value_pool));
+            }
+            if (total == SIZE_MAX) return SIZE_MAX;
+            for (size_t i = 0; i < value->data.list.count; ++i) {
+                size_t child_bytes =
+                    toad_value_retained_bytes_inner(&value->data.list.items[i], seen, depth + 1u);
+                total = toad_add_bytes_sat(total, child_bytes);
+                if (total == SIZE_MAX) return SIZE_MAX;
+            }
+            return total;
+        }
+        default:
+            return 0;
+    }
+}
+
+size_t toad_value_retained_bytes(const toad_value_t *value) {
+    toad_release_state_t seen;
+    size_t total;
+    if (!value) return 0;
+    memset(&seen, 0, sizeof(seen));
+    total = toad_value_retained_bytes_inner(value, &seen, 0);
+    toad_release_state_destroy(&seen);
+    return total;
+}
+
+static size_t toad_env_retained_bytes_inner(const toad_env_t *env, toad_release_state_t *seen) {
+    size_t total;
+    const HTAB(toad_var_entry_t) *htab;
+    if (!env || !seen) return 0;
+    total = mem_pool_total_used(&env->arena);
+    htab = (const HTAB(toad_var_entry_t) *)env->vars;
+    if (!htab) return total;
+    for (size_t slot = 0; slot < hash_map_capacity(&htab->map); ++slot) {
+        const toad_var_entry_t *entry =
+            (const toad_var_entry_t *)hash_map_value_at_const(&htab->map, slot);
+        if (!entry || entry->is_borrowed) continue;
+        total = toad_add_bytes_sat(total,
+                                   toad_value_retained_bytes_inner(&entry->value, seen, 0));
+        if (total == SIZE_MAX) return SIZE_MAX;
+    }
+    return total;
+}
+
+size_t toad_env_retained_bytes(const toad_env_t *env) {
+    toad_release_state_t seen;
+    size_t total;
+    if (!env) return 0;
+    memset(&seen, 0, sizeof(seen));
+    total = toad_env_retained_bytes_inner(env, &seen);
+    toad_release_state_destroy(&seen);
+    return total;
+}
+
+size_t toad_env_closure_chain_bytes(const toad_env_t *root) {
+    toad_release_state_t seen;
+    size_t total = 0;
+    if (!root) return 0;
+    memset(&seen, 0, sizeof(seen));
+    toad_closure_chain_acquire();
+    for (const toad_env_t *closure = root->next_closure; closure;
+         closure = closure->next_closure) {
+        total = toad_add_bytes_sat(total, toad_env_retained_bytes_inner(closure, &seen));
+        if (total == SIZE_MAX) break;
+    }
+    toad_closure_chain_release();
+    toad_release_state_destroy(&seen);
+    return total;
+}
+
 static void toad_release_map_value(toad_value_t *map, toad_release_state_t *state) {
     if (!toad_value_is_object_like(map) || !map->data.map.htab) return;
     if (!ptr_set_mark_seen(&state->maps, map->data.map.htab)) return;
@@ -1253,6 +1361,7 @@ toad_registration_status_t toad_env_register_funcs_checked_with_fault(
     if (pending_tail) {
         pending_tail->next = env->funcs;
         env->funcs = pending_head;
+        env->structure_epoch++;
     }
     return TOAD_REGISTRATION_OK;
 }
@@ -1275,6 +1384,7 @@ void toad_env_register_func(toad_env_t *env, const char *name, toad_native_fn fn
     new_func->data.native.flags = TOAD_NATIVE_FLAG_NONE;
     new_func->next = env->funcs;
     env->funcs = new_func;
+    env->structure_epoch++;
 }
 
 int toad_env_has_func(toad_env_t *env, const char *name) {
@@ -1312,6 +1422,7 @@ void toad_env_add_module(toad_env_t *env, const toad_module_t *mod) {
     /* Invalidate sorted cache — will be rebuilt on next call */
     if (env->mod_cache) { free(env->mod_cache); env->mod_cache = NULL; }
     env->mod_cache_count = 0;
+    env->structure_epoch++;
 }
 
 // Error throwing helper (Phase 2)
@@ -3894,6 +4005,7 @@ int toad_env_last_column(const toad_env_t *env) {
 void toad_env_register_class(toad_env_t *env, const char *name, toad_class_t *klass) {
     if (!env || !name || !klass) return;
     toad_env_set_local(env, name, toad_val_class(klass));
+    env->structure_epoch++;
 }
 
 toad_class_t *toad_env_lookup_class(toad_env_t *env, const char *name) {

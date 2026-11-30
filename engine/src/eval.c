@@ -892,6 +892,7 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
                 curr->next = env->funcs;
                 env->funcs = curr;
             }
+            env->structure_epoch++;
             curr->is_script = 1;
             curr->access_level = TOAD_ACCESS_PUBLIC;
             curr->data.script.arg_count = node->data.func_def.arg_count;
@@ -1192,6 +1193,11 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
         case TOAD_NODE_MEMBER_ACCESS: {
             toad_value_t obj = toad_eval(node->data.member_access.object, env);
             const char *member = node->data.member_access.member;
+            if (env && env->aborted) return zero;
+            if (node->data.member_access.optional && obj.type == TOAD_VAL_NULL) {
+                toad_value_t null_val = { .type = TOAD_VAL_NULL };
+                return null_val;
+            }
 
             // OOP: Instance field/method access
             if (obj.type == TOAD_VAL_INSTANCE) {

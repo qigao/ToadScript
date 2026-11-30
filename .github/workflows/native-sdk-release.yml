@@ -2,9 +2,23 @@ name: Toad native SDK release
 on:
   pull_request:
     branches: [master]
+    paths:
+      - 'engine/**'
+      - 'script/**'
+      - 'modules/**'
+      - 'miniblas/**'
+      - 'examples/**'
+      - 'third_party/**' 
   push:
     branches: [master]
     tags: ["v*"]
+    paths:
+      - 'engine/**'
+      - 'script/**'
+      - 'modules/**'
+      - 'miniblas/**'
+      - 'examples/**'
+      - 'third_party/**' 
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,6 +27,7 @@ concurrency:
   group: toad-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
+  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.16' }}
   VCPKG_CACHE_VERSION: ${{ vars.VCPKG_CACHE_VERSION }}
   SALTS_BASE_VERSION: ${{ vars.SALTS_BASE_VERSION }}
   CMETA_VERSION: ${{ vars.CMETA_VERSION }}
@@ -30,9 +45,12 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           persist-credentials: false
-      - name: Verify curl package downloader
+      - name: Verify dependency sync and package downloader tests
         shell: bash
-        run: python3 cmake/ci/test_github_packages.py
+        run: |
+          set -euo pipefail
+          python3 cmake/ci/test_github_packages.py
+          python3 slates/scripts/test_sync_deps.py
       - id: version
         shell: bash
         run: |
@@ -45,6 +63,12 @@ jobs:
             exit 1
           fi
 
+          slate_version="$(python3 -c 'import json; print(json.load(open("slate.json", encoding="utf-8"))["version"])')"
+          if [[ "$slate_version" != "$version" ]]; then
+            echo "release version mismatch: CMake=$version slate=$slate_version" >&2
+            exit 1
+          fi
+
           header_major="$(awk '/^#define TOAD_SCRIPT_VERSION_MAJOR / {print $3; exit}' script/include/toad/script.h)"
           header_minor="$(awk '/^#define TOAD_SCRIPT_VERSION_MINOR / {print $3; exit}' script/include/toad/script.h)"
           header_patch="$(awk '/^#define TOAD_SCRIPT_VERSION_PATCH / {print $3; exit}' script/include/toad/script.h)"
@@ -52,12 +76,6 @@ jobs:
           header_version="$header_major.$header_minor.$header_patch"
           if [[ "$header_version" != "$version" || "$header_string" != "$version" ]]; then
             echo "release version mismatch: CMake=$version public-header=$header_version public-header-string=$header_string" >&2
-            exit 1
-          fi
-
-          nuget_version="$(python3 -c 'import xml.etree.ElementTree as ET; print(ET.parse("packaging/nuget/Toad.Native.csproj").find(".//PackageVersion").text)')"
-          if [[ "$nuget_version" != "$version" ]]; then
-            echo "release version mismatch: CMake=$version NuGet=$nuget_version" >&2
             exit 1
           fi
 
@@ -80,10 +98,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {runner: windows-latest, rid: windows-x64, profile: windows-llvm-mingw-x64, preset: ci-llvm-mingw-x64-release-user, triplet: qigao-x64-windows-llvm-mingw, host: windows-x64, native: true}
-          - {runner: ubuntu-24.04, rid: linux-x64, profile: linux-clang-x64, preset: ci-llvm-native-release-user, triplet: x64-linux, host: linux-x64, native: true}
-          - {runner: macos-15, rid: macos-arm64, profile: macos-clang-arm64, preset: ci-llvm-native-release-user, triplet: arm64-osx, host: macos-arm64, native: true}
-          - {runner: ubuntu-24.04, rid: android-arm64-v8a, profile: android-arm64, preset: ci-android-arm64-release-user, triplet: arm64-android, host: linux-x64, native: false}
+          - {runner: windows-latest, rid: windows-x64, profile: windows-llvm-mingw-x64, slate_platform: windows-x64, slate_compiler: llvm-mingw, triplet: qigao-x64-windows-llvm-mingw, host: windows-x64, native: true}
+          - {runner: ubuntu-24.04, rid: linux-x64, profile: linux-clang-x64, slate_platform: linux-x64, slate_compiler: clang, triplet: x64-linux, host: linux-x64, native: true}
+          - {runner: macos-15, rid: macos-arm64, profile: macos-clang-arm64, slate_platform: macos-arm64, slate_compiler: clang, triplet: arm64-osx, host: macos-arm64, native: true}
+          - {runner: ubuntu-24.04, rid: android-arm64-v8a, profile: android-arm64, slate_platform: android-arm64, slate_compiler: clang, triplet: arm64-android, host: linux-x64, native: false}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     defaults:
@@ -94,7 +112,9 @@ jobs:
       GITHUB_TOKEN: ${{ github.token }}
       VCPKG_CACHE_REPOSITORY_ROOT: ${{ github.workspace }}/build/infrastructure
       LLVM_NATIVE_TARGET_TRIPLET: ${{ matrix.triplet }}
-      PRESET: ${{ matrix.preset }}
+      SLATE_PLATFORM: ${{ matrix.slate_platform }}
+      SLATE_COMPILER: ${{ matrix.slate_compiler }}
+      HOST_RID: ${{ matrix.host }}
       RID: ${{ matrix.rid }}
       SDK_VERSION: ${{ needs.metadata.outputs.version }}
     steps:
@@ -117,17 +137,67 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang ninja-build pkg-config
+          sudo apt-get install -y --no-install-recommends clang llvm ninja-build pkg-config
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           brew install ninja pkgconf llvm@18
+          echo "$(brew --prefix llvm@18)/bin" >> "$GITHUB_PATH"
       - name: Install Windows build tools
         if: runner.os == 'Windows'
         run: |
           choco install ninja pkgconfiglite --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Install Slate CLI from qigao/slates-build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ver = $env:SLATE_VERSION
+          if (-not $ver) { throw 'SLATE_VERSION is required' }
+          $hostRid = $env:HOST_RID
+          $ext = if ($IsWindows) { 'zip' } else { 'tar.gz' }
+          $archiveName = "slate-$ver-$hostRid.$ext"
+          $baseUrl = "https://github.com/qigao/slates-build/releases/download/v$ver"
+          $downloadDir = (New-Item -ItemType Directory -Path 'build/tools/slate' -Force).FullName
+          $sumsPath = Join-Path $downloadDir 'SHA256SUMS'
+          $archivePath = Join-Path $downloadDir $archiveName
+
+          $curl = if ($IsWindows) { 'curl.exe' } else { 'curl' }
+          & $curl -fsSL "$baseUrl/SHA256SUMS" -o $sumsPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          & $curl -fsSL "$baseUrl/$archiveName" -o $archivePath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $expectedHash = $null
+          foreach ($line in Get-Content -LiteralPath $sumsPath) {
+            if ($line -match '^\s*([0-9a-fA-F]{64})\s+\*?(.+?)\s*$' -and $Matches[2] -eq $archiveName) {
+              $expectedHash = $Matches[1].ToLowerInvariant()
+              break
+            }
+          }
+          if (-not $expectedHash) { throw "Missing checksum entry for $archiveName in SHA256SUMS" }
+          $actualHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $archivePath).Hash.ToLowerInvariant()
+          if ($actualHash -ne $expectedHash) {
+            throw "SHA-256 mismatch for ${archiveName}: expected $expectedHash, got $actualHash"
+          }
+
+          Push-Location $downloadDir
+          try {
+            & cmake -E tar xf $archivePath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
+          $slateBinDir = Join-Path $downloadDir "slate-$ver-$hostRid/bin"
+          $slateExe = Join-Path $slateBinDir (if ($IsWindows) { 'slate.exe' } else { 'slate' })
+          if (-not (Test-Path -LiteralPath $slateExe -PathType Leaf)) {
+            throw "Extracted Slate binary not found at $slateExe"
+          }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $slateBinDir -Encoding utf8
+          & $slateExe --version
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: ./build/infrastructure/.github/actions/setup-llvm-mingw
         id: mingw
@@ -146,33 +216,43 @@ jobs:
         run: |
           if (!$env:ANDROID_NDK_HOME) { throw 'ANDROID_NDK_HOME is required' }
           Get-Content (Join-Path $env:ANDROID_NDK_HOME 'source.properties')
-      - name: Restore exact published SDKs and generator tools
+          $toolchainDir = ($env:ANDROID_NDK_HOME.Replace('\', '/').TrimEnd('/')) + '/toolchains/llvm/prebuilt/linux-x86_64'
+          if (-not (Test-Path -LiteralPath $toolchainDir -PathType Container)) {
+            throw "Missing Android NDK toolchain directory: $toolchainDir"
+          }
+          "ANDROID_NDK_TOOLCHAIN_DIR=$toolchainDir" >> $env:GITHUB_ENV
+      - name: Sync external repos, published SDKs, and generator tools with Slate
         run: |
-          ./cmake/ci/restore-native-sdks.ps1 -Rid '${{ matrix.rid }}' -HostRid '${{ matrix.host }}' -Profile '${{ matrix.profile }}'
+          slate test --root slates --compiler $env:SLATE_COMPILER --target sync-deps -- `
+            --rid '${{ matrix.rid }}' `
+            --host-rid '${{ matrix.host }}' `
+            --profile '${{ matrix.profile }}' `
+            --github-env
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          "SALTS_CI_VCPKG_INSTALLED_DIR=$env:VCPKG_INSTALLED_DIR" >> $env:GITHUB_ENV
-      - name: Configure the complete build graph
+      - name: Check Slate project and toolchain
         run: |
-          cmake --fresh --preset $env:PRESET
+          slate doctor --preset release --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Build the complete graph
-        run: |
-          cmake --build --preset $env:PRESET --parallel 3
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Run the complete formal CTest suite
+      - name: Run the complete formal Slate test suite
         if: matrix.native
         run: |
-          ctest --preset $env:PRESET --no-tests=error --output-on-failure --timeout 180 --output-junit "build/$env:PRESET/ctest.xml"
+          slate test --preset tests --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Install and archive the SDK
+      - name: Build the complete release graph with Slate
         run: |
-          cmake --build --preset "install-$env:PRESET"
+          slate build --preset release --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $prefix = "build/$env:PRESET/stage"
+      - name: Install and archive the SDK with Slate
+        run: |
+          $prefix = "build/slate-$env:SLATE_PLATFORM/stage"
+          slate install --preset release --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER `
+            --targets toad_script toad_engine toad_syntax toad_plugin_abi miniblas_linalg fin ta ts net `
+            --components runtime,dev --prefix $prefix
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @{schema=1; version=$env:SDK_VERSION; commit='${{ github.event.pull_request.head.sha || github.sha }}';
             rid=$env:RID; profile='${{ matrix.profile }}'; producer_run=$env:GITHUB_RUN_ID;
             native_tests='${{ matrix.native }}';
-            dependencies=@{vcpkg_cache=$env:VCPKG_CACHE_VERSION; SaltsBase=$env:SALTS_BASE_VERSION;
+            dependencies=@{slate=$env:SLATE_VERSION; vcpkg_cache=$env:VCPKG_CACHE_VERSION; SaltsBase=$env:SALTS_BASE_VERSION;
               CMeta=$env:CMETA_VERSION; SaltsUtils=$env:SALTS_UTILS_VERSION;
               CNet=$env:SALTS_CORE_VERSION; CHttp=$env:CHTTP_VERSION}} |
             ConvertTo-Json -Depth 5 | Set-Content "$prefix/toad-sdk-manifest.json" -Encoding utf8
@@ -184,7 +264,7 @@ jobs:
         if: '!matrix.native'
         run: |
           $readelf = Join-Path $env:ANDROID_NDK_HOME 'toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf'
-          $libraries = Get-ChildItem "build/$env:PRESET/stage" -Recurse -Filter '*.so'
+          $libraries = Get-ChildItem "build/slate-$env:SLATE_PLATFORM/stage" -Recurse -Filter '*.so'
           if (!$libraries) { throw 'Android SDK contains no shared ELF libraries' }
           foreach ($library in $libraries) {
             $headers = & $readelf --program-headers --wide $library.FullName
@@ -207,10 +287,9 @@ jobs:
         with:
           name: toad-diagnostics-${{ matrix.profile }}
           path: |
-            build/${{ matrix.preset }}/ctest.xml
-            build/${{ matrix.preset }}/CMakeCache.txt
-            build/${{ matrix.preset }}/Testing/Temporary
-            build/${{ matrix.preset }}/CMakeFiles/CMakeConfigureLog.yaml
+            out/release/${{ matrix.slate_platform }}/*/toolchains.json
+            out/release/${{ matrix.slate_platform }}/*/build.ninja
+            out/tests/${{ matrix.slate_platform }}/*/toolchains.json
           if-no-files-found: warn
   pack:
     needs: [metadata, build]
@@ -225,10 +304,7 @@ jobs:
           pattern: toad-sdk-*
           merge-multiple: true
           path: dist
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
-      - name: Pack the qualified SDKs
+      - name: Verify and checksum qualified SDKs
         env:
           SDK_VERSION: ${{ needs.metadata.outputs.version }}
         shell: bash
@@ -240,11 +316,12 @@ jobs:
           done
           for rid in windows-x64 linux-x64 macos-arm64 android-arm64-v8a; do
             test -f "package/sdk/$rid/include/toad/script.h"
-            test -f "package/sdk/$rid/lib/cmake/Toad/ToadTargets.cmake"
+            test -f "package/sdk/$rid/include/toad/detail/grammar_gen.h"
+            test -f "package/sdk/$rid/toad-sdk-manifest.json"
+            test -f "package/sdk/$rid/share/Toad/LICENSE"
+            test -d "package/sdk/$rid/plugins"
           done
-          dotnet pack packaging/nuget/Toad.Native.csproj --configuration Release --output dist \
-            "-p:PackageVersion=$SDK_VERSION" "-p:PackageRoot=$GITHUB_WORKSPACE/package"
-          (cd dist && sha256sum *.tar.gz *.nupkg > SHA256SUMS)
+          (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
           name: toad-release
@@ -257,7 +334,6 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: write
-      packages: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -266,20 +342,8 @@ jobs:
         with:
           name: toad-release
           path: dist
-      - uses: actions/setup-dotnet@v4
-        with:
-          dotnet-version: '8.0.x'
       - name: Verify release asset checksums
         run: cd dist && sha256sum --check SHA256SUMS
-      - name: Publish Toad.Native
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-          SDK_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          set -euo pipefail
-          dotnet nuget add source https://nuget.pkg.github.com/qigao/index.json --name github \
-            --username qigao --password "$GITHUB_TOKEN" --store-password-in-clear-text
-          dotnet nuget push "dist/Toad.Native.$SDK_VERSION.nupkg" --source github --api-key "$GITHUB_TOKEN"
       - name: Publish GitHub Release with qualified SDKs
         env:
           GH_TOKEN: ${{ github.token }}

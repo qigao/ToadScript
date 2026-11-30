@@ -194,6 +194,26 @@ size_t toad_map_count(const toad_value_t *map) {
   return hash_map_size(&storage->entries);
 }
 
+size_t toad_map_storage_bytes(const toad_value_t *map) {
+  toad_map_storage_t *storage;
+  size_t total = 0;
+  size_t pool_bytes;
+  size_t capacity;
+  size_t slot_stride = sizeof(char *) + sizeof(toad_value_t);
+
+  if (!toad_value_is_object_like(map) || !map->data.map.htab)
+    return 0;
+  storage = (toad_map_storage_t *)map->data.map.htab;
+  total = sizeof(*storage);
+  pool_bytes = mem_pool_total_used(&storage->pool);
+  if (total > SIZE_MAX - pool_bytes) return SIZE_MAX;
+  total += pool_bytes;
+  capacity = hash_map_capacity(&storage->entries);
+  if (capacity > (SIZE_MAX - total) / slot_stride) return SIZE_MAX;
+  total += capacity * slot_stride;
+  return total;
+}
+
 toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {
   char *lookup = (char *)key;
   toad_map_storage_t *storage;

@@ -46,7 +46,7 @@
           "toad_script_plugin_loader",
           "saltsbase_coroutine"
         ],
-        "includeDirs": ["../engine/src", "src/host", "src/mir"],
+        "includeDirs": ["src/host", "src/mir"],
         "defines": {
           "TOAD_SCRIPT_BUILD_SHARED": null
         }
@@ -150,6 +150,7 @@
     },
     "toad_script_lib": {
       "kind": "static",
+      "testOnly": true,
       "sources": {
         "files": [
           "src/graph/cflow_lower.c",
@@ -193,7 +194,7 @@
           "toad_script_plugin_loader",
           "saltsbase_coroutine"
         ],
-        "includeDirs": ["../engine/src", "src/graph", "src/host", "src/mir"]
+        "includeDirs": ["src/graph", "src/host", "src/mir"]
       },
       "public": {
         "deps": ["saltsbase_core", "saltsutils_databind", "cmeta_plugin"],
@@ -229,7 +230,7 @@
       },
       "private": {
         "deps": ["toad_engine", "saltsutils_databind"],
-        "includeDirs": ["../engine/include", "../engine/src"],
+        "includeDirs": ["../engine/include"],
         "defines": {
           "TOAD_EXECUTABLE_PLUGIN_DIR": "\"../plugins\""
         }

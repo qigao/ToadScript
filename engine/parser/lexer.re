@@ -10,14 +10,47 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
+#include <math.h>
 
-static double parse_number(const char *start, const char *end) {
-    char buf[64];
+static int parse_number(const char *start, const char *end, double *out_value) {
+    char buf[128];
     size_t len = (size_t)(end - start);
-    if (len >= sizeof(buf)) len = sizeof(buf) - 1;
+    if (len == 0 || len >= sizeof(buf)) return 0;
     memcpy(buf, start, len);
     buf[len] = '\0';
-    return strtod(buf, NULL);
+    errno = 0;
+    char *parse_end = NULL;
+    double val = strtod(buf, &parse_end);
+    if (parse_end != buf + len) return 0;
+    if (errno == ERANGE && (val == HUGE_VAL || val == -HUGE_VAL)) return 0;
+    *out_value = val;
+    return 1;
+}
+
+static int parse_integer(const char *start, const char *end, int64_t *out_value) {
+    char buf[32];
+    size_t len = (size_t)(end - start);
+    if (len == 0 || len >= sizeof(buf)) return 0;
+    memcpy(buf, start, len);
+    buf[len] = '\0';
+    errno = 0;
+    char *parse_end = NULL;
+    long long val = strtoll(buf, &parse_end, 10);
+    if (errno == ERANGE || parse_end != buf + len) return 0;
+    *out_value = (int64_t)val;
+    return 1;
+}
+
+static void lexer_advance_span(toad_lexer_t *lexer, const char *start, const char *end) {
+    for (const char *p = start; p < end; ++p) {
+        if (*p == '\n') {
+            lexer->line++;
+            lexer->column = 1;
+        } else {
+            lexer->column++;
+        }
+    }
 }
 
 static int regex_can_start_after(int token_type) {
@@ -37,6 +70,11 @@ static int regex_can_start_after(int token_type) {
         case toad_TOKEN_RETURN:
         case toad_TOKEN_THROW:
         case toad_TOKEN_CASE:
+        case toad_TOKEN_ELSE:
+        case toad_TOKEN_ELIF:
+        case toad_TOKEN_DO:
+        case toad_TOKEN_IN:
+        case toad_TOKEN_AWAIT:
         case toad_TOKEN_QUESTION:
         case toad_TOKEN_ARROW:
         case toad_TOKEN_PLUS:
@@ -245,7 +283,7 @@ lex_start:
         "function" { RET(toad_TOKEN_FUNC); }
         "func"     { RET(toad_TOKEN_FUNC); }
         "map"      { RET(toad_TOKEN_MAP); }
-        "struct"   { RET(toad_TOKEN_MAP); }
+        "struct"   { RET(toad_TOKEN_STRUCT); }
         "in"       { RET(toad_TOKEN_IN); }
         "null"     { RET(toad_TOKEN_NULL); }
         "nil"      { RET(toad_TOKEN_NULL); }
@@ -263,7 +301,6 @@ lex_start:
         "}" { RET(toad_TOKEN_RBRACE); }
         ";" { RET(toad_TOKEN_SEMICOLON); }
         ":" { RET(toad_TOKEN_COLON); }
-        "..." { RET(toad_TOKEN_SPREAD); }
 
         // Punctuation
         "(" { RET(toad_TOKEN_LPAREN); }
@@ -273,33 +310,59 @@ lex_start:
         "," { RET(toad_TOKEN_COMMA); }
 
         "\"" ([^"\\] | "\\" .)* "\"" {
+            token->type = toad_TOKEN_STRING;
             token->start = token_start;
             token->length = (size_t)(YYCURSOR - token_start);
-            RET(toad_TOKEN_STRING);
+            lexer->cursor = YYCURSOR;
+            lexer_advance_span(lexer, token_start, YYCURSOR);
+            lexer_note_token(lexer, toad_TOKEN_STRING);
+            return toad_TOKEN_STRING;
         }
 
         "`" ([^`\\] | "\\" .)* "`" {
+            token->type = toad_TOKEN_TEMPLATE;
             token->start = token_start;
             token->length = (size_t)(YYCURSOR - token_start);
-            RET(toad_TOKEN_TEMPLATE);
+            lexer->cursor = YYCURSOR;
+            lexer_advance_span(lexer, token_start, YYCURSOR);
+            lexer_note_token(lexer, toad_TOKEN_TEMPLATE);
+            return toad_TOKEN_TEMPLATE;
         }
 
         "//" [^\n]* {
+            lexer->column += (int)(YYCURSOR - token_start);
             lexer->cursor = YYCURSOR;
             goto lex_start;
         }
 
         "/*" {
-             while (YYCURSOR < YYLIMIT) {
-                 if (*YYCURSOR == '\n') { lexer->line++; lexer->column = 1; }
-                 else { lexer->column++; }
-                 if (*YYCURSOR == '*' && YYCURSOR + 1 < YYLIMIT && YYCURSOR[1] == '/') {
-                     YYCURSOR += 2; lexer->column += 2; break;
-                 }
-                 YYCURSOR++;
-             }
-             lexer->cursor = YYCURSOR;
-             goto lex_start;
+            int start_line = lexer->line;
+            int start_col = lexer->column;
+            int closed = 0;
+            lexer->column += 2;
+            while (YYCURSOR < YYLIMIT) {
+                if (*YYCURSOR == '*' && YYCURSOR + 1 < YYLIMIT && YYCURSOR[1] == '/') {
+                    YYCURSOR += 2;
+                    lexer->column += 2;
+                    closed = 1;
+                    break;
+                }
+                if (*YYCURSOR == '\n') {
+                    lexer->line++;
+                    lexer->column = 1;
+                } else {
+                    lexer->column++;
+                }
+                YYCURSOR++;
+            }
+            lexer->cursor = YYCURSOR;
+            if (!closed) {
+                snprintf(lexer->error, sizeof(lexer->error),
+                         "Unterminated block comment at line %d, col %d",
+                         start_line, start_col);
+                return -1;
+            }
+            goto lex_start;
         }
 
         "\n" {
@@ -313,6 +376,14 @@ lex_start:
             lexer->column += (int)(YYCURSOR - token_start);
             lexer->cursor = YYCURSOR;
             goto lex_start;
+        }
+
+        "0" digit+ frac? exp? {
+            snprintf(lexer->error, sizeof(lexer->error),
+                     "Invalid leading-zero numeric literal at line %d, col %d",
+                     token->line, token->column);
+            lexer->cursor = YYCURSOR;
+            return -1;
         }
 
         number {
@@ -331,16 +402,29 @@ lex_start:
             }
 
             if (is_integer) {
+                int64_t ival = 0;
+                if (!parse_integer(token_start, YYCURSOR, &ival)) {
+                    snprintf(lexer->error, sizeof(lexer->error),
+                             "Integer literal overflow at line %d, col %d",
+                             token->line, token->column);
+                    lexer->cursor = YYCURSOR;
+                    return -1;
+                }
                 token->type = toad_TOKEN_INTEGER;
-                char buf[32];
-                size_t len = token->length;
-                if (len >= sizeof(buf)) len = sizeof(buf) - 1;
-                memcpy(buf, token_start, len);
-                buf[len] = '\0';
-                token->num_value = (double)strtoll(buf, NULL, 10);
+                token->int_value = ival;
+                token->num_value = (double)ival;
             } else {
+                double dval = 0.0;
+                if (!parse_number(token_start, YYCURSOR, &dval)) {
+                    snprintf(lexer->error, sizeof(lexer->error),
+                             "Numeric literal overflow at line %d, col %d",
+                             token->line, token->column);
+                    lexer->cursor = YYCURSOR;
+                    return -1;
+                }
                 token->type = toad_TOKEN_NUMBER;
-                token->num_value = parse_number(token_start, YYCURSOR);
+                token->num_value = dval;
+                token->int_value = 0;
             }
 
             lexer->column += (int)token->length;
@@ -362,12 +446,21 @@ lex_start:
         }
 
         * {
-            // Unexpected
-            // token->type = toad_TOKEN_ERROR;
-            // lexer->cursor = YYCURSOR;
-            // return -1;
-            // Skip unknown chars for now or error?
-            // Let's error
+            lexer->cursor = YYCURSOR;
+            if (*token_start == '"') {
+                snprintf(lexer->error, sizeof(lexer->error),
+                         "Unterminated string literal at line %d, col %d",
+                         token->line, token->column);
+            } else if (*token_start == '`') {
+                snprintf(lexer->error, sizeof(lexer->error),
+                         "Unterminated template literal at line %d, col %d",
+                         token->line, token->column);
+            } else {
+                snprintf(lexer->error, sizeof(lexer->error),
+                         "Unexpected character '%c' at line %d, col %d",
+                         isprint((unsigned char)*token_start) ? *token_start : '?',
+                         token->line, token->column);
+            }
             return -1;
         }
     */

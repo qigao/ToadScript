@@ -17,8 +17,7 @@ cmake_config_target(${TARGET_NAME_PLUGIN_LOADER} FOLDER script)
 target_include_directories(
   ${TARGET_NAME_PLUGIN_LOADER}
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  PRIVATE ${CMAKE_SOURCE_DIR}/engine/include
-          ${CMAKE_SOURCE_DIR}/engine/src)
+  PRIVATE ${CMAKE_SOURCE_DIR}/engine/include)
 target_link_libraries(
   ${TARGET_NAME_PLUGIN_LOADER}
   PUBLIC CMeta::Plugin
@@ -83,8 +82,7 @@ target_include_directories(
   ${TARGET_NAME_LIB}
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>
-  PRIVATE ${CMAKE_SOURCE_DIR}/engine/src
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/graph
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/graph
           ${CMAKE_CURRENT_SOURCE_DIR}/src/host
           ${CMAKE_CURRENT_SOURCE_DIR}/src/mir)  # MIR backend internal headers
 
@@ -117,8 +115,7 @@ target_include_directories(
   ${TARGET_NAME}
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>
-  PRIVATE ${CMAKE_SOURCE_DIR}/engine/src
-          ${CMAKE_CURRENT_SOURCE_DIR}/src/host
+  PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/host
           ${CMAKE_CURRENT_SOURCE_DIR}/src/mir)  # MIR backend internal headers
 
 target_compile_definitions(
