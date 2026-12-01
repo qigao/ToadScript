@@ -6,11 +6,11 @@
 `script/` 拥有脚本生命周期、宿主 API、插件加载策略、任务/计时器和 MIR/JIT。
 保留这两个 owner，避免让通用解释器依赖宿主调度及 MIR 生命周期。
 
-- `Toad::Syntax`（`toad_syntax` 静态库）：re2c lexer、Lemon parser、AST，
+- `toad_syntax` 静态库包含 re2c lexer、Lemon parser、AST，
   以及 `toad_parse*`、`toad_free`。公开依赖 Base 的日期类型及 Utils 的绑定描述。
-- `Toad::Engine`（`toad_engine` 静态库）：值、环境、解释执行、类、集合和内建模块。
+- `toad_engine` 静态库包含值、环境、解释执行、类、集合和内建模块。
   公开依赖 Syntax，容器实现使用 CMeta 的 CSTL。
-- `Toad::Script`（`toad_script` 共享库）：宿主入口与 MIR/JIT。
+- `toad_script` 共享库包含宿主入口与 MIR/JIT。
   它依赖 Engine，插件加载实现保留在独立私有 loader 组件。
 
 Syntax 不依赖 Engine 的执行实现；Engine 不依赖 Script 或 MIR。
@@ -53,10 +53,8 @@ CLI 从 `turbo_script_repl` 改为 `toad`，共享库名为 `toad_script`。
 脚本函数名和既有可选 `tbs_` 插件文件名前缀保持，原生插件主输出仍为 `net`、`fin` 等逻辑名称。
 
 这是原生源码及包入口的兼容性变更。宿主和插件必须更新 include、引擎符号和
-CMake target 后一起重编译。原有 `TurboScript::ExprTk/ExprTkSyntax`（中间态为
-`TurboScript::Engine/Syntax`）改为 `Toad::Engine/Syntax`，
-`TurboScript::TurboScript` 改为 `Toad::Script`；包名改为 `Toad`，
-NuGet 元数据改为 `Toad.Native`。候选方案是仅改显示名并保留旧原生符号；
+构建 target 后一起重编译。Slate SDK 提供 `toad_engine`、`toad_syntax`、
+`toad_script` 和 `toad_plugin_abi`。候选方案是仅改显示名并保留旧原生符号。
 采用统一原生命名便于宿主识别归属，代价是需要重编译，不提供旧名字兼容层。
 实际 GitHub URL 保持，未执行远端仓库改名或发布。回滚应恢复完整的前一轮
 源码、头文件和构建引用，不能只替换某个旧头或已编译插件。
@@ -64,15 +62,22 @@ NuGet 元数据改为 `Toad.Native`。候选方案是仅改显示名并保留旧
 ## 生成与验证
 
 语法输入仍由 `engine/parser/grammar.y` 和 `lexer.re` 所有。
-正式 CMake graph 生成 parser、lexer 和 namespaced token header；
+Slate 构建图生成 parser、lexer 和带命名空间的 token header。
 `<toad/grammar.h>` 包装 `toad/detail/grammar_gen.h`。
 生成文件在 build tree，安装时保留相同命名空间，不提交手写生成副本。
-`parser/regenerate.bat <configured-user-preset>` 通过现有 build target 运行。
+`engine/parser/regenerate.bat release` 通过 Slate 的 `toad_syntax` 目标运行。
 
 测试保留在 owner 的 `test/` 目录，名称使用 `test_engine_*` 与
 `test_script_*`。使用当前 `msvc-release-user` 等 user presets 进行 configure、
-完整 build 和 CTest。依赖配置失败时先解决该失败，不用临时工程证明本次迁移。
+完整 Slate 构建和正式测试。依赖配置失败时先修复失败的配置。
 命名重写及静态检查不能代替编译、链接、生成器执行和正式运行时测试。
 
-本次冻结 presets JSON、CMakeOptions 与公共 CMake 模块；只同步 CMakeLists 中
-已有路径、源文件和目标引用，不增加配置变量或功能选项。
+## Slate SDK 安装
+
+完整 Release 安装由 `toad` 目标收集公开头文件、生成的语法头文件和 SDK 清单。
+Script 和 Engine 库由它的公开依赖关系纳入开发组件安装。Toad 分别恢复
+SaltsBase、CMeta 和 SaltsUtils SDK。安装的 `share/Toad/module.json` 复用构建图
+里的依赖声明，使下游可以用匹配的 SDK 路径完成链接。
+
+旧版 SDK 的使用者随对应发布版本回滚，并用该版本的依赖重建宿主和插件。
+当前使用方式见 [Slate SDK 导入说明](../../README.md#consume-an-installed-sdk-with-slate)。

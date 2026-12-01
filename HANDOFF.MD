@@ -1,5 +1,22 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-02 Slate SDK 安装与下游导入
+
+- Slate 0.1.21 会为带 `install` 的库生成自包含 SDK 元数据。Toad 的拆分依赖
+  由各自的发布 SDK 提供，因此开发组件安装报上游 include 路径缺少安装映射。
+  现在由 `toad` 目标安装头文件、语法生成头和 `share/Toad/module.json`。
+  下游清单复用源码构建的 SaltsBase、CMeta 和 SaltsUtils 依赖声明。Slate 0.1.19
+  的 `libraries` 使用相对或绝对字面路径。
+- 安装检查使用 `slate install --preset release --components runtime,dev`，
+  MSVC 使用 `release-msvc`。Windows LLVM-MinGW 和 MSVC 各通过 63 项正式测试。
+  LLVM-MinGW 的 4 项基准通过。由旧测试树与 Slate 注册表比对的 67 个测试名一致。
+  用解包后的 LLVM-MinGW SDK 与安装后的 MSVC SDK 分别运行既有引擎、语法和
+  C/C++ 插件示例，均为 3/3 通过。Windows LLVM-MinGW 共享库与 0.1.3 发布包的
+  69 个导出符号一致。当前 LLVM-MinGW 链接入口使用 `toad_script.dll`。
+- `verify-deps --check-installed` 以 `TURBOSCRIPT_RE2C_ROOT` 为 re2c 的事实源，
+  与 Slate lexer 任务一致。本机已有 vcpkg-cache 检出含本地改动，用独立的干净
+  v0.1.3 检出与当前 `gh` 会话提供的 `GITHUB_TOKEN` 验证了精确依赖恢复。
+
 ## Slate 的插件布局与 MSVC C++ 示例
 
 - Slate 在 `bin` 的同级目录 `plugins` 生成插件。Slate 编译插件加载器时

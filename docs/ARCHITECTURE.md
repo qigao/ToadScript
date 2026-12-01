@@ -153,15 +153,15 @@ reflection and native-system ABIs across module boundaries. Rewriting the
 network module to bypass CHttp would duplicate protocol ownership. The chosen
 approach is therefore to rebuild the existing integrations against the split
 public SDKs and fail at incompatible published dependencies. It affects the
-frontend, interpreter/JIT, native modules, host/plugin headers, tests, exported
-CMake package and CI dependency roots. UUID storage remains 16 canonical bytes;
+frontend, interpreter/JIT, native modules, host/plugin headers, tests, Slate
+SDK manifest and CI dependency roots. UUID storage remains 16 canonical bytes;
 the native helper now accepts Base's UUID array and copies it without retaining
 a borrow. All C/C++ hosts and plugins must be recompiled together.
 
 Version selectors belong to the parent environment/.env and same-name CI
-variables. Release metadata and receipts identify the restored bytes; CMake
-owns required package lookup and the complete product graph. Defaults for tests
-and benchmarks belong to CMakeOptions.cmake; module selection is unconditional.
+variables. Release metadata and receipts identify the restored bytes. Slate
+resolves the required packages and generates the Ninja graph. The `tests` and
+`benchmarks` presets select their respective suites.
 Normal configure never clears caches or upgrades SDKs implicitly. Roll back by
 selecting the prior coherent SDK family with its matching source revision and
 separate installation directories, then configuring fresh; never combine ABI

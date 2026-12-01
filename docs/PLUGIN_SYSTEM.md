@@ -166,9 +166,9 @@ export("calculate");
 ```
 
 See [the complete two-module example](../examples/native_modules/README.md) for
-C and C++ producers, host lifecycle, CMake targets and a runnable CTest command.
-The exported header-only `Toad::PluginABI` target supplies the producer headers
-and canonical `CMeta::PluginABI` without linking the Engine or Script runtime.
+C and C++ producers, host lifecycle, Slate targets and the registered test.
+The exported header-only `toad_plugin_abi` target supplies the producer headers
+and CMeta ABI usage independently of the Engine and Script runtimes.
 The explicit attachment API and producer target are available starting with
 Toad 0.1.3; SDK consumers must select 0.1.3 or newer to use them.
 Legacy scripts may still use `import("my_math")` in their existing loader path;
@@ -304,8 +304,8 @@ and unloading the DSO.
 Plugins should link against the installed/current Salts Plugin ABI and CMeta
 headers rather than copying ABI structs into project-local headers.
 
-In this repository, use the normal CMake dependency graph and
-`CMeta::Plugin` / `CMeta::PluginABI` targets as appropriate.
+In the Slate graph, plugins use `toad_plugin_abi` and hosts use `toad_script`
+with `cmeta_plugin` for registry operations.
 
 ## Troubleshooting
 

@@ -68,10 +68,9 @@ It is not a full TypeScript implementation and does not try to replace Pandas/Nu
 
 ## 📦 Installation
 
-The source build requires installed Salts 1.8.3 and SaltsUtils 4.1.3 packages
-plus the dependencies in `vcpkg.json`. Configure their
-locations in a local `CMakeUserPresets.json`, then follow the commands in the
-[repository README](../README.md#build-and-test).
+The source build uses Slate and Ninja with the pinned native SDKs and
+vcpkg-cache triplet. Restore the selected dependencies and set their paths
+in `.env` as described in the [repository build instructions](../README.md#build-and-test).
 
 ---
 

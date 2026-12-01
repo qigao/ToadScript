@@ -11,6 +11,7 @@ on:
       - 'third_party/**'
       - 'slate.json'
       - 'slates/**'
+      - '.github/workflows/native-sdk-release.yml'
   push:
     branches: [master]
     tags: ["v*"]
@@ -23,6 +24,7 @@ on:
       - 'third_party/**'
       - 'slate.json'
       - 'slates/**'
+      - '.github/workflows/native-sdk-release.yml'
   workflow_dispatch:
 permissions:
   contents: read
@@ -245,7 +247,7 @@ jobs:
         run: |
           $prefix = "build/slate-$env:SLATE_PLATFORM/stage"
           slate install --preset release --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER `
-            --targets toad_script toad_engine toad_syntax toad_plugin_abi miniblas_linalg fin ta ts net `
+            --targets toad toad_script toad_engine toad_syntax toad_plugin_abi miniblas_linalg fin ta ts net `
             --components runtime,dev --prefix $prefix
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           @{schema=1; version=$env:SDK_VERSION; commit='${{ github.event.pull_request.head.sha || github.sha }}';
@@ -318,6 +320,8 @@ jobs:
             test -f "package/sdk/$rid/include/toad/detail/grammar_gen.h"
             test -f "package/sdk/$rid/toad-sdk-manifest.json"
             test -f "package/sdk/$rid/share/Toad/LICENSE"
+            test -f "package/sdk/$rid/share/Toad/module.json"
+            test -f "package/sdk/$rid/share/Toad/sdk-dependencies.json"
             test -d "package/sdk/$rid/plugins"
           done
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)

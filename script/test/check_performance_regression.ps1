@@ -1,16 +1,20 @@
 ﻿# Performance regression check script for Toad JIT (PowerShell)
 
 param(
-    [string]$BuildDir = "..\..\build",
+    [string]$BuildDir,
     [double]$MinSpeedup = 8.0,
-    [double]$RegressionThreshold = 0.9
+    [double]$RegressionThreshold = 0.9,
+    [string]$Preset = "benchmarks"
 )
 
 $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$BuildPath = Join-Path $ScriptDir $BuildDir | Resolve-Path
-$BenchExec = Join-Path $BuildPath "bin\Release\bench_script_mir.exe"
+$RepoRoot = [IO.Path]::GetFullPath((Join-Path $ScriptDir "../.."))
+$SlateArgs = @("run", "--root", $RepoRoot, "--preset", $Preset, "--target", "bench_script_mir")
+if ($BuildDir) {
+    $SlateArgs += @("--build-dir", [IO.Path]::GetFullPath([IO.Path]::Combine($ScriptDir, $BuildDir)))
+}
 
 # Colors
 function Write-ColorOutput {
@@ -26,29 +30,20 @@ Write-Host "Toad JIT Performance Regression Check"
 Write-Host "========================================"
 Write-Host ""
 
-# Check if benchmark executable exists
-if (-not (Test-Path $BenchExec)) {
-    Write-ColorOutput "Error: Benchmark executable not found at $BenchExec" "Red"
-    Write-Host "Please build the project first:"
-    Write-Host "  slate build --preset benchmarks --target bench_script_mir"
-    exit 1
-}
-
 # Run benchmark
 Write-Host "Running performance benchmarks..."
-try {
-    $BenchOutput = & $BenchExec 2>&1 | Out-String
-} catch {
-    Write-ColorOutput "Error: Benchmark execution failed" "Red"
-    Write-Host $_.Exception.Message
-    exit 1
-}
-
+$BenchOutput = & slate @SlateArgs 2>&1 | Out-String
+$BenchExitCode = $LASTEXITCODE
 Write-Host $BenchOutput
+if ($BenchExitCode -ne 0) {
+    exit $BenchExitCode
+}
 Write-Host ""
 
 # Extract speedup values
-$SpeedupMatches = [regex]::Matches($BenchOutput, "Speedup:\s+(\d+\.?\d*)x")
+$SpeedupMatches = [regex]::Matches(
+    $BenchOutput, '(?m)^[ \t]*JIT run_jit warm:[^\r\n]* speedup (\d+(?:\.\d+)?)x'
+)
 
 if ($SpeedupMatches.Count -eq 0) {
     Write-ColorOutput "Error: Could not extract speedup values from benchmark output" "Red"
@@ -132,8 +127,8 @@ if (-not $Regression) {
     Write-Host "  4. System load (try running again)"
     Write-Host ""
     Write-Host "Debugging steps:"
-    Write-Host "  1. Run: .\test_script_mir.exe"
-    Write-Host "  2. Check: git diff HEAD~1 toad_script\src\mir.c"
+    Write-Host "  1. Run: slate test --preset $Preset --filter test_script_mir"
+    Write-Host "  2. Check: git diff HEAD~1 script/src/mir.c"
     Write-Host "  3. Profile: Use Visual Studio Profiler"
     exit 1
 }

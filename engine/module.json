@@ -57,15 +57,7 @@
             "flags": ["-mavx2", "-mfma"]
           }
         }
-      ],
-      "install": {
-        "headers": [
-          {
-            "from": "include",
-            "to": "include"
-          }
-        ]
-      }
+      ]
     },
     "toad_plugin_abi": {
       "kind": "header_only",
@@ -115,15 +107,7 @@
           "outputs": ["$builddir/engine/lexer_gen.c"],
           "args": ["-o", "$builddir/engine/lexer_gen.c", "$moduledir/parser/lexer.re"]
         }
-      ],
-      "install": {
-        "headers": [
-          {
-            "from": "$builddir/engine/toad/detail/grammar_gen.h",
-            "to": "include/toad/detail"
-          }
-        ]
-      }
+      ]
     }
   }
 }

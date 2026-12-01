@@ -20,73 +20,21 @@
 
 ---
 
-## 构建测试
+## 构建与运行测试
 
-### 使用 CMake
+从仓库根目录运行 Slate。测试入口构建选中的目标并传入已注册的参数。
+先按[仓库说明](../../README.md#build-and-test)恢复所选工具链的依赖。
 
-```bash
-cd build
-cmake ..
-cmake --build . --target test_script_scientific
-cmake --build . --target test_script_mir_core
-cmake --build . --target bench_script_mir
+```sh
+slate test --preset tests
+slate test --preset tests --list
+slate test --preset tests --filter test_script_mir_
+slate test --preset tests --filter test_script_scientific
+slate build --preset tests --targets test_script_scientific test_script_mir_core
 ```
 
-### 使用 Make (Linux/macOS)
-
-```bash
-cd build
-make test_script_scientific
-make test_script_mir_core
-make bench_script_mir
-```
-
-### 使用 MSBuild (Windows)
-
-```powershell
-cd build
-msbuild toad_script.sln /t:test_script_scientific
-msbuild toad_script.sln /t:test_script_mir_core
-msbuild toad_script.sln /t:bench_script_mir
-```
-
----
-
-## 运行测试
-
-### 运行所有测试
-
-```bash
-cd build
-ctest -V
-```
-
-### 运行特定测试
-
-```bash
-# JIT 编译器测试
-ctest -R "test_script_mir_(core|oop|advanced)" -V
-
-# 解释器拆分测试
-ctest -R "test_script_(basics|quant|scientific|io)" -V
-
-# regex 相关测试
-ctest -R test_script_scientific -V
-```
-
-### 直接运行可执行文件
-
-```bash
-cd build/bin
-
-# JIT 测试
-./test_script_mir_core
-./test_script_mir_oop
-./test_script_mir_advanced
-
-# 性能基准
-./bench_script_mir
-```
+MSVC 使用 `tests-msvc`。需要调试符号时使用 `debug-tests` 或
+`debug-tests-msvc`。`--filter` 按测试名称子串匹配。
 
 ---
 
@@ -94,12 +42,14 @@ cd build/bin
 
 ### 运行 JIT 性能基准
 
-```bash
-cd build/bin
-./bench_script_mir
+```sh
+slate test --preset benchmarks --label benchmark
+slate test --preset benchmarks --label benchmark --filter bench_script_mir
 ```
 
-**输出示例**：
+MSVC 使用 `benchmarks-msvc`。输出分别列出解释器、缓存命中时的
+`run_jit`、预编译函数执行和单次编译耗时。
+
 ```
 Toad JIT Performance Benchmarks
 ======================================
@@ -109,9 +59,8 @@ Script: sum = 0; for (i = 0; i < 100000; i += 1) { sum += i; }
 Iterations: 100 (warmup: 10)
 
 Results:
-  JIT:         245.123 ms total, 2.451230 ms/iter
-  Interpreter: 3421.567 ms total, 34.215670 ms/iter
-  Speedup:     13.96x
+  Interpreter:      3421.567 ms total, 34.215670 ms/iter
+  JIT run_jit warm:  245.123 ms total, 2.451230 ms/iter, speedup 13.96x
   Result:      4999950000.00 (verified)
 
 === Math Functions (sin, 10k iterations) ===
@@ -126,115 +75,62 @@ Results:
 
 ## 内存泄漏检测
 
-### 使用 Valgrind (Linux/macOS)
+### 使用 Valgrind（Linux）
 
-```bash
-cd build/bin
-valgrind --leak-check=full --show-leak-kinds=all ./test_script_mir_core
+```sh
+slate build --preset debug-tests --target test_script_mir_core --build-dir build/mir-debug
+valgrind --leak-check=full --show-leak-kinds=all build/mir-debug/bin/test_script_mir_core
 ```
 
-**预期输出**：
+### 使用 AddressSanitizer（Linux Clang）
+
+在本地 `slate.json` 的 `presets` 中添加一个带插桩的调试 preset。
+
+```json
+{
+  "asan-tests": {
+    "inherits": "debug-tests",
+    "config": "asan-tests",
+    "options": {"sanitizers": "address"}
+  }
+}
 ```
-HEAP SUMMARY:
-    in use at exit: 0 bytes in 0 blocks
-  total heap usage: X allocs, X frees, Y bytes allocated
 
-All heap blocks were freed -- no leaks are possible
-```
-
-### 使用 AddressSanitizer (所有平台)
-
-```bash
-# 重新编译，启用 ASan
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Debug -DENABLE_ASAN=ON
-cmake --build .
-
-# 运行测试
-./bin/test_script_mir_core
+```sh
+slate test --preset asan-tests --compiler clang --filter test_script_mir_core
 ```
 
 ---
 
 ## 性能分析
 
-### 使用 perf (Linux)
+### 使用 perf（Linux）
 
-```bash
-cd build/bin
-perf record -g ./bench_script_mir
+```sh
+slate build --preset benchmarks --target bench_script_mir --build-dir build/mir-benchmarks
+perf record -g build/mir-benchmarks/bin/bench_script_mir
 perf report
 ```
 
-### 使用 Instruments (macOS)
+### 使用 Instruments（macOS）
 
-```bash
-cd build/bin
-instruments -t "Time Profiler" ./bench_script_mir
+```sh
+slate build --preset benchmarks --target bench_script_mir --build-dir build/mir-benchmarks
+instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_mir
 ```
 
-### 使用 Visual Studio Profiler (Windows)
+### 使用 Visual Studio Profiler（Windows）
 
-1. 在 Visual Studio 中打开解决方案
-2. 右键点击 `bench_script_mir` 项目
-3. 选择 "性能分析器" -> "CPU 使用率"
-4. 点击 "启动"
+先运行 `slate build --preset benchmarks-msvc --target bench_script_mir --build-dir build/mir-benchmarks`。
+在 Visual Studio 性能分析器中选择 `build/mir-benchmarks/bin/bench_script_mir.exe`
+并启用 CPU 使用率采样。
 
 ---
 
 ## 持续集成
 
-### GitHub Actions 示例
-
-```yaml
-name: Toad Tests
-
-on: [push, pull_request]
-
-jobs:
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v2
-      - name: Build
-        run: |
-          mkdir build && cd build
-          cmake ..
-          cmake --build .
-      - name: Run Tests
-        run: |
-          cd build
-          ctest -V
-      - name: Run Benchmarks
-        run: |
-          cd build/bin
-          ./bench_script_mir
-```
-
----
-
-## 测试覆盖率
-
-### 生成覆盖率报告 (Linux/macOS)
-
-```bash
-# 重新编译，启用覆盖率
-cd build
-cmake .. -DCMAKE_BUILD_TYPE=Debug -DENABLE_COVERAGE=ON
-cmake --build .
-
-# 运行测试
-ctest
-
-# 生成报告
-lcov --capture --directory . --output-file coverage.info
-lcov --remove coverage.info '/usr/*' --output-file coverage.info
-lcov --list coverage.info
-genhtml coverage.info --output-directory coverage_html
-
-# 查看报告
-open coverage_html/index.html
-```
+原生平台在 SDK 发布流程中运行完整的 `tests` preset。平台矩阵和依赖恢复命令见
+[发布工作流](../../.github/workflows/native-sdk-release.yml)。
 
 ---
 
@@ -244,9 +140,9 @@ open coverage_html/index.html
 
 **问题**: `test_script_mir_core` 失败
 **解决方案**:
-1. 检查 MIR 库是否正确链接：`ldd ./test_script_mir_core`
+1. 用 `slate gen --preset tests --explain test_script_mir_core` 核对 MIR 依赖
 2. 检查平台支持：MIR 仅支持 x86_64/aarch64/ppc64le/s390x/riscv64
-3. 查看错误日志：`./test_script_mir_core 2>&1 | tee test.log`
+3. 使用 `slate test --preset tests --filter test_script_mir_core` 查看失败用例
 
 **问题**: 性能基准显示 JIT 比解释器慢
 **解决方案**:

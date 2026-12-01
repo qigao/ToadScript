@@ -97,13 +97,30 @@
       "sources": {
         "files": ["main.c"]
       },
+      "public": {
+        "deps": ["toad_script", "toad_engine"]
+      },
       "private": {
-        "deps": ["toad_script", "saltsutils_databind", "cmeta_plugin"],
+        "deps": ["saltsutils_databind", "cmeta_plugin"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
       },
       "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "install": {
+        "headers": [
+          {"from": "$root/engine/include", "to": "include"},
+          {"from": "$builddir/engine/toad/detail/grammar_gen.h", "to": "include/toad/detail"},
+          {"from": "$root/script/include", "to": "include"},
+          {"from": "$root/slates/sdk/module.json", "to": "share/Toad"},
+          {"from": "$root/third_party/sdk-dependencies.json", "to": "share/Toad"}
+        ],
+        "assets": [
+          {"from": "$root/LICENSE", "to": "share/Toad"},
+          {"from": "$root/NOTICE", "to": "share/Toad"},
+          {"from": "$root/THIRD_PARTY_NOTICES.md", "to": "share/Toad"}
+        ]
+      },
       "variants": [
         {
           "when": {

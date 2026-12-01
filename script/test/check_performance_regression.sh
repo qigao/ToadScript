@@ -4,8 +4,7 @@
 set -e
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${SCRIPT_DIR}/../../build"
-BENCH_EXEC="${BUILD_DIR}/bin/bench_script_mir"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 # Colors
 RED='\033[0;31m'
@@ -22,30 +21,24 @@ echo "Toad JIT Performance Regression Check"
 echo "========================================"
 echo ""
 
-# Check if benchmark executable exists
-if [ ! -f "$BENCH_EXEC" ]; then
-    echo -e "${RED}Error: Benchmark executable not found at $BENCH_EXEC${NC}"
-    echo "Please build the project first:"
-    echo "  slate build --preset benchmarks --target bench_script_mir"
-    exit 1
-fi
-
 # Run benchmark
 echo "Running performance benchmarks..."
-BENCH_OUTPUT=$("$BENCH_EXEC" 2>&1)
-BENCH_EXIT_CODE=$?
-
-if [ $BENCH_EXIT_CODE -ne 0 ]; then
-    echo -e "${RED}Error: Benchmark execution failed with exit code $BENCH_EXIT_CODE${NC}"
-    echo "$BENCH_OUTPUT"
-    exit 1
-fi
+BENCH_OUTPUT=$(slate run --root "$REPO_ROOT" --preset benchmarks --target bench_script_mir 2>&1) || {
+    BENCH_EXIT_CODE=$?
+    echo "$BENCH_OUTPUT" >&2
+    exit "$BENCH_EXIT_CODE"
+}
 
 echo "$BENCH_OUTPUT"
 echo ""
 
 # Extract speedup values
-SPEEDUPS=$(echo "$BENCH_OUTPUT" | grep "Speedup:" | awk '{print $2}' | sed 's/x//')
+SPEEDUPS=$(printf '%s\n' "$BENCH_OUTPUT" | awk '
+    /^[[:space:]]*JIT run_jit warm: .* speedup [0-9]+(\.[0-9]+)?x[[:space:]]*$/ {
+        sub(/x$/, "", $NF)
+        print $NF
+    }
+')
 
 if [ -z "$SPEEDUPS" ]; then
     echo -e "${RED}Error: Could not extract speedup values from benchmark output${NC}"
@@ -140,7 +133,7 @@ else
     echo "  4. System load (try running again)"
     echo ""
     echo "Debugging steps:"
-    echo "  1. Run: ./test_script_mir"
+    echo "  1. Run: slate test --preset tests --filter test_script_mir"
     echo "  2. Check: git diff HEAD~1 script/src/mir.c"
     echo "  3. Profile: perf record -g ./bench_script_mir"
     exit 1

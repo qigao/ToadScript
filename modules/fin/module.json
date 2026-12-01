@@ -11,6 +11,9 @@
         "deps": ["fin_core", "simde"],
         "includeDirs": ["include"]
       },
+      "install": {
+        "headers": [{"from": "include", "to": "include/fin"}]
+      },
       "variants": [
         {
           "when": {
@@ -61,14 +64,6 @@
       },
       "private": {
         "deps": ["simde"]
-      },
-      "install": {
-        "headers": [
-          {
-            "from": "include",
-            "to": "include/fin"
-          }
-        ]
       }
     },
     "ta": {

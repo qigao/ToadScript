@@ -10,7 +10,7 @@ vtable. These producer and Host APIs are available starting with Toad 0.1.3.
 | [calibration.c](calibration.c) | C11 plugin: normalize a sensor reading, gain, integer predicate |
 | [maintenance.cpp](maintenance.cpp) | C++17 plugin: nonlinear cost and integer limit |
 | [host.c](host.c) | Host: registry, explicit attachment, script, interpreter/JIT, cleanup |
-| [CMakeLists.txt](CMakeLists.txt) | Two MODULE libraries and one Host executable in Toad's normal build graph |
+| [module.json](module.json) | Two native plugins and one Host executable in the Slate build graph |
 
 For example, a downstream native library can declare a function with:
 
@@ -33,18 +33,27 @@ of function metadata, ABI carriers and publication. Use canonical
 `Function0InvokeDecl(value, void, name)` for a void result. Publish exactly one
 `CMETA_PLUGIN_DECLARE` per DSO. Functions can be implemented in separate source
 files; keep their declarations and single export list in the publishing source
-or a shared header. The header-only `Toad::PluginABI` target supplies the Toad
-headers and `CMeta::PluginABI`; these stateless producers do not link the Script
-DLL or Engine runtime. The Host links `Toad::Script` and `CMeta::Plugin` from its
-selected SDKs. Downstream CMake can use:
+or a shared header. The header-only `toad_plugin_abi` target supplies Toad
+and CMeta headers for a producer independent of the Script and Engine runtimes.
+The Host links `toad_script` and uses `cmeta_plugin` for its registry.
+After importing the installed SDK, declare the targets in the consumer's
+`module.json`. See the [Slate SDK import](../../README.md#consume-an-installed-sdk-with-slate).
 
-```cmake
-find_package(Toad CONFIG REQUIRED)
-add_library(cost MODULE cost.c)
-target_link_libraries(cost PRIVATE Toad::PluginABI)
-
-add_executable(application host.c)
-target_link_libraries(application PRIVATE Toad::Script CMeta::Plugin)
+```json
+{
+  "targets": {
+    "cost": {
+      "kind": "cmeta_plugin",
+      "sources": {"files": ["cost.c"]},
+      "private": {"deps": ["toad_plugin_abi"]}
+    },
+    "application": {
+      "kind": "executable",
+      "sources": {"files": ["host.c"]},
+      "private": {"deps": ["toad_script", "cmeta_plugin"]}
+    }
+  }
+}
 ```
 
 The Host owns an address-stable `cmeta_plugin_registry`, loads each explicit
@@ -68,19 +77,13 @@ export("calculate");
 For `raw = 8`, normalization gives 3, cost gives 90, and the final result is 132.
 The executable checks and prints that result for both interpreter and JIT.
 
-Run through the repository's existing presets, with the selected SDK/toolchain
-environment loaded:
+Run the example from the repository root with the selected SDK and toolchain.
 
 ```powershell
-cmake --preset native-release-user
-cmake --build --preset native-release-user
-ctest --preset native-release-user -R '^example_native_modules$' --output-on-failure
+slate test --preset tests --filter example_native_modules
 ```
 
-Slate also passes the artifact paths with
-`slate test --preset tests --filter example_native_modules`.
-
-CTest supplies the actual plugin paths. To use the executable directly, pass
+Slate supplies the actual plugin paths. To use the executable directly, pass
 the calibration DSO path and maintenance DSO path in that order. It returns a
 nonzero status on registry, script, result or cleanup failure.
 

@@ -264,7 +264,8 @@ DataBind Service 的输出由 BindingPlan 的 begin/write/commit/abort 事务管
 插件应直接使用安装好的/current Salts Plugin 与 CMeta headers，不复制 ABI
 struct。
 
-本仓库 CMake 使用 `CMeta::Plugin` / `CMeta::PluginABI` 等正常依赖图。
+Slate 构建图中的插件依赖 `toad_plugin_abi`。使用注册表的宿主依赖
+`toad_script` 和 `cmeta_plugin`。
 
 ## 故障排除
 

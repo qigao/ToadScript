@@ -43,7 +43,8 @@ DataBind 公共接口。
 ## 构建与测试
 
 ```powershell
-cmake --preset win-dev-user
-cmake --build --preset win-dev-user
-ctest --preset win-dev-user
+slate build --preset release
+slate test --preset tests
 ```
+
+依赖恢复和 MSVC preset 见[仓库构建说明](../README.md#build-and-test)。

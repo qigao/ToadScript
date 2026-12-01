@@ -167,8 +167,7 @@ for (let i = 1; i < 4; i++) {
 ### Run Tests
 
 ```bash
-cd build
-ctest -R test_graph -V
+slate test --preset tests --filter test_graph
 ```
 
 ---

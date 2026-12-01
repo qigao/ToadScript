@@ -64,4 +64,4 @@ external timer wheel or CoroNet event loop to outlive context teardown.
 Cover admission limits, callback completion, timer firing, cancellation before
 and during await, join completion-before-suspend, executor shutdown drain, and
 interpreter/JIT equivalence. Run the focused Toad task, timer, basics,
-and JIT suites with the `native-release-user` preset.
+and JIT suites with the `tests` preset.

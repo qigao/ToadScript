@@ -1,6 +1,6 @@
 # Toad 标准库状态
 
-本文档记录当前 Toad 公共模块的实现边界。结论以源码、CMake
+本文档记录 Toad 公共模块的实现边界。结论以源码、Slate
 目标和测试注册为准。
 
 ## 核心能力
@@ -28,11 +28,8 @@ Toad 不提供独立 schema、codec、TBE 或 DataBind 公共接口。
 
 ## 验证状态
 
-Mapper 测试目标为 `test_mapper_module`，注册的 CTest 名称为
-`mapper_module_tests`。构建和测试应使用仓库 preset：
+当前发布图的 DataBind 插件集成用例通过脚本套件运行。
 
 ```powershell
-cmake --preset win-dev-user
-cmake --build --preset win-dev-user
-ctest --preset win-dev-user -R mapper --output-on-failure
+slate test --preset tests --filter test_script_databind_plugin
 ```

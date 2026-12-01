@@ -141,29 +141,7 @@
             "linkFlags": ["-Wl,--version-script=script/toad-version-script.map"]
           }
         }
-      ],
-      "install": {
-        "headers": [
-          {
-            "from": "include",
-            "to": "include"
-          }
-        ],
-        "assets": [
-          {
-            "from": "$root/LICENSE",
-            "to": "share/Toad"
-          },
-          {
-            "from": "$root/NOTICE",
-            "to": "share/Toad"
-          },
-          {
-            "from": "$root/THIRD_PARTY_NOTICES.md",
-            "to": "share/Toad"
-          }
-        ]
-      }
+      ]
     },
     "toad_script_lib": {
       "kind": "static",

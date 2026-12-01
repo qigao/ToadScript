@@ -189,11 +189,10 @@ printf("Speedup: %.2fx\n", time_interp / time_jit);
 ```bash
 # Valgrind
 valgrind --leak-check=full ./your_program
-
-# AddressSanitizer
-cmake -DCMAKE_C_FLAGS="-fsanitize=address" ..
-./your_program
 ```
+
+使用启用 AddressSanitizer 的 Slate preset 重新编译后可运行同一个用例。见
+[测试套件的内存检查说明](../script/test/README.md#内存泄漏检测)。
 
 ---
 
@@ -241,25 +240,24 @@ if (ret != 0 && toad_script_get_error_code(ctx) == TOAD_SCRIPT_ERROR_JIT) {
 ## 📊 性能基准测试
 
 ### 运行基准测试
+
 ```bash
-cd build/bin
-./bench_script_mir
+slate test --preset benchmarks --label benchmark --filter bench_script_mir
 ```
 
 ### 性能回归检查
+
 ```bash
-cd script/test
-./check_performance_regression.sh
+./script/test/check_performance_regression.sh
 ```
 
 ### 预期输出
 ```
 === Pure Loop (100k iterations) ===
 Results:
-  JIT:         245.123 ms total, 2.451230 ms/iter
-  Interpreter: 3421.567 ms total, 34.215670 ms/iter
-  Speedup:     13.96x
-  Result:      4999950000.00 (verified)
+  Interpreter:      3421.567 ms total, 34.215670 ms/iter
+  JIT run_jit warm:  245.123 ms total, 2.451230 ms/iter, speedup 13.96x
+  Result:           4999950000.00 (verified)
 ```
 
 ---

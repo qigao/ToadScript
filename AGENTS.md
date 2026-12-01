@@ -11,9 +11,9 @@
 
 ## 统一失败策略：fail fast，let it fail
 
-- 此规则同时适用于生产代码、测试、示例、`CMakeLists.txt`、CMake 模块、`CMakePresets.json`、`CMakeUserPresets.json`、构建脚本和 CI。
+- 此规则同时适用于生产代码、测试、示例、Slate 项目和模块清单、构建脚本及 CI。
 - 无效输入、配置缺失、依赖缺失、不支持的功能或工具链，以及不变量破坏，应在最早能够确定错误的边界失败。代码按现有错误码/Result 契约向上传播；脚本保留非零退出码；配置或构建失败即停止对应流程。fail fast 不等于把可返回的运行时错误一律改成进程终止，也不免除资源清理义务。
-- let it fail：底层 API、CMake 原生命令或构建工具已经能报告错误时，直接依赖其失败语义，不重复堆叠目标存在性、文件存在性或类型检查。只有能更早识别真实契约错误、提供必要上下文或防止未定义行为时才增加检查；不得删除必要的输入、算术、所有权或安全校验。
+- let it fail：底层 API、Slate 或 Ninja 已经能报告错误时，直接依赖其失败语义，不重复堆叠目标存在性、文件存在性或类型检查。只有能更早识别真实契约错误、提供必要上下文或防止未定义行为时才增加检查；不得删除必要的输入、算术、所有权或安全校验。
 - 不能处理错误的中间层直接传播；确认调用成功后再使用仅在成功时有效的输出。日志集中在消费或转换错误的边界，资源清理保持单一明确的归属与路径。
 - 不得在失败后通过返回成功、仅警告后继续、静默跳过模块/测试、自动关闭功能、替换实现、切换工具链或搜索其他依赖来源掩盖错误。修复配置与依赖的事实源，不在消费方通过兼容分支、猜测路径或自动修复逻辑绕过失败。正常的平台选择和既有契约要求的兼容行为不属于此类错误掩盖。
 - 重试、恢复或备用实现仅限用户明确授权或现有协议契约必需的行为；不得仅以防御性编程、兼容旧配置或设计文档中的建议为由自行添加。须保留原始失败信息，明确触发条件、终止条件、语义差异、风险、正式测试及移除条件或长期保留依据；备用路径与主路径共享事实源，不得绕过配置错误、不变量破坏、数据损坏或安全失败。
@@ -74,9 +74,9 @@
 
 ## 构建与验证
 
-本地开发、测试、安装与 CI 发布统一使用 **Slate + Ninja**（[slate.json](slate.json) 与各模块 `module.json`，不再使用 CMake）：
+本地开发、测试、安装与 CI 发布统一使用 **Slate + Ninja**（[slate.json](slate.json) 与各模块 `module.json`）。
 
-- 本地开发、测试、安装与 CI 发布统一使用 **Slate**（[slate.json](slate.json) 与各模块 `module.json`，CI 从 `qigao/slates-build` 下载并校验 SHA-256 后执行 `slate exec / doctor / test / build / install / fs pack`）。
+- CI 从 `qigao/slates-build` 下载 Slate 并校验 SHA-256，再执行 `slate exec / doctor / test / build / install / fs pack`。
 - 常用入口：`slate exec sync-deps -- ...`（通过 [slates/Tools.json](slates/Tools.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具；`slate exec --list` 查看全部工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
 - Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LEMON_ROOT`、`LLVM_MINGW_ROOT` 等）。
 - 测试专用及示例 target 在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出干净的 SDK / 运行时产物。

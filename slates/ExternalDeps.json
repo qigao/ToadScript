@@ -126,8 +126,8 @@
       "payloadTemplate": "tools/{host_rid}",
       "requiredBinary": "bin/re2c",
       "rootEnvs": [
-        "RE2C_ROOT",
-        "TURBOSCRIPT_RE2C_ROOT"
+        "TURBOSCRIPT_RE2C_ROOT",
+        "RE2C_ROOT"
       ],
       "pathBin": true
     },

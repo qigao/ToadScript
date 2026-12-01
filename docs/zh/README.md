@@ -68,16 +68,18 @@ Toad 面向需要内嵌脚本能力的宿主应用，而不是完整替代 JavaS
 ## 📦 安装
 
 ### 从源码构建
+
+先按[仓库构建说明](../../README.md#build-and-test)恢复匹配的 SDK 并配置 `.env`。
+
 ```bash
-git clone https://github.com/your-org/turbonet.git
-cd turbonet/tScript
-mkdir build && cd build
-cmake ..
-make
+slate doctor --preset release
+slate build --preset release
+slate test --preset tests
+slate install --preset release --components runtime,dev --prefix build/slate-stage
 ```
 
 ### 使用预编译二进制
-从 [Releases](https://github.com/your-org/turbonet/releases) 下载最新版本。
+从 [ToadScript Releases](https://github.com/qigao/ToadScript/releases) 选择与编译器 ABI 匹配的 SDK。
 
 ---
 

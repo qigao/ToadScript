@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Restore TurboScript native SDK dependencies from GitHub Packages with curl.
-
-Native dependency downloads intentionally avoid NuGet/Mono/.NET restore.
-NuGet v3 metadata is used only for version selection and payload URLs.
-"""
+"""Read-only NuGet binary cache backed by GitHub Packages."""
 from __future__ import annotations
 
 import argparse
@@ -11,7 +7,6 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
-import platform
 import re
 import shutil
 import socketserver
@@ -376,104 +371,14 @@ def serve_cache(package_root, ready):
     partial.replace(ready)
     server.serve_forever()
 
-def host_rid():
-    runner_os = os.environ.get("RUNNER_OS")
-    runner_arch = os.environ.get("RUNNER_ARCH")
-    if runner_os and runner_arch:
-        os_name = {
-            "Linux": "linux", "macOS": "macos", "Windows": "windows"
-        }[runner_os]
-        arch = {"X64": "x64", "ARM64": "arm64"}[runner_arch]
-        return os_name + "-" + arch
-    os_name = {
-        "Linux": "linux", "Darwin": "macos", "Windows": "windows"
-    }[platform.system()]
-    machine = platform.machine().lower()
-    arch = "arm64" if machine in ("arm64", "aarch64") else "x64"
-    return os_name + "-" + arch
-
-
-def export(values, path=None):
-    for value in values.values():
-        if "\n" in str(value) or "\r" in str(value):
-            raise ValueError("invalid environment value")
-    github_env = os.environ.get("GITHUB_ENV")
-    if github_env:
-        with open(github_env, "a", encoding="utf-8") as output:
-            for key, value in values.items():
-                output.write(key + "=" + str(value) + "\n")
-    if path and os.environ.get("GITHUB_PATH"):
-        with open(os.environ["GITHUB_PATH"], "a", encoding="utf-8") as output:
-            output.write(str(path) + "\n")
-    for key, value in values.items():
-        print(key + "=" + str(value), flush=True)
-
-def restore(rid, package_root):
-    feed = Packages()
-    dependencies = [
-        ("SALTS_ROOT", "SALTS_SDK_RELEASE", "Salts.Native", "Salts", False),
-        (
-            "SALTS_UTILS_ROOT", "SALTS_UTILS_SDK_RELEASE",
-            "SaltsUtils.Native", "SaltsUtils", False,
-        ),
-        ("CHTTP_ROOT", "CHTTP_SDK_RELEASE", "CHttp.Native", "Chttp", False),
-    ]
-
-    values = {}
-    for root_var, version_var, package, cmake_name, stable in dependencies:
-        version = feed.select(package, stable=stable)
-        root = feed.extract(package, version, package_root) / "sdk" / rid
-        config = (
-            root / "lib" / "cmake" / cmake_name
-            / (cmake_name + "Config.cmake")
-        )
-        if not config.is_file():
-            raise ValueError(
-                package + " does not provide SDK for " + rid + ": " + str(config)
-            )
-        values[root_var] = root.resolve()
-        values[version_var] = version
-
-    re2c_version = feed.select("Qigao.Re2c.Binary", stable=True)
-    re2c_root = (
-        feed.extract("Qigao.Re2c.Binary", re2c_version, package_root)
-        / "tools" / host_rid()
-    )
-    executable = re2c_root / "bin" / ("re2c.exe" if os.name == "nt" else "re2c")
-    if not executable.is_file():
-        raise ValueError("Qigao.Re2c.Binary is incomplete: " + str(executable))
-    if os.name != "nt":
-        executable.chmod(executable.stat().st_mode | 0o111)
-    subprocess.run([str(executable), "--version"], check=True)
-
-    values["RE2C_ROOT"] = re2c_root.resolve()
-    values["RE2C_PACKAGE_VERSION"] = re2c_version
-
-    # Fail closed: publish roots only after every selected RID payload validates.
-    export(values, re2c_root.resolve() / "bin")
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
-    command = subparsers.add_parser("restore")
-    command.add_argument(
-        "--rid",
-        required=True,
-        choices=(
-            "windows-x64", "linux-x64",
-            "macos-arm64", "android-arm64-v8a",
-        ),
-    )
-    command.add_argument("--packages", type=Path, required=True)
     serve = subparsers.add_parser("serve-cache")
     serve.add_argument("--packages", type=Path, required=True)
     serve.add_argument("--ready", type=Path, required=True)
     args = parser.parse_args()
-    if args.command == "restore":
-        restore(args.rid, args.packages)
-    else:
-        serve_cache(args.packages, args.ready)
+    serve_cache(args.packages, args.ready)
 
 
 if __name__ == "__main__":

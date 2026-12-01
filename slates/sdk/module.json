@@ -1,0 +1,106 @@
+{
+  "include": ["sdk-dependencies.json"],
+  "targets": {
+    "toad_script": {
+      "kind": "prebuilt",
+      "public": {
+        "requiredIncludeDirs": ["../../include"],
+        "deps": ["saltsbase_core", "cmeta_plugin"],
+        "defines": {"TOAD_SCRIPT_USE_SHARED": null}
+      },
+      "runtimeDeps": ["saltsutils_databind"],
+      "variants": [
+        {
+          "when": {"os": "windows", "driver": "llvm-mingw"},
+          "public": {"libs": ["../../lib/libtoad_script.dll.a"]},
+          "runtimeBins": ["../../bin/toad_script.dll"]
+        },
+        {
+          "when": {"os": "windows", "driver": "msvc"},
+          "public": {"libs": ["../../lib/toad_script.lib"]},
+          "runtimeBins": ["../../bin/toad_script.dll"]
+        },
+        {
+          "when": {"os": ["linux", "android"]},
+          "public": {"libs": ["../../lib/libtoad_script.so"]},
+          "runtimeBins": ["../../lib/libtoad_script.so"]
+        },
+        {
+          "when": {"os": "linux"},
+          "public": {
+            "libs": [
+              "${envPath:SALTS_BASE_ROOT}/lib/libsalts.so",
+              "${envPath:SALTS_UTILS_ROOT}/lib/libdata_bind.so"
+            ]
+          }
+        },
+        {
+          "when": {"os": "macos"},
+          "public": {"libs": ["../../lib/libtoad_script.dylib"]},
+          "runtimeBins": ["../../lib/libtoad_script.dylib"]
+        }
+      ]
+    },
+    "toad_engine": {
+      "kind": "prebuilt",
+      "public": {
+        "requiredIncludeDirs": ["../../include"],
+        "deps": ["toad_syntax", "toad_plugin_abi"]
+      },
+      "private": {
+        "deps": ["cmeta_cstl", "saltsutils_mustache", "miniblas_linalg"]
+      },
+      "variants": [
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["../../lib/toad_engine.lib"]}
+        },
+        {
+          "when": {"driver": ["llvm-mingw", "clang", "gcc"]},
+          "public": {"libs": ["../../lib/libtoad_engine.a"]}
+        }
+      ]
+    },
+    "toad_syntax": {
+      "kind": "prebuilt",
+      "public": {
+        "requiredIncludeDirs": ["../../include"],
+        "deps": ["saltsbase_core", "saltsutils_databind", "saltsbase_datetime", "cmeta_cmeta"]
+      },
+      "variants": [
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["../../lib/toad_syntax.lib"]}
+        },
+        {
+          "when": {"driver": ["llvm-mingw", "clang", "gcc"]},
+          "public": {"libs": ["../../lib/libtoad_syntax.a"]}
+        },
+        {
+          "when": {"os": ["linux", "macos", "android"]},
+          "public": {"libs": ["m"]}
+        }
+      ]
+    },
+    "toad_plugin_abi": {
+      "kind": "header_only",
+      "public": {
+        "requiredIncludeDirs": ["../../include"],
+        "deps": ["cmeta_plugin_abi"]
+      }
+    },
+    "miniblas_linalg": {
+      "kind": "prebuilt",
+      "variants": [
+        {
+          "when": {"driver": "msvc"},
+          "public": {"libs": ["../../lib/miniblas_linalg.lib"]}
+        },
+        {
+          "when": {"driver": ["llvm-mingw", "clang", "gcc"]},
+          "public": {"libs": ["../../lib/libminiblas_linalg.a"]}
+        }
+      ]
+    }
+  }
+}

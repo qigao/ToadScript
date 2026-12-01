@@ -30,17 +30,16 @@ is admission control, not process isolation.
 
 The native SDK is named Toad. Its public entry points are:
 
-| Area | Header | C API | CMake target |
+| Area | Header | C API | Slate target |
 | --- | --- | --- | --- |
-| Engine | `<toad/engine.h>` | `toad_*`, `TOAD_*` | `Toad::Engine` |
-| Syntax | `<toad/grammar.h>` | `toad_parse*` | `Toad::Syntax` |
-| Host | `<toad/script.h>` | `toad_script_*`, `TOAD_SCRIPT_*` | `Toad::Script` |
+| Engine | `<toad/engine.h>` | `toad_*`, `TOAD_*` | `toad_engine` |
+| Syntax | `<toad/grammar.h>` | `toad_parse*` | `toad_syntax` |
+| Host | `<toad/script.h>` | `toad_script_*`, `TOAD_SCRIPT_*` | `toad_script` |
+| Plugin producer | `<toad/plugin.h>` | `TOAD_PLUGIN_*` | `toad_plugin_abi` |
 
-Use `find_package(Toad CONFIG REQUIRED)` and run scripts with
-`toad --file hello.toad`. The package metadata uses `Toad.Native`. This changes
-native header paths and exported symbol names; update and rebuild hosts and
-plugins together. CMeta identities now use `toad.engine.*`, `toad.class.*`
-and `toad.dynamic.*`; the module contract is `toad.module`. Hosts and plugins
+Run scripts with `toad --file hello.toad`. CMeta identities use
+`toad.engine.*`, `toad.class.*` and `toad.dynamic.*`. The module contract
+is `toad.module`. Hosts and plugins
 using the former identities are incompatible with these names. Existing script
 function names and optional `tbs_` plugin filenames are retained. Script files
 now use `.toad`; rename existing files and update their import paths. The GitHub
@@ -50,7 +49,7 @@ repository address is unchanged. See the [migration details](docs/architecture/e
 
 The build consumes separately published SaltsBase, CMeta, SaltsUtils, CNet,
 and CHttp SDKs. Select exact releases in the parent environment or
-local `.env`; CMake does not load dotenv files or restore SDKs implicitly.
+local `.env` and restore them with `slate exec sync-deps` before configuring.
 Use the same clean release checkout for `VCPKG_CACHE_REPOSITORY_ROOT` and
 `VCPKG_CACHE_VERSION`. CI reads repository variables with the same names.
 
@@ -71,20 +70,9 @@ contract. The restorer also enforces the selected CMeta release manifest's
 exact Base dependency. The selected Windows LLVM-MinGW SDKs have been restored
 from verified release assets, including CMeta 0.1.7 and CHttp 0.1.0.
 
-**Validated locally (2026-11-14):** LLVM-MinGW configuration, Lemon/re2c code
-generation, the complete build, all 59 formal CTests and preset installation
-pass with this SDK composition. Cron integration has been removed, including
-`timer.cron`; the released Base SDK is unchanged. Other platforms have not
-been requalified by this local run.
-
-The bundled `fuzzy` plugin and its TRE dependency have been removed.
-
-CHttp 0.1.0 uses profile-specific TAR SDKs and the `Chttp` package with
-`CHttp::` targets. It no longer requires the monolithic Salts SDK or the old
-`CHttp.Native` NuGet payload. CNet's package is now `SaltsCNet`; the existing
-`SALTSCORE_ROOT` environment input still selects its prefix. Utils 0.1.4 no
-longer eagerly discovers QuickJS/Lua for unrelated targets, so Toad does not
-need either backend to consume DataBind.
+CHttp 0.1.0 uses profile-specific TAR SDKs. `CHTTP_ROOT` selects its
+installation and `SALTSCORE_ROOT` selects CNet. Toad uses DataBind from
+SaltsUtils 0.1.4.
 
 The restore entry point checks the selected GitHub release asset's size and
 SHA-256 before extracting it. SaltsBase, CMeta and CHttp are also checked
@@ -94,16 +82,16 @@ vcpkg-cache restoration uses the shared `resolve-release` operation to create
 a literal URL/hash lock under `build/dependencies`, then `locked` to restore
 it. Other SDKs and host generators use versioned destinations and receipts;
 existing installations with different provenance fail instead of being replaced.
-The script exports this round's `SALTS_BASE_ROOT`, `CMETA_ROOT`,
+The restore tool records the resolved `SALTS_BASE_ROOT`, `CMETA_ROOT`,
 `SALTS_UTILS_ROOT`, `SALTSCORE_ROOT`, `CHTTP_ROOT`,
-`VCPKG_INSTALLED_DIR`, `RE2C_ROOT` and `LEMON_ROOT`.
+`VCPKG_INSTALLED_DIR`, `TURBOSCRIPT_RE2C_ROOT` and `LEMON_ROOT`.
 
 Third-party dependencies use the selected preinstalled vcpkg-cache triplet,
-including MIR. Current presets do not run the vcpkg manifest toolchain;
-CMake resolves packages from the restored prefix and fails on missing packages.
+including MIR. Slate resolves these dependencies from the restored prefix and
+fails when a required package is missing.
 The shared NuGet feed is read-only; the local binary cache is writable.
-Supply `GITHUB_TOKEN` in the parent environment for configuration; local SDK
-restoration can use the active `gh` login. Toad uses its own engine and MIR;
+Supply `GITHUB_TOKEN` in the parent environment for dependency restoration
+or use the active `gh` login. Toad uses its own engine and MIR;
 it does not use or link the SaltsUtils QuickJS/Lua adapters. Utils 0.1.4
 leaves discovery of unrelated adapters to their consumers. JPEG/libyuv belong
 to Base's Media target and are not loaded for Core-only consumers. GmSSL
@@ -119,7 +107,7 @@ binary cache. An active `gh` session can supply it as shown below.
 
 ### Build with Slate
 
-Use Slate 0.1.19 or later and Ninja (zero CMake). External repositories,
+Use Slate 0.1.19 or later and Ninja. External repositories,
 published SDKs, vcpkg cache, and host tools are declared in
 [slates/ExternalDeps.json](slates/ExternalDeps.json) and synced via `slate exec`
 (defined in [slates/Tools.json](slates/Tools.json), without loading build
@@ -128,19 +116,23 @@ Slate. Slate reads the paths in your `.env` automatically (set
 `TURBOSCRIPT_RE2C_ROOT` to the restored re2c root; keep `pkgconf` on `PATH` for
 vcpkg package resolution).
 
-In one PowerShell session on Windows:
+For LLVM-MinGW, the PowerShell restore wrapper calls `slate exec sync-deps`
+and exports the resulting paths into the current session.
 
 ```powershell
 $env:GITHUB_TOKEN = gh auth token
-# Sync external repos/SDKs/tools via Slate (or use ./slates/scripts/restore-native-sdks.ps1 -Local to also export into this shell)
-slate exec sync-deps -- --local --rid windows-x64 --profile windows-llvm-mingw-x64
-slate doctor --preset release
-slate build --preset release
-slate run --preset release --target toad -- --file "$PWD/examples/getting_started.toad"
-slate test --preset tests
-slate test --preset benchmarks --label benchmark
-slate install --preset release --prefix build/slate-stage
+./slates/scripts/restore-native-sdks.ps1 -Local -Clone -Rid windows-x64 -Profile windows-llvm-mingw-x64
+slate doctor --preset release --compiler llvm-mingw
+slate build --preset release --compiler llvm-mingw
+slate run --preset release --compiler llvm-mingw --target toad -- --file "$PWD/examples/getting_started.toad"
+slate test --preset tests --compiler llvm-mingw
+slate test --preset benchmarks --compiler llvm-mingw --label benchmark
+slate install --preset release --compiler llvm-mingw --components runtime,dev --prefix build/slate-stage
 ```
+
+`slate exec sync-deps -- --local --rid RID --profile PROFILE` writes the
+resolved paths to `build/native-sdk-environment.json`. For a persistent
+configuration, copy the matching paths into `.env`.
 
 Run `slate exec --list` to see all declared host tools, including `sync-deps`
 (full sync of repos, SDKs, vcpkg cache, and host tools), `sync-repos` (verify or
@@ -160,6 +152,34 @@ roots in your `.env`, and run MSVC benchmarks with
 emit symbols with optimization disabled and use the release CRT to match the
 published SDKs.
 
+### Consume an installed SDK with Slate
+
+Install the complete release preset with `--components runtime,dev`. The
+installed `share/Toad/module.json` describes the Toad targets and resolves
+their dependency usage against the matching SaltsBase, CMeta and SaltsUtils
+SDKs. Select the same OS, architecture and compiler ABI as the Toad SDK.
+Set `SALTS_BASE_ROOT`, `CMETA_ROOT` and `SALTS_UTILS_ROOT` in the environment
+or `.env`. For MSVC, use `TURBOSCRIPT_MSVC_SALTS_BASE_ROOT`,
+`TURBOSCRIPT_MSVC_CMETA_ROOT` and `TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT` for the
+dependency paths. Add the applicable keys and library import to the consumer's
+`slate.json`. The example places the SDK beside the consumer project.
+
+```json
+{
+  "env": ["SALTS_BASE_ROOT", "CMETA_ROOT", "SALTS_UTILS_ROOT"],
+  "libraries": ["../toad-sdk/share/Toad/module.json"]
+}
+```
+
+Use `toad_script`, `toad_engine`, `toad_syntax` or `toad_plugin_abi` in
+the consumer target's `deps`. The release manifest identifies the exact
+dependency versions. See the [native module example](examples/native_modules/README.md).
+
+Relink Windows LLVM-MinGW applications with the installed `toad_script`
+import library so they load `toad_script.dll`.
+
+### Plugins and release archives
+
 Slate places native plugins in `plugins` beside `bin`. Toad uses that
 executable-relative path for Slate builds. The loader regression suite
 also checks the legacy executable directory, the explicit package root,
@@ -173,9 +193,8 @@ load-segment alignment. SDK archives (`.tar.gz`, packed via
 `slate fs pack`) record their producer commit and dependency versions. The Toad
 release series starts at [0.1.0](docs/releases/0.1.0.md).
 
-Base owns `Salts::Core`, native file/process/thread/time/UUID APIs, parsers
-and coroutine execution. CMeta owns `CMeta::CMeta`, `CMeta::CFlow`,
-`CMeta::CSTL`, `CMeta::Plugin` and `CMeta::PluginABI`. DataBind remains in
+Base owns native file/process/thread/time/UUID APIs, parsers and coroutine
+execution. CMeta owns reflection, CFlow, CSTL and the plugin ABI. DataBind remains in
 SaltsUtils; CNet supplies networking and TLS. Plugin macros remain
 `CMETA_PLUGIN_*`, the query symbol is `cmeta_plugin_query`, and the public
 plugin header is now `<cmeta/plugin.h>`. UUID values use Base's 16-byte

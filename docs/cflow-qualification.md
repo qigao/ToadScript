@@ -63,13 +63,15 @@ legacy stream evaluator.
 
 ## Lifetime / sanitizer gate
 
-The existing Linux Host sanitizer job runs:
+Run the CFlow cases with `slate test --preset tests --filter test_script_cflow`.
+The lifetime checks include:
 
 - `test_script_cflow_lower`;
 - `test_script_cflow_mir_kernel`;
-- `test_script_cflow_qualification`.
+- `test_script_cflow_qualification`;
+- `test_script_cflow_runtime`.
 
-ASan, UBSan and leak detection therefore cover:
+Run the same cases with an instrumented Linux preset to check:
 
 - CMeta callable captures;
 - MIR kernel ownership;
@@ -80,9 +82,8 @@ ASan, UBSan and leak detection therefore cover:
 
 ## Performance telemetry
 
-`bench_script_cflow` is executed explicitly by the existing
-`Linux source / full CTest` CI job so successful benchmark output remains
-visible in the job log.
+Run `slate test --preset benchmarks --label benchmark --filter bench_script_cflow`
+to record the measurements and result checks.
 
 For the same already-parsed `filter -> map -> count` AST it records three
 paths:
