@@ -101,7 +101,7 @@
         "deps": ["toad_script", "toad_engine"]
       },
       "private": {
-        "deps": ["saltsutils_databind", "cmeta_plugin"],
+        "deps": ["data_bind", "cmeta_plugin"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }

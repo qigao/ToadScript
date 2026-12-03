@@ -119,8 +119,8 @@
       "ar": "${env:LLVM_MINGW_ROOT}/bin/llvm-ar.exe",
       "ld": "${env:LLVM_MINGW_ROOT}/bin/x86_64-w64-mingw32-clang++.exe",
       "runtimeBins": [
-        "${env:LLVM_MINGW_ROOT}/x86_64-w64-mingw32/bin/libc++.dll",
-        "${env:LLVM_MINGW_ROOT}/x86_64-w64-mingw32/bin/libunwind.dll"
+        "${envPath:SALTS_BASE_ROOT}/bin/libc++.dll",
+        "${envPath:SALTS_BASE_ROOT}/bin/libunwind.dll"
       ]
     },
     "msvc-win64": {
@@ -139,8 +139,8 @@
       "ar": "${env:LLVM_MINGW_ROOT}/bin/llvm-ar.exe",
       "ld": "${env:LLVM_MINGW_ROOT}/bin/aarch64-w64-mingw32-clang++.exe",
       "runtimeBins": [
-        "${env:LLVM_MINGW_ROOT}/aarch64-w64-mingw32/bin/libc++.dll",
-        "${env:LLVM_MINGW_ROOT}/aarch64-w64-mingw32/bin/libunwind.dll"
+        "${envPath:SALTS_BASE_ROOT}/bin/libc++.dll",
+        "${envPath:SALTS_BASE_ROOT}/bin/libunwind.dll"
       ]
     },
     "msvc-arm64": {
@@ -185,7 +185,7 @@
       "ld": "${env:ANDROID_NDK_TOOLCHAIN_DIR}/bin/clang++${host:exe}",
       "triple": "x86_64-linux-android26",
       "sysroot": "${env:ANDROID_NDK_TOOLCHAIN_DIR}/sysroot",
-      "runtimeBins": ["${env:ANDROID_NDK_TOOLCHAIN_DIR}/sysroot/usr/lib/x86_64-linux-android/libc++_shared.so"]
+      "runtimeBins": ["${envPath:SALTS_BASE_ROOT}/lib/libc++_shared.so"]
     },
     "gcc-linux-arm64": {
       "driver": "gcc",
@@ -222,7 +222,7 @@
       "ld": "${env:ANDROID_NDK_TOOLCHAIN_DIR}/bin/clang++${host:exe}",
       "triple": "aarch64-linux-android26",
       "sysroot": "${env:ANDROID_NDK_TOOLCHAIN_DIR}/sysroot",
-      "runtimeBins": ["${env:ANDROID_NDK_TOOLCHAIN_DIR}/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so"]
+      "runtimeBins": ["${envPath:SALTS_BASE_ROOT}/lib/libc++_shared.so"]
     }
   }
 }

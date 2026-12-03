@@ -43,8 +43,7 @@
           "cmeta_cstl",
           "cmeta_cmeta",
           "cmeta_cflow",
-          "toad_script_plugin_loader",
-          "saltsbase_coroutine"
+          "toad_script_plugin_loader"
         ],
         "includeDirs": ["src/host", "src/mir"],
         "defines": {
@@ -52,7 +51,7 @@
         }
       },
       "public": {
-        "deps": ["saltsbase_core", "cmeta_plugin"],
+        "deps": ["salts", "cmeta_plugin"],
         "includeDirs": ["include"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
@@ -186,13 +185,12 @@
           "cmeta_cstl",
           "cmeta_cmeta",
           "cmeta_cflow",
-          "toad_script_plugin_loader",
-          "saltsbase_coroutine"
+          "toad_script_plugin_loader"
         ],
         "includeDirs": ["src/graph", "src/host", "src/mir"]
       },
       "public": {
-        "deps": ["saltsbase_core", "saltsutils_databind", "cmeta_plugin"],
+        "deps": ["salts", "data_bind", "cmeta_plugin"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -224,7 +222,7 @@
         "includeDirs": ["include"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsutils_databind"],
+        "deps": ["toad_engine", "data_bind", "cserde"],
         "includeDirs": ["../engine/include"],
         "defines": {
           "TOAD_EXECUTABLE_PLUGIN_DIR": "\"../plugins\""

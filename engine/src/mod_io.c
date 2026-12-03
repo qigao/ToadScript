@@ -10,6 +10,7 @@
 #include "core/clock.h"
 #include "datetime_parser.h"
 #include "file/fs.h"
+#include "threads/threads.h"
 
 #ifdef _WIN32
 #include <io.h>

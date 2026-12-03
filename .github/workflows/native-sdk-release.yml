@@ -33,7 +33,7 @@ concurrency:
   group: toad-sdk-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 env:
-  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.19' }}
+  SLATE_VERSION: ${{ vars.SLATE_VERSION || '0.1.26' }}
   VCPKG_CACHE_VERSION: ${{ vars.VCPKG_CACHE_VERSION }}
   SALTS_BASE_VERSION: ${{ vars.SALTS_BASE_VERSION }}
   CMETA_VERSION: ${{ vars.CMETA_VERSION }}

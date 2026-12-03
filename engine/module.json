@@ -26,16 +26,16 @@
       "public": {
         "deps": [
           "toad_syntax",
-          "saltsbase_core",
-          "saltsutils_databind",
-          "saltsbase_datetime",
+          "salts",
+          "data_bind",
+          "datetime_parser",
           "cmeta_cmeta",
           "cmeta_plugin_abi"
         ],
         "includeDirs": ["include", "parser", "$builddir/engine"]
       },
       "private": {
-        "deps": ["cmeta_cstl", "saltsutils_mustache", "miniblas_linalg", "simde"],
+        "deps": ["cmeta_cstl", "mustache", "miniblas_linalg", "simde"],
         "includeDirs": ["parser", "$builddir/engine", "src"]
       },
       "variants": [
@@ -76,7 +76,7 @@
         ]
       },
       "public": {
-        "deps": ["saltsbase_core", "saltsutils_databind", "saltsbase_datetime", "cmeta_cmeta"],
+        "deps": ["salts", "data_bind", "datetime_parser", "cmeta_cmeta"],
         "includeDirs": ["include", "$builddir/engine"]
       },
       "private": {

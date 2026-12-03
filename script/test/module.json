@@ -26,7 +26,7 @@
       ],
       "private": {
         "includeDirs": ["$builddir/script/test/toad_databind_error_fixture.idl"],
-        "deps": ["toad_databind_error_fixture_codegen", "saltsutils_databind"]
+        "deps": ["toad_databind_error_fixture_codegen", "data_bind", "cmeta_cmeta", "cserde", "salts"]
       }
     },
     "Image.ImageProcessor": {
@@ -55,7 +55,7 @@
       ],
       "private": {
         "includeDirs": ["$builddir/script/test/toad_databind_service_fixture.idl"],
-        "deps": ["toad_databind_service_fixture_codegen", "saltsutils_databind"]
+        "deps": ["toad_databind_service_fixture_codegen", "data_bind", "cmeta_cmeta", "cserde", "salts"]
       }
     },
     "bench_script": {
@@ -69,7 +69,7 @@
         "files": ["bench_script.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
       },
       "variants": [
         {
@@ -481,9 +481,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -514,7 +514,7 @@
         "files": ["test_script_cflow_lower.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cmeta", "cmeta_cflow", "toad_engine"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "toad_engine"],
         "includeDirs": ["../src/graph"]
       },
       "variants": [
@@ -541,7 +541,7 @@
         "files": ["test_script_cflow_mir_kernel.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
         "includeDirs": ["../src/graph", "../src/mir"]
       },
       "variants": [
@@ -568,7 +568,7 @@
         "files": ["test_script_cflow_qualification.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
         "includeDirs": ["../src/graph", "../src/mir"]
       },
       "variants": [
@@ -595,7 +595,7 @@
         "files": ["test_script_cflow_runtime.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
         "includeDirs": ["../src/graph", "../src/mir"]
       },
       "runtimeDeps": ["loader_function"],
@@ -623,7 +623,7 @@
         "files": ["test_script_cmeta_bridge.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cmeta", "toad_engine"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "toad_engine"],
         "includeDirs": ["../src/graph"]
       },
       "variants": [
@@ -652,9 +652,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -685,7 +685,7 @@
         "files": ["test_script_host_call.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host", "../src/mir"]
       },
       "variants": [
@@ -712,7 +712,7 @@
         "files": ["test_script_host_concurrency.cpp"]
       },
       "private": {
-        "deps": ["toad_script", "saltsbase_tinytest", "cmeta_plugin"],
+        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -749,7 +749,7 @@
         "files": ["test_script_host_instance.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host", "../src/mir"]
       },
       "variants": [
@@ -776,7 +776,7 @@
         "files": ["test_script_host_limits.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host", "../src/mir"]
       },
       "variants": [
@@ -803,7 +803,7 @@
         "files": ["test_script_host_module.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host", "../src/mir"]
       },
       "variants": [
@@ -830,7 +830,7 @@
         "files": ["test_script_host_plugin.cpp"]
       },
       "private": {
-        "deps": ["toad_script", "saltsbase_tinytest", "cmeta_plugin"],
+        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -910,7 +910,7 @@
         "files": ["test_script_host_policy.c"]
       },
       "private": {
-        "deps": ["toad_script", "saltsbase_tinytest", "cmeta_plugin"],
+        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -939,7 +939,7 @@
         "files": ["test_script_host_registry.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host"]
       },
       "variants": [
@@ -966,7 +966,7 @@
         "files": ["test_script_host_result.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host"]
       },
       "variants": [
@@ -993,7 +993,7 @@
         "files": ["test_script_host_state.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "toad_engine", "fin_core", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
         "includeDirs": ["../src/host", "../src/mir"]
       },
       "variants": [
@@ -1022,9 +1022,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -1055,7 +1055,7 @@
         "files": ["test_mir_managed_slot_state.c"]
       },
       "private": {
-        "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "mir_jit"],
+        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"],
         "includeDirs": ["../src/mir"]
       },
       "variants": [
@@ -1084,9 +1084,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -1119,9 +1119,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -1154,9 +1154,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -1189,9 +1189,9 @@
       "private": {
         "deps": [
           "toad_script_lib",
-          "saltsbase_tinytest",
+          "tinytest",
           "cmeta_cstl",
-          "saltsbase_coroutine",
+          "salts",
           "toad_engine",
           "fin_core",
           "mir_jit"
@@ -1222,7 +1222,7 @@
         "files": ["test_ts_plugin_loader.c"]
       },
       "private": {
-        "deps": ["toad_script_plugin_loader", "saltsbase_tinytest", "toad_engine"],
+        "deps": ["toad_script_plugin_loader", "tinytest", "toad_engine"],
         "includeDirs": ["../../engine/include"]
       },
       "runtimeDeps": [
@@ -1377,7 +1377,7 @@
       },
       "private": {
         "includeDirs": ["$builddir/script/test/toad_databind_error_fixture.idl"],
-        "deps": ["toad_databind_error_fixture_codegen", "saltsutils_databind"]
+        "deps": ["toad_databind_error_fixture_codegen", "data_bind"]
       }
     },
     "toad_databind_service_fixture_codegen": {
@@ -1488,7 +1488,7 @@
       },
       "private": {
         "includeDirs": ["$builddir/script/test/toad_databind_service_fixture.idl"],
-        "deps": ["toad_databind_service_fixture_codegen", "saltsutils_databind"]
+        "deps": ["toad_databind_service_fixture_codegen", "data_bind"]
       }
     },
     "toad_loader_fixture": {
@@ -1530,7 +1530,7 @@
           "native": true
         },
         "private": {
-          "deps": ["toad_script_lib", "saltsbase_tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
+          "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
         },
         "variants": [
           {

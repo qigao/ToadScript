@@ -9,7 +9,7 @@
 #include <toad/module.h>
 #include <toad/plugin_loader.h>
 #include "memory/buffer.h"
-#include "salts/coro_executor.h"
+#include "coro/coro_executor.h"
 #include "threads/threads.h"
 #include <toad/script.h>
 #include <mir.h>

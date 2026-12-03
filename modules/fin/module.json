@@ -59,7 +59,7 @@
         ]
       },
       "public": {
-        "deps": ["toad_engine", "saltsbase_core"],
+        "deps": ["toad_engine", "salts"],
         "includeDirs": ["include"]
       },
       "private": {

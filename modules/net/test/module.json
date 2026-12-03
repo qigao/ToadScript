@@ -10,7 +10,7 @@
         "files": ["test_net_ctx.c"]
       },
       "private": {
-        "deps": ["saltsbase_tinytest", "toad_engine", "toad_net_plugin_lib", "saltsbase_core"],
+        "deps": ["tinytest", "toad_engine", "toad_net_plugin_lib", "salts"],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }

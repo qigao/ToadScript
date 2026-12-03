@@ -1,0 +1,36 @@
+{
+  "include": ["sdk-dependencies.json"],
+  "targets": {
+    "asn1": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/asn1/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/asn1/pkg.json"}}
+      ]
+    },
+    "query_vm": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/query_vm/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/query_vm/pkg.json"}}
+      ]
+    },
+    "simd": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/simd/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/simd/pkg.json"}}
+      ]
+    },
+    "tinytest": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/tinytest/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/tinytest/pkg.json"}}
+      ],
+      "testOnly": true
+    },
+    "uri_parser": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/uri_parser/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/uri_parser/pkg.json"}}
+      ]
+    }
+  }
+}

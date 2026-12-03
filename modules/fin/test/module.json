@@ -8,7 +8,7 @@
           "native": true
         },
         "private": {
-          "deps": ["fin_core", "saltsbase_tinytest", "saltsbase_core"]
+          "deps": ["fin_core", "tinytest", "salts"]
         },
         "test": {}
       }

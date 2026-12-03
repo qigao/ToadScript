@@ -18,27 +18,28 @@ MANIFEST_PATH = REPO_ROOT / "slates" / "ExternalDeps.json"
 def sample_chttp_manifest():
     return {
         "schema": 1,
-        "version": "0.1.0",
+        "version": "0.2.3",
         "repository": "qigao/chttp",
-        "cmake_package": "Chttp",
-        "commit": "d35801162772118e3f9eee6040140c9f892947f1",
-        "producer_run": 43581831745,
+        "build_system": "slate",
+        "slate_package": "chttp_sdk",
+        "commit": "d5827947519e026ed788426abeb0f06bdfcec04c",
+        "producer_run": 47129070435,
         "dependencies": {
-            "SaltsBase": "0.1.8",
-            "CMeta": "0.1.6",
-            "SaltsCNet": "0.1.12",
-            "SaltsUtils": "0.1.4",
-            "vcpkg-cache": "0.1.3",
+            "SaltsBase": "0.1.17",
+            "CMeta": "0.1.15",
+            "SaltsCNet": "0.1.29",
+            "SaltsUtils": "0.1.16",
+            "vcpkg-cache": "0.1.9",
         },
         "sdks": [
             {
                 "profile": "windows-llvm-mingw-x64",
-                "asset": "chttp-0.1.0-windows-llvm-mingw-x64.tar",
-                "sizeBytes": 3206656,
-                "sha256": "02c697e6f9fb81c618439a5220194e9be9f2145f4f26c9d36c840499e8387eca",
+                "asset": "chttp-0.2.3-windows-llvm-mingw-x64.tar",
+                "sizeBytes": 2792960,
+                "sha256": "83459ad0bf363226eac224ef90a25720be03a2c0cb0b5862ea6cb82cec34fd75",
                 "sdk_manifest": {
                     "profile": "windows-llvm-mingw-x64",
-                    "source": "d35801162772118e3f9eee6040140c9f892947f1",
+                    "source": "d5827947519e026ed788426abeb0f06bdfcec04c",
                 },
             }
         ],
@@ -47,12 +48,12 @@ def sample_chttp_manifest():
 
 def sample_versions():
     return {
-        "vcpkg-cache": "0.1.3",
-        "salts-base": "0.1.8",
-        "cmeta": "0.1.7",
-        "salts-utils": "0.1.4",
-        "salts-cnet": "0.1.12",
-        "chttp": "0.1.0",
+        "vcpkg-cache": "0.1.9",
+        "salts-base": "0.1.17",
+        "cmeta": "0.1.15",
+        "salts-utils": "0.1.16",
+        "salts-cnet": "0.1.29",
+        "chttp": "0.2.3",
     }
 
 
@@ -79,28 +80,28 @@ class SyncDepsTests(unittest.TestCase):
     def test_chttp_manifest_accepts_valid_without_actions_run_api(self):
         manifest = sample_chttp_manifest()
         item = {
-            "size": 3206656,
-            "digest": "sha256:02c697e6f9fb81c618439a5220194e9be9f2145f4f26c9d36c840499e8387eca",
+            "size": 2792960,
+            "digest": "sha256:83459ad0bf363226eac224ef90a25720be03a2c0cb0b5862ea6cb82cec34fd75",
         }
         sync_deps.verify_chttp_manifest(
             manifest,
-            "0.1.0",
+            "0.2.3",
             sample_versions(),
             "windows-llvm-mingw-x64",
-            "chttp-0.1.0-windows-llvm-mingw-x64.tar",
+            "chttp-0.2.3-windows-llvm-mingw-x64.tar",
             item,
         )
 
     def test_chttp_manifest_rejects_digest_mismatch(self):
         manifest = sample_chttp_manifest()
-        item = {"size": 3206656, "digest": "sha256:" + "0" * 64}
+        item = {"size": 2792960, "digest": "sha256:" + "0" * 64}
         with self.assertRaises(ValueError):
             sync_deps.verify_chttp_manifest(
                 manifest,
-                "0.1.0",
+                "0.2.3",
                 sample_versions(),
                 "windows-llvm-mingw-x64",
-                "chttp-0.1.0-windows-llvm-mingw-x64.tar",
+                "chttp-0.2.3-windows-llvm-mingw-x64.tar",
                 item,
             )
 
@@ -108,44 +109,44 @@ class SyncDepsTests(unittest.TestCase):
         manifest = sample_chttp_manifest()
         manifest["sdks"][0]["sdk_manifest"]["source"] = "deadbeef"
         item = {
-            "size": 3206656,
-            "digest": "sha256:02c697e6f9fb81c618439a5220194e9be9f2145f4f26c9d36c840499e8387eca",
+            "size": 2792960,
+            "digest": "sha256:83459ad0bf363226eac224ef90a25720be03a2c0cb0b5862ea6cb82cec34fd75",
         }
         with self.assertRaises(ValueError):
             sync_deps.verify_chttp_manifest(
                 manifest,
-                "0.1.0",
+                "0.2.3",
                 sample_versions(),
                 "windows-llvm-mingw-x64",
-                "chttp-0.1.0-windows-llvm-mingw-x64.tar",
+                "chttp-0.2.3-windows-llvm-mingw-x64.tar",
                 item,
             )
 
     def test_chttp_manifest_rejects_incompatible_cmeta_version(self):
         manifest = sample_chttp_manifest()
         item = {
-            "size": 3206656,
-            "digest": "sha256:02c697e6f9fb81c618439a5220194e9be9f2145f4f26c9d36c840499e8387eca",
+            "size": 2792960,
+            "digest": "sha256:83459ad0bf363226eac224ef90a25720be03a2c0cb0b5862ea6cb82cec34fd75",
         }
         versions = sample_versions()
-        versions["cmeta"] = "0.1.5"
+        versions["cmeta"] = "0.1.16"
         with self.assertRaises(ValueError):
             sync_deps.verify_chttp_manifest(
                 manifest,
-                "0.1.0",
+                "0.2.3",
                 versions,
                 "windows-llvm-mingw-x64",
-                "chttp-0.1.0-windows-llvm-mingw-x64.tar",
+                "chttp-0.2.3-windows-llvm-mingw-x64.tar",
                 item,
             )
         versions["cmeta"] = "0.2.0"
         with self.assertRaises(ValueError):
             sync_deps.verify_chttp_manifest(
                 manifest,
-                "0.1.0",
+                "0.2.3",
                 versions,
                 "windows-llvm-mingw-x64",
-                "chttp-0.1.0-windows-llvm-mingw-x64.tar",
+                "chttp-0.2.3-windows-llvm-mingw-x64.tar",
                 item,
             )
 

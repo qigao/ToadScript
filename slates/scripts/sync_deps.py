@@ -57,11 +57,6 @@ def run_checked(*args, cwd=None):
     subprocess.run(list(map(str, args)), cwd=cwd, check=True)
 
 
-def parse_semver_tuple(version_text):
-    core = version_text.split("-", 1)[0]
-    return tuple(int(part) for part in core.split("."))
-
-
 def require_version(env, key):
     value = env.get(key, "")
     if not VERSION_RE.fullmatch(value):
@@ -222,7 +217,7 @@ def verify_cmeta_manifest(
     producer = matches[0]
     if (
         manifest["schemaVersion"] != 1
-        or manifest["name"] != "cmeta"
+        or manifest["name"] != "CMeta"
         or manifest["version"] != version_value
         or manifest["repository"] != "https://github.com/qigao/cmeta"
         or manifest["ci"]["conclusion"] != "success"
@@ -246,14 +241,11 @@ def verify_chttp_manifest(manifest, version_value, versions, selected_profile, a
         raise ValueError(f"CHttp manifest missing unique profile {selected_profile}")
     producer = matches[0]
     dependencies = manifest["dependencies"]
-    # CMeta publishes SameMinorVersion compatibility. A selected patch upgrade
-    # must still match SaltsBase exactly via CMeta's own release manifest.
-    cmeta_version = parse_semver_tuple(versions["cmeta"])
-    cmeta_minimum = parse_semver_tuple(dependencies["CMeta"])
     if (
         manifest["schema"] != 1
         or manifest["repository"] != "qigao/chttp"
-        or manifest["cmake_package"] != "Chttp"
+        or manifest["build_system"] != "slate"
+        or manifest["slate_package"] != "chttp_sdk"
         or manifest["version"] != version_value
         or not manifest.get("producer_run")
         or not manifest.get("commit")
@@ -262,12 +254,11 @@ def verify_chttp_manifest(manifest, version_value, versions, selected_profile, a
         or "sha256:" + producer["sha256"] != item["digest"]
         or producer["sdk_manifest"]["profile"] != selected_profile
         or producer["sdk_manifest"].get("source") != manifest["commit"]
-        or cmeta_version[:2] != cmeta_minimum[:2]
-        or cmeta_version < cmeta_minimum
         or any(
             dependencies[key] != versions[dep_name]
             for key, dep_name in (
                 ("SaltsBase", "salts-base"),
+                ("CMeta", "cmeta"),
                 ("SaltsCNet", "salts-cnet"),
                 ("SaltsUtils", "salts-utils"),
                 ("vcpkg-cache", "vcpkg-cache"),

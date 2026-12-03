@@ -1,153 +1,23 @@
 {
-  "include": ["sdk-dependencies.json"],
+  "include": ["foundation.json", "vcpkg.json"],
   "targets": {
-    "saltsbase_tinytest": {
-      "kind": "prebuilt",
-      "public": {},
+    "cnet": {
+      "provider": {"path": "${envPath:SALTSCORE_ROOT}/share/slate/cnet/pkg.json"},
       "variants": [
-        {
-          "when": {
-            "driver": "msvc"
-          },
-          "public": {
-            "libs": ["${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/lib/saltscore_tinytest.lib"],
-            "requiredIncludeDirs": ["${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/include"]
-          }
-        },
-        {
-          "when": {
-            "driver": ["llvm-mingw", "clang", "gcc"]
-          },
-          "public": {
-            "libs": ["${envPath:SALTS_BASE_ROOT}/lib/libsaltscore_tinytest.a"],
-            "requiredIncludeDirs": ["${envPath:SALTS_BASE_ROOT}/include"]
-          }
-        }
-      ],
-      "testOnly": true
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTSCORE_ROOT}/share/slate/cnet/pkg.json"}}
+      ]
     },
-    "saltscnet_cnet": {
-      "kind": "prebuilt",
-      "public": {
-        "deps": ["saltsbase_native_io"]
-      },
+    "salts_crypto": {
+      "provider": {"path": "${envPath:SALTSCORE_ROOT}/share/slate/salts_crypto/pkg.json"},
       "variants": [
-        {
-          "when": {
-            "os": "windows",
-            "driver": "llvm-mingw"
-          },
-          "public": {
-            "libs": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.dll.a"],
-            "requiredIncludeDirs": ["${envPath:SALTSCORE_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:SALTSCORE_ROOT}/bin/cnet.dll"]
-        },
-        {
-          "when": {
-            "os": "windows",
-            "driver": "msvc"
-          },
-          "public": {
-            "libs": ["${envPath:TURBOSCRIPT_MSVC_SALTSCORE_ROOT}/lib/cnet.lib"],
-            "requiredIncludeDirs": ["${envPath:TURBOSCRIPT_MSVC_SALTSCORE_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:TURBOSCRIPT_MSVC_SALTSCORE_ROOT}/bin/cnet.dll"]
-        },
-        {
-          "when": {
-            "os": ["linux", "android"]
-          },
-          "public": {
-            "libs": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.so"],
-            "requiredIncludeDirs": ["${envPath:SALTSCORE_ROOT}/include"]
-          }
-        },
-        {
-          "when": {
-            "os": "linux"
-          },
-          "runtimeBins": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.so"]
-        },
-        {
-          "when": {
-            "os": "macos"
-          },
-          "public": {
-            "libs": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.dylib"],
-            "requiredIncludeDirs": ["${envPath:SALTSCORE_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:SALTSCORE_ROOT}/lib/libcnet.dylib"]
-        }
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTSCORE_ROOT}/share/slate/salts_crypto/pkg.json"}}
       ]
     },
     "chttp_client": {
-      "kind": "prebuilt",
-      "public": {
-        "deps": ["saltscnet_cnet", "cmeta_cmeta", "saltsbase_cserde", "saltsutils_databind"]
-      },
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_client/pkg.json"},
       "variants": [
-        {
-          "when": {
-            "os": "windows",
-            "driver": "llvm-mingw"
-          },
-          "public": {
-            "libs": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.dll.a"],
-            "requiredIncludeDirs": ["${envPath:CHTTP_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:CHTTP_ROOT}/bin/libchttp_client.dll"]
-        },
-        {
-          "when": {
-            "os": "windows",
-            "driver": "msvc"
-          },
-          "public": {
-            "libs": ["${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/lib/chttp_client.lib"],
-            "requiredIncludeDirs": ["${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/bin/chttp_client.dll"]
-        },
-        {
-          "when": {
-            "os": ["linux", "android"]
-          },
-          "public": {
-            "libs": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.so"],
-            "requiredIncludeDirs": ["${envPath:CHTTP_ROOT}/include"]
-          }
-        },
-        {
-          "when": {
-            "os": "linux"
-          },
-          "runtimeBins": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.so"]
-        },
-        {
-          "when": {
-            "os": "macos"
-          },
-          "public": {
-            "libs": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.dylib"],
-            "requiredIncludeDirs": ["${envPath:CHTTP_ROOT}/include"]
-          },
-          "runtimeBins": ["${envPath:CHTTP_ROOT}/lib/libchttp_client.dylib"]
-        }
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/share/slate/chttp_client/pkg.json"}}
       ]
-    },
-    "mir_jit": {
-      "kind": "external",
-      "package": {
-        "provider": "vcpkg",
-        "name": "mir-jit"
-      }
-    },
-    "simde": {
-      "kind": "header_only",
-      "public": {
-        "requiredIncludeDirs": ["$vcpkg/include", "$vcpkg/include/simde"]
-      }
     }
   }
 }

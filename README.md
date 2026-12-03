@@ -53,26 +53,18 @@ local `.env` and restore them with `slate exec sync-deps` before configuring.
 Use the same clean release checkout for `VCPKG_CACHE_REPOSITORY_ROOT` and
 `VCPKG_CACHE_VERSION`. CI reads repository variables with the same names.
 
-The release selectors follow [CHttp 0.1.0](https://github.com/qigao/chttp/releases/tag/v0.1.0),
-the first stable release in its restarted version series:
-[vcpkg-cache 0.1.3](https://github.com/qigao/vcpkg-cache/releases/tag/v0.1.3),
-[SaltsBase 0.1.8](https://github.com/qigao/salts-base/releases/tag/v0.1.8),
-[CMeta 0.1.7](https://github.com/qigao/cmeta/releases/tag/v0.1.7),
-[SaltsUtils 0.1.4](https://github.com/qigao/salts-utils/releases/tag/v0.1.4),
-[CNet 0.1.12](https://github.com/qigao/salts-cnet/releases/tag/v0.1.12).
-`.env.example` documents the selectors and local toolchain inputs. These
-version numbers alone do not establish a compatible binary SDK composition.
+The release selectors in `.env.example` match the dependency set from
+[CHttp 0.2.3](https://github.com/qigao/chttp/releases/tag/v0.2.3).
+It uses [vcpkg-cache 0.1.9](https://github.com/qigao/vcpkg-cache/releases/tag/v0.1.9),
+[SaltsBase 0.1.17](https://github.com/qigao/salts-base/releases/tag/v0.1.17),
+[CMeta 0.1.15](https://github.com/qigao/cmeta/releases/tag/v0.1.15),
+[SaltsUtils 0.1.16](https://github.com/qigao/salts-utils/releases/tag/v0.1.16),
+and [CNet 0.1.29](https://github.com/qigao/salts-cnet/releases/tag/v0.1.29).
 
-CMeta 0.1.7 now supplies the published binary composition for Base 0.1.8.
-CHttp's producer used CMeta 0.1.6 built against the same Base; admission of the
-explicitly selected patch upgrade follows CMeta's existing `SameMinorVersion`
-contract. The restorer also enforces the selected CMeta release manifest's
-exact Base dependency. The selected Windows LLVM-MinGW SDKs have been restored
-from verified release assets, including CMeta 0.1.7 and CHttp 0.1.0.
-
-CHttp 0.1.0 uses profile-specific TAR SDKs. `CHTTP_ROOT` selects its
-installation and `SALTSCORE_ROOT` selects CNet. Toad uses DataBind from
-SaltsUtils 0.1.4.
+Slate loads the published `share/slate/<target>/pkg.json` files from each
+selected SDK root. The packages declare link dependencies, runtime files,
+and the versions they require. `CHTTP_ROOT` selects CHttp and
+`SALTSCORE_ROOT` selects CNet.
 
 The restore entry point checks the selected GitHub release asset's size and
 SHA-256 before extracting it. SaltsBase, CMeta and CHttp are also checked
@@ -91,12 +83,8 @@ including MIR. Slate resolves these dependencies from the restored prefix and
 fails when a required package is missing.
 The shared NuGet feed is read-only; the local binary cache is writable.
 Supply `GITHUB_TOKEN` in the parent environment for dependency restoration
-or use the active `gh` login. Toad uses its own engine and MIR;
-it does not use or link the SaltsUtils QuickJS/Lua adapters. Utils 0.1.4
-leaves discovery of unrelated adapters to their consumers. JPEG/libyuv belong
-to Base's Media target and are not loaded for Core-only consumers. GmSSL
-belongs to CNet's TLS/crypto dependency contract. SDKs and native plugins must
-be rebuilt together when their dependency ABI changes.
+or use the active `gh` login. Rebuild SDK consumers and native plugins when
+their dependency ABI changes.
 
 ## Build and test
 
@@ -107,7 +95,7 @@ binary cache. An active `gh` session can supply it as shown below.
 
 ### Build with Slate
 
-Use Slate 0.1.19 or later and Ninja. External repositories,
+Use Slate 0.1.26 or later and Ninja. External repositories,
 published SDKs, vcpkg cache, and host tools are declared in
 [slates/ExternalDeps.json](slates/ExternalDeps.json) and synced via `slate exec`
 (defined in [slates/Tools.json](slates/Tools.json), without loading build
@@ -161,7 +149,9 @@ SDKs. Select the same OS, architecture and compiler ABI as the Toad SDK.
 Set `SALTS_BASE_ROOT`, `CMETA_ROOT` and `SALTS_UTILS_ROOT` in the environment
 or `.env`. For MSVC, use `TURBOSCRIPT_MSVC_SALTS_BASE_ROOT`,
 `TURBOSCRIPT_MSVC_CMETA_ROOT` and `TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT` for the
-dependency paths. Add the applicable keys and library import to the consumer's
+dependency paths. For LLVM-MinGW and Android, use the compiler runtime paths
+from the SaltsBase SDK as shown in [the toolchain configuration](slates/Platforms.json).
+Add the applicable keys and library import to the consumer's
 `slate.json`. The example places the SDK beside the consumer project.
 
 ```json

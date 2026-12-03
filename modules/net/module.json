@@ -8,7 +8,7 @@
         "files": ["src/mod_http.c", "src/net_plugin.c"]
       },
       "public": {
-        "deps": ["toad_engine", "chttp_client", "saltsutils_databind", "saltsbase_json", "toad_script"],
+        "deps": ["toad_engine", "chttp_client", "data_bind", "json_parser", "toad_script"],
         "includeDirs": ["include"]
       },
       "private": {
@@ -43,7 +43,7 @@
         "files": ["src/mod_http.c", "src/net_plugin.c"]
       },
       "public": {
-        "deps": ["toad_engine", "chttp_client", "saltsutils_databind", "saltsbase_json", "toad_script"],
+        "deps": ["toad_engine", "chttp_client", "data_bind", "json_parser", "toad_script"],
         "includeDirs": ["include"]
       },
       "private": {

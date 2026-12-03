@@ -10,7 +10,7 @@
         "files": ["test_cmeta_class.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -37,7 +37,7 @@
         "files": ["test_cmeta_function.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -64,7 +64,7 @@
         "files": ["test_engine.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -91,7 +91,7 @@
         "files": ["test_engine_checked_registration.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include", "../src"]
       },
       "variants": [
@@ -145,7 +145,7 @@
         "files": ["test_engine_syntax.c"]
       },
       "private": {
-        "deps": ["toad_syntax", "saltsbase_tinytest"],
+        "deps": ["toad_syntax", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -172,7 +172,7 @@
         "files": ["test_mod_io.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -199,7 +199,7 @@
         "files": ["test_mod_math.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -226,7 +226,7 @@
         "files": ["test_oop.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -253,7 +253,7 @@
         "files": ["test_simd_helpers.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -336,7 +336,7 @@
         "files": ["test_re.c"]
       },
       "private": {
-        "deps": ["toad_engine", "saltsbase_tinytest"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["../src"]
       },
       "variants": [

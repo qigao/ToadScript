@@ -9,6 +9,7 @@
 #include "fin.h"
 #include <toad/simd.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* =========================================================================

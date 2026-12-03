@@ -1,5 +1,15 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-04 直接导入上游 Slate SDK
+
+Slate 0.1.26 从 CHttp 0.2.3 及其配套 SDK 导入发布的 `pkg.json`。源码构建通过 `third_party/module.json` 加载 CNet 和 CHttp，源码与安装包共用 `third_party/sdk-dependencies.json` 中的 SaltsBase、CMeta 和 SaltsUtils 依赖声明。
+
+已用 `slate exec sync-deps` 恢复并校验 Windows LLVM-MinGW 和 MSVC x64 发布资产。新版 CMeta 发布清单的 `name` 为 `CMeta`，CHttp 发布清单使用 `build_system` 和 `slate_package` 字段。包元数据要求明确的依赖版本。LLVM-MinGW 和 Android 的工具链运行库取自 SaltsBase SDK，编译器与 SDK 各提供一份同名运行库时 Slate 会拒绝安装。
+
+SaltsBase 0.1.17 在 `coro/coro_executor.h` 声明执行器，并将其实现并入 `salts`。DataBind 的共享库链接边界要求 Script 和生成的插件夹具显式链接各自直接调用的 CSerde、CMeta 和 Salts API。
+
+`slate test --preset tests` 和 `slate test --preset tests-msvc` 各通过 63 项测试。`slate install --components runtime,dev` 在 `release` 和 `release-msvc` 均成功，两套安装包都通过 `share/Toad/module.json` 导入并运行了仓库既有的 `example_native_modules` 测试。`slate exec test-sync-deps` 通过 8 项测试。
+
 ## 2026-12-02 Slate SDK 安装与下游导入
 
 - Slate 0.1.21 会为带 `install` 的库生成自包含 SDK 元数据。Toad 的拆分依赖
