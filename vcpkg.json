@@ -1,6 +1,6 @@
 {
   "name": "toad",
-  "version-semver": "0.1.5",
+  "version-semver": "0.1.6",
   "dependencies": [
     {
       "name": "xxhash",
