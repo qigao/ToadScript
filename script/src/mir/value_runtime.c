@@ -3,6 +3,8 @@
  */
 
 #include "../internal.h"
+#include "../task.h"
+#include "../worker_mod.h"
 #include <toad/class.h>
 #include <toad/grammar.h>
 #include <toad/module.h>
@@ -470,9 +472,18 @@ static int ts_mir_eval_value_binary(toad_node_t *node, toad_env_t *env, toad_val
     ts_mir_value_arg_error(env, node->data.binary.left);
     return 0;
   }
+  if (node->data.binary.op == toad_TOKEN_NULLISH && lhs.type != TOAD_VAL_NULL) {
+    *out = lhs;
+    return 1;
+  }
   if (!ts_mir_runtime_value_arg(node->data.binary.right, env, &rhs)) {
     ts_mir_value_arg_error(env, node->data.binary.right);
     return 0;
+  }
+
+  if (node->data.binary.op == toad_TOKEN_NULLISH) {
+    *out = rhs;
+    return 1;
   }
 
   if (ts_mir_null_compare_value(lhs, rhs, node->data.binary.op, out)) {
@@ -731,81 +742,77 @@ static int ts_mir_template_append_value(tstr *buf, toad_value_t value) {
   }
 }
 
-static int ts_mir_runtime_template_value(toad_node_t *node, toad_env_t *env,
-                                         toad_value_t *out) {
-  const char *str;
-  size_t len;
-  size_t i = 0;
-  tstr result = NULL;
-  toad_value_t promoted = {.type = TOAD_VAL_NULL};
+static int ts_mir_template_append_node(tstr *result, toad_node_t *part, toad_env_t *env) {
+  if (part->type == TOAD_NODE_STRING) {
+    return ts_mir_template_append(result, part->data.string.value.data,
+                                  part->data.string.value.len);
+  }
+  toad_value_t value = {0};
+  int ok = ts_mir_runtime_value_arg(part, env, &value) &&
+           env->flow == toad_FLOW_NORMAL && !env->aborted &&
+           ts_mir_template_append_value(result, value);
+  cmeta_data_value_destroy(toad_value_cmeta_data(), &value);
+  return ok;
+}
 
-  if (!node || !env || !out || node->type != TOAD_NODE_TEMPLATE_STRING) return 0;
-  str = node->data.template_string.template_str;
-  len = node->data.template_string.len;
-  if (!str) return 0;
-  result = tstr_new();
-  if (!result) return 0;
-
-  while (i < len) {
-    if (str[i] == '$' && i + 1 < len && str[i + 1] == '{') {
-      size_t expr_start;
-      int depth = 1;
-      i += 2;
-      expr_start = i;
-      while (i < len && depth > 0) {
-        if (str[i] == '{') depth++;
-        else if (str[i] == '}') depth--;
-        i++;
-      }
-      if (depth != 0) {
-        tstr_free(result);
-        return 0;
-      }
-      if (i - 1 > expr_start) {
-        size_t expr_len = i - 1 - expr_start;
-        char *expr_str = (char *)malloc(expr_len + 1);
-        toad_node_t *expr_node;
-        toad_value_t expr_value = {0};
-        int ok;
-        if (!expr_str) {
-          tstr_free(result);
-          return 0;
-        }
-        memcpy(expr_str, str + expr_start, expr_len);
-        expr_str[expr_len] = '\0';
-        expr_node = toad_parse(expr_str, expr_len);
-        free(expr_str);
-        if (!expr_node) {
-          tstr_free(result);
-          return 0;
-        }
-        ok = ts_mir_runtime_value_arg(expr_node, env, &expr_value) &&
-             ts_mir_template_append_value(&result, expr_value);
-        cmeta_data_value_destroy(toad_value_cmeta_data(), &expr_value);
-        toad_free(expr_node);
-        if (!ok) {
-          tstr_free(result);
-          return 0;
-        }
-      }
+// Raw fields remain supported for AST nodes constructed by callers.
+static int ts_mir_template_append_raw(tstr *result, toad_node_t *node, toad_env_t *env) {
+  const char *text = node->data.template_string.template_str;
+  size_t length = node->data.template_string.len;
+  for (size_t i = 0; i < length;) {
+    if (text[i] != '$' || length - i < 2 || text[i + 1] != '{') {
+      if (!ts_mir_template_append(result, text + i++, 1)) return 0;
       continue;
     }
-
-    if (!ts_mir_template_append(&result, &str[i], 1)) {
-      tstr_free(result);
-      return 0;
+    i += 2;
+    size_t start = i;
+    size_t depth = 1;
+    while (i < length && depth) {
+      if (text[i] == '{') ++depth;
+      if (text[i] == '}') --depth;
+      ++i;
     }
-    i++;
+    if (depth) return 0;
+    if (i - start > 1) {
+      size_t size = i - start - 1;
+      char *source = malloc(size + 1);
+      if (!source) return 0;
+      memcpy(source, text + start, size);
+      source[size] = '\0';
+      toad_node_t *expr = toad_parse(source, size);
+      free(source);
+      if (!expr) return 0;
+      int ok = ts_mir_template_append_node(result, expr, env);
+      toad_free(expr);
+      if (!ok) return 0;
+    }
   }
+  return 1;
+}
 
-  if (toad_value_copy_to_env(toad_val_str(vstr_from_buf(result, tstr_len(result))), env,
-                               &promoted) != 0) {
-    tstr_free(result);
-    return 0;
+static int ts_mir_runtime_template_value(toad_node_t *node, toad_env_t *env,
+                                         toad_value_t *out) {
+  if (!node || !env || !out || node->type != TOAD_NODE_TEMPLATE_STRING ||
+      !node->data.template_string.template_str) return 0;
+  tstr result = tstr_new();
+  if (!result) return 0;
+
+  int ok = 1;
+  if (node->data.template_string.parts) {
+    for (size_t i = 0; i < node->data.template_string.part_count && ok; ++i) {
+      ok = ts_mir_template_append_node(&result, node->data.template_string.parts[i], env);
+    }
+  } else {
+    ok = ts_mir_template_append_raw(&result, node, env);
+  }
+  if (ok) {
+    toad_value_t promoted = {.type = TOAD_VAL_NULL};
+    ok = toad_value_copy_to_env(toad_val_str(vstr_from_buf(result, tstr_len(result))), env,
+                               &promoted) == 0;
+    if (ok) *out = promoted;
   }
   tstr_free(result);
-  *out = promoted;
-  return 1;
+  return ok;
 }
 
 static int ts_mir_runtime_try_catch_value(toad_node_t *node, toad_env_t *env,
@@ -1433,197 +1440,15 @@ static int ts_mir_runtime_member_set_value(toad_node_t *node, toad_env_t *env,
   return 1;
 }
 
-static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
-  if (!node || !env || !out) return 0;
-  if (node->line > 0) {
-    env->last_line = node->line;
-    env->last_column = node->column;
-  }
-  if (env->safe_point &&
-      env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_STEP, 1) != 0) {
-    env->aborted = 1;
-    return 0;
-  } else if (!env->safe_point) {
-    env->curr_nodes++;
-    if (env->curr_nodes > env->max_nodes) {
-      env->aborted = 1;
-      return 0;
-    }
-  }
-
+/* Keep container and object temporaries out of each scalar/flow recursion frame.
+ * Prevent inlining from merging their ASan stack storage back into the dispatcher. */
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static int ts_mir_runtime_complex_value(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
   switch (node->type) {
-  case TOAD_NODE_NUMBER:
-    *out = toad_val_num(node->data.number);
-    return 1;
-
-  case TOAD_NODE_INTEGER:
-    *out = toad_val_int(node->data.integer);
-    return 1;
-
-  case TOAD_NODE_STRING:
-    *out = toad_val_str(node->data.string.value);
-    return 1;
-
-  case TOAD_NODE_NULL:
-    memset(out, 0, sizeof(*out));
-    out->type = TOAD_VAL_NULL;
-    return 1;
-
-  case TOAD_NODE_THIS:
-    return ts_mir_runtime_this_value(node, env, out);
-
-  case TOAD_NODE_SUPER:
-    return ts_mir_runtime_super_value(node, env, out);
-
-  case TOAD_NODE_CLASS_DEF:
-    *out = eval_class_def_node(node, env);
-    return 1;
-
-  case TOAD_NODE_NEW:
-    *out = eval_class_instantiation(node->data.new_expr.class_name, node->data.new_expr.args,
-                                    node->data.new_expr.arg_count, env);
-    return 1;
-
-  case TOAD_NODE_TEMPLATE_STRING:
-    return ts_mir_runtime_template_value(node, env, out);
-
-  case TOAD_NODE_FUNCTION_EXPRESSION:
-    out->type = TOAD_VAL_FUNCTION;
-    out->data.function.arg_params = node->data.func_def.arg_params;
-    out->data.function.arg_count = node->data.func_def.arg_count;
-    out->data.function.body = node->data.func_def.body;
-    {
-      /* Capture only the free variables of the closure body. */
-      char **free_vars =
-          toad_collect_closure_free_vars(node->data.func_def.body, node->data.func_def.arg_params,
-                                           node->data.func_def.arg_count, &env->arena);
-      size_t fv_count = 0;
-      while (free_vars && free_vars[fv_count])
-        fv_count++;
-      out->data.function.closure_env =
-          free_vars ? toad_env_snapshot_names(env, (const char *const *)free_vars, fv_count)
-                    : toad_env_snapshot(env);
-    }
-    out->data.function.owner_class = NULL;
-    out->data.function.is_static_method = 0;
-    out->data.function.access_level = TOAD_ACCESS_PUBLIC;
-    return 1;
-
-  case TOAD_NODE_FUNCTION_DEFINITION:
-    if (!ts_mir_runtime_define_func_in_env(env, node)) return 0;
-    *out = ts_mir_zero_value();
-    return 1;
-
-  case TOAD_NODE_VARIABLE:
-    if (!node->data.variable.name) return 0;
-    *out = toad_env_get(env, node->data.variable.name);
-    return 1;
-
-  case TOAD_NODE_ASSIGNMENT:
-    if (!node->data.assignment.name ||
-        !ts_mir_runtime_value_arg(node->data.assignment.value, env, out)) {
-      return 0;
-    }
-    /* Borrow into the destination so same-arena payloads are retained,
-     * then release the evaluated owner regardless of the destination scope. */
-    toad_env_set(env, node->data.assignment.name, toad_value_borrow(*out));
-    cmeta_data_value_destroy(toad_value_cmeta_data(), out);
-    *out = toad_env_get(env, node->data.assignment.name);
-    return 1;
-
-  case TOAD_NODE_CONSTANT_DECL:
-    if (!node->data.assignment.name ||
-        !ts_mir_runtime_value_arg(node->data.assignment.value, env, out)) {
-      return 0;
-    }
-    /* Borrow into the destination so same-arena payloads are retained,
-     * then release the evaluated owner regardless of the destination scope. */
-    toad_env_set_constant(env, node->data.assignment.name, toad_value_borrow(*out));
-    cmeta_data_value_destroy(toad_value_cmeta_data(), out);
-    *out = toad_env_get(env, node->data.assignment.name);
-    return 1;
-
-  case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
-    if (!ts_mir_runtime_value_arg(node->data.destructuring.value, env, out)) return 0;
-    if (env->flow != toad_FLOW_NORMAL || env->aborted) return 1;
-    eval_destructure(node->data.destructuring.targets, *out, env,
-                     node->data.destructuring.is_constant);
-    return 1;
-
-  case TOAD_NODE_BLOCK: {
-    toad_value_t last = toad_val_num(0.0);
-    for (size_t i = 0; i < node->data.block.count; ++i) {
-      if (!ts_mir_runtime_value_arg(node->data.block.statements[i], env, &last)) return 0;
-      if (env->flow != toad_FLOW_NORMAL || env->aborted) break;
-    }
-    *out = last;
-    return 1;
-  }
-
-  case TOAD_NODE_FLOW:
-    if (node->data.flow.type == toad_TOKEN_RETURN) {
-      if (node->data.flow.value) {
-        if (!ts_mir_runtime_value_arg(node->data.flow.value, env, out)) return 0;
-        if (env->flow != toad_FLOW_NORMAL) return 1;
-      } else {
-        *out = toad_val_num(0.0);
-      }
-      env->return_value = *out;
-      env->flow = toad_FLOW_RETURN;
-      return 1;
-    }
-    *out = toad_val_num(0.0);
-    if (node->data.flow.type == toad_TOKEN_BREAK) {
-      env->flow = toad_FLOW_BREAK;
-    } else if (node->data.flow.type == toad_TOKEN_CONTINUE) {
-      env->flow = toad_FLOW_CONTINUE;
-    }
-    return 1;
-
-  case TOAD_NODE_THROW:
-    if (node->data.throw_stmt.value) {
-      if (!ts_mir_runtime_value_arg(node->data.throw_stmt.value, env, out)) return 0;
-    } else {
-      *out = toad_val_num(0.0);
-    }
-    env->flow = toad_FLOW_THROW;
-    env->error_value = *out;
-    return 1;
-
-  case TOAD_NODE_TRY_CATCH:
-    return ts_mir_runtime_try_catch_value(node, env, out);
-
-  case TOAD_NODE_IF: {
-    toad_value_t cond;
-    if (!ts_mir_runtime_value_arg(node->data.if_stmt.condition, env, &cond)) return 0;
-    if (ts_mir_value_truthy(cond)) {
-      return node->data.if_stmt.if_branch
-                 ? ts_mir_runtime_value_arg(node->data.if_stmt.if_branch, env, out)
-                 : (*out = toad_val_num(0.0), 1);
-    }
-    return node->data.if_stmt.else_branch
-               ? ts_mir_runtime_value_arg(node->data.if_stmt.else_branch, env, out)
-               : (*out = toad_val_num(0.0), 1);
-  }
-
-  case TOAD_NODE_WHILE:
-    return ts_mir_runtime_while_value(node, env, out);
-
-  case TOAD_NODE_FOR:
-    return ts_mir_runtime_for_value(node, env, out);
-
-  case TOAD_NODE_DO_WHILE:
-    return ts_mir_runtime_do_while_value(node, env, out);
-
-  case TOAD_NODE_FOR_IN:
-    return ts_mir_runtime_for_in_value(node, env, out);
-
-  case TOAD_NODE_SWITCH:
-    return ts_mir_runtime_switch_value(node, env, out);
-
-  case TOAD_NODE_BINARY_OP:
-    return ts_mir_eval_value_binary(node, env, out);
-
   case TOAD_NODE_INSTANCEOF: {
     toad_value_t object;
     toad_value_t class_value;
@@ -1647,17 +1472,6 @@ static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_val
                                                            class_value.data.class_val.klass)
                               : 0.0);
     return 1;
-  }
-
-  case TOAD_NODE_FUNCTION_CALL: {
-    toad_value_t *args = NULL;
-    size_t argc = 0;
-    if (!node->data.function.name) return 0;
-    args = ts_mir_runtime_call_value_args(node, env, &argc);
-    if (!args && node->data.function.arg_count > 0) return 0;
-    *out = toad_call_internal(node->data.function.name, argc, args, env);
-    ts_mir_runtime_value_args_free(args, argc);
-    return !env->aborted;
   }
 
   case TOAD_NODE_MEMBER_CALL: {
@@ -2101,6 +1915,293 @@ static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_val
   }
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static int ts_mir_runtime_leaf_value(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
+  switch (node->type) {
+  case TOAD_NODE_NUMBER:
+    *out = toad_val_num(node->data.number);
+    return 1;
+
+  case TOAD_NODE_INTEGER:
+    *out = toad_val_int(node->data.integer);
+    return 1;
+
+  case TOAD_NODE_STRING:
+    *out = toad_val_str(node->data.string.value);
+    return 1;
+
+  case TOAD_NODE_NULL:
+    memset(out, 0, sizeof(*out));
+    out->type = TOAD_VAL_NULL;
+    return 1;
+
+  case TOAD_NODE_THIS:
+    return ts_mir_runtime_this_value(node, env, out);
+
+  case TOAD_NODE_SUPER:
+    return ts_mir_runtime_super_value(node, env, out);
+
+  case TOAD_NODE_CLASS_DEF:
+    *out = eval_class_def_node(node, env);
+    return 1;
+
+  case TOAD_NODE_NEW:
+    *out = eval_class_instantiation(node->data.new_expr.class_name, node->data.new_expr.args,
+                                    node->data.new_expr.arg_count, env);
+    return 1;
+
+  case TOAD_NODE_TEMPLATE_STRING:
+    return ts_mir_runtime_template_value(node, env, out);
+
+  case TOAD_NODE_FUNCTION_EXPRESSION:
+    out->type = TOAD_VAL_FUNCTION;
+    out->data.function.arg_params = node->data.func_def.arg_params;
+    out->data.function.arg_count = node->data.func_def.arg_count;
+    out->data.function.body = node->data.func_def.body;
+    {
+      /* Capture only the free variables of the closure body. */
+      char **free_vars =
+          toad_collect_closure_free_vars(node->data.func_def.body, node->data.func_def.arg_params,
+                                           node->data.func_def.arg_count, &env->arena);
+      size_t fv_count = 0;
+      while (free_vars && free_vars[fv_count])
+        fv_count++;
+      out->data.function.closure_env =
+          free_vars ? toad_env_snapshot_names(env, (const char *const *)free_vars, fv_count)
+                    : toad_env_snapshot(env);
+    }
+    /* Task callbacks can outlive the frame that creates them. Keep their
+     * function syntax in the same retained snapshot as the captures. */
+    if (!out->data.function.closure_env) return 0;
+    {
+      toad_node_t *owned = toad_node_copy(node, &out->data.function.closure_env->arena);
+      if (!owned) return 0;
+      out->data.function.arg_params = owned->data.func_def.arg_params;
+      out->data.function.body = owned->data.func_def.body;
+    }
+    if (ts_mir_function_body_is_async(node->data.func_def.body)) {
+      /* A first-class async function needs its context's submission service. */
+      toad_env_t *scope = out->data.function.closure_env;
+      scope->parent = scope->closure_root;
+    }
+    out->data.function.owner_class = NULL;
+    out->data.function.is_static_method = 0;
+    out->data.function.access_level = TOAD_ACCESS_PUBLIC;
+    return 1;
+
+  case TOAD_NODE_FUNCTION_DEFINITION:
+    if (!ts_mir_runtime_define_func_in_env(env, node)) return 0;
+    *out = ts_mir_zero_value();
+    return 1;
+
+  case TOAD_NODE_VARIABLE:
+    if (!node->data.variable.name) return 0;
+    *out = toad_env_get(env, node->data.variable.name);
+    return 1;
+
+  default:
+    return 0;
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static int ts_mir_runtime_control_value(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
+  switch (node->type) {
+  case TOAD_NODE_ASSIGNMENT:
+    if (!node->data.assignment.name ||
+        !ts_mir_runtime_value_arg(node->data.assignment.value, env, out)) {
+      return 0;
+    }
+    /* Borrow into the destination so same-arena payloads are retained,
+     * then release the evaluated owner regardless of the destination scope. */
+    toad_env_set(env, node->data.assignment.name, toad_value_borrow(*out));
+    cmeta_data_value_destroy(toad_value_cmeta_data(), out);
+    *out = toad_env_get(env, node->data.assignment.name);
+    return 1;
+
+  case TOAD_NODE_CONSTANT_DECL:
+    if (!node->data.assignment.name ||
+        !ts_mir_runtime_value_arg(node->data.assignment.value, env, out)) {
+      return 0;
+    }
+    /* Borrow into the destination so same-arena payloads are retained,
+     * then release the evaluated owner regardless of the destination scope. */
+    toad_env_set_constant(env, node->data.assignment.name, toad_value_borrow(*out));
+    cmeta_data_value_destroy(toad_value_cmeta_data(), out);
+    *out = toad_env_get(env, node->data.assignment.name);
+    return 1;
+
+  case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
+    if (!ts_mir_runtime_value_arg(node->data.destructuring.value, env, out)) return 0;
+    if (env->flow != toad_FLOW_NORMAL || env->aborted) return 1;
+    eval_destructure(node->data.destructuring.targets, *out, env,
+                     node->data.destructuring.is_constant);
+    return 1;
+
+  case TOAD_NODE_BLOCK: {
+    toad_value_t last = toad_val_num(0.0);
+    for (size_t i = 0; i < node->data.block.count; ++i) {
+      if (!ts_mir_runtime_value_arg(node->data.block.statements[i], env, &last)) return 0;
+      if (env->flow != toad_FLOW_NORMAL || env->aborted) break;
+    }
+    *out = last;
+    return 1;
+  }
+
+  case TOAD_NODE_FLOW:
+    if (node->data.flow.type == toad_TOKEN_RETURN) {
+      if (node->data.flow.value) {
+        if (!ts_mir_runtime_value_arg(node->data.flow.value, env, out)) return 0;
+        if (env->flow != toad_FLOW_NORMAL) return 1;
+      } else {
+        *out = toad_val_num(0.0);
+      }
+      env->return_value = *out;
+      env->flow = toad_FLOW_RETURN;
+      return 1;
+    }
+    *out = toad_val_num(0.0);
+    if (node->data.flow.type == toad_TOKEN_BREAK) {
+      env->flow = toad_FLOW_BREAK;
+    } else if (node->data.flow.type == toad_TOKEN_CONTINUE) {
+      env->flow = toad_FLOW_CONTINUE;
+    }
+    return 1;
+
+  case TOAD_NODE_THROW:
+    if (node->data.throw_stmt.value) {
+      if (!ts_mir_runtime_value_arg(node->data.throw_stmt.value, env, out)) return 0;
+    } else {
+      *out = toad_val_num(0.0);
+    }
+    env->flow = toad_FLOW_THROW;
+    env->error_value = *out;
+    return 1;
+
+  case TOAD_NODE_TRY_CATCH:
+    return ts_mir_runtime_try_catch_value(node, env, out);
+
+  case TOAD_NODE_IF: {
+    toad_value_t cond;
+    if (!ts_mir_runtime_value_arg(node->data.if_stmt.condition, env, &cond)) return 0;
+    if (ts_mir_value_truthy(cond)) {
+      return node->data.if_stmt.if_branch
+                 ? ts_mir_runtime_value_arg(node->data.if_stmt.if_branch, env, out)
+                 : (*out = toad_val_num(0.0), 1);
+    }
+    return node->data.if_stmt.else_branch
+               ? ts_mir_runtime_value_arg(node->data.if_stmt.else_branch, env, out)
+               : (*out = toad_val_num(0.0), 1);
+  }
+
+  case TOAD_NODE_WHILE:
+    return ts_mir_runtime_while_value(node, env, out);
+
+  case TOAD_NODE_FOR:
+    return ts_mir_runtime_for_value(node, env, out);
+
+  case TOAD_NODE_DO_WHILE:
+    return ts_mir_runtime_do_while_value(node, env, out);
+
+  case TOAD_NODE_FOR_IN:
+    return ts_mir_runtime_for_in_value(node, env, out);
+
+  case TOAD_NODE_SWITCH:
+    return ts_mir_runtime_switch_value(node, env, out);
+
+  case TOAD_NODE_BINARY_OP:
+    return ts_mir_eval_value_binary(node, env, out);
+
+  default:
+    return 0;
+  }
+}
+
+#if defined(_MSC_VER)
+__declspec(noinline)
+#else
+__attribute__((noinline))
+#endif
+static int ts_mir_runtime_function_value(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
+  switch (node->type) {
+  case TOAD_NODE_FUNCTION_CALL: {
+    toad_value_t *args = NULL;
+    size_t argc = 0;
+    if (!node->data.function.name) return 0;
+    args = ts_mir_runtime_call_value_args(node, env, &argc);
+    if (!args && node->data.function.arg_count > 0) return 0;
+    *out = toad_call_internal(node->data.function.name, argc, args, env);
+    ts_mir_runtime_value_args_free(args, argc);
+    return !env->aborted;
+  }
+
+  default:
+    return 0;
+  }
+}
+
+static int ts_mir_runtime_value_arg(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
+  if (!node || !env || !out) return 0;
+  if (node->line > 0) {
+    env->last_line = node->line;
+    env->last_column = node->column;
+  }
+  if (env->safe_point &&
+      env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_STEP, 1) != 0) {
+    env->aborted = 1;
+    return 0;
+  } else if (!env->safe_point) {
+    env->curr_nodes++;
+    if (env->curr_nodes > env->max_nodes) {
+      env->aborted = 1;
+      return 0;
+    }
+  }
+
+  switch (node->type) {
+  case TOAD_NODE_NUMBER:
+  case TOAD_NODE_INTEGER:
+  case TOAD_NODE_STRING:
+  case TOAD_NODE_NULL:
+  case TOAD_NODE_THIS:
+  case TOAD_NODE_SUPER:
+  case TOAD_NODE_CLASS_DEF:
+  case TOAD_NODE_NEW:
+  case TOAD_NODE_TEMPLATE_STRING:
+  case TOAD_NODE_FUNCTION_EXPRESSION:
+  case TOAD_NODE_FUNCTION_DEFINITION:
+  case TOAD_NODE_VARIABLE:
+    return ts_mir_runtime_leaf_value(node, env, out);
+  case TOAD_NODE_ASSIGNMENT:
+  case TOAD_NODE_CONSTANT_DECL:
+  case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
+  case TOAD_NODE_BLOCK:
+  case TOAD_NODE_FLOW:
+  case TOAD_NODE_THROW:
+  case TOAD_NODE_TRY_CATCH:
+  case TOAD_NODE_IF:
+  case TOAD_NODE_WHILE:
+  case TOAD_NODE_FOR:
+  case TOAD_NODE_DO_WHILE:
+  case TOAD_NODE_FOR_IN:
+  case TOAD_NODE_SWITCH:
+  case TOAD_NODE_BINARY_OP:
+    return ts_mir_runtime_control_value(node, env, out);
+  case TOAD_NODE_FUNCTION_CALL:
+    return ts_mir_runtime_function_value(node, env, out);
+  default:
+    return ts_mir_runtime_complex_value(node, env, out);
+  }
+}
+
 static toad_value_t *ts_mir_runtime_call_value_args(toad_node_t *call_node, toad_env_t *env,
                                                       size_t *out_count) {
   size_t cap = 0;
@@ -2178,7 +2279,8 @@ static toad_value_t *ts_mir_runtime_call_value_args(toad_node_t *call_node, toad
       ts_mir_runtime_value_args_free(vals, actual);
       return NULL;
     }
-    if (!ts_mir_runtime_value_arg(arg, env, &vals[actual])) {
+    if (!ts_worker_named_target(env, call_node, arg, i, &vals[actual]) &&
+        !ts_mir_runtime_value_arg(arg, env, &vals[actual])) {
       if (!env->aborted && env->error_msg[0] == '\0') ts_mir_value_arg_error(env, arg);
       ts_mir_runtime_value_args_free(vals, actual);
       return NULL;
@@ -2350,21 +2452,10 @@ int toad_script_mir_exec_script_body(toad_func_t *func, toad_env_t *local_env,
   return 1;
 }
 
-static int ts_mir_string_equals(toad_value_t value, const char *text) {
-  size_t len = text ? strlen(text) : 0;
-  return value.type == TOAD_VAL_STRING && value.data.string.data &&
-         value.data.string.len == len && memcmp(value.data.string.data, text, len) == 0;
-}
-
-static toad_value_t ts_mir_await_result(toad_value_t value) {
-  if (toad_value_is_object_like(&value) && toad_map_has(&value, "status") &&
-      toad_map_has(&value, "value")) {
-    toad_value_t status = toad_map_get(&value, "status");
-    if (ts_mir_string_equals(status, "suspended") || ts_mir_string_equals(status, "dead")) {
-      return toad_map_get(&value, "value");
-    }
-  }
-  return toad_value_borrow(value);
+toad_value_t ts_script_await_value(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_t value) {
+  if (ts_async_is_handle(value)) return ts_async_await(ctx, env, value);
+  if (ts_worker_is_handle(value)) return ts_worker_join_value(ctx, env, value);
+  return toad_value_retain(value);
 }
 
 static int ts_mir_eval_await_arg(toad_node_t *node, toad_env_t *env, toad_value_t *out) {
@@ -2399,9 +2490,10 @@ double ts_mir_await_value(void *ctx_ptr, void *arg_node_ptr) {
     return 0.0;
   }
 
-  awaited = ts_mir_await_result(value);
+  awaited = ts_script_await_value(ctx, &ctx->env, value);
   if (ctx->env.flow != toad_FLOW_NORMAL || ctx->env.aborted) ts_mir_promote_env_error(ctx);
   result = ts_mir_numeric_value(awaited);
+  toad_value_destroy(&awaited);
   cmeta_data_value_destroy(toad_value_cmeta_data(), &value);
   return result;
 }
@@ -2421,9 +2513,11 @@ double ts_mir_await_assign(void *ctx_ptr, const char *target_name, void *arg_nod
     return 0.0;
   }
 
-  awaited = ts_mir_await_result(value);
+  awaited = ts_script_await_value(ctx, &ctx->env, value);
   result = ts_mir_numeric_value(awaited);
-  toad_env_set(&ctx->env, target_name, awaited);
+  if (ctx->env.flow == toad_FLOW_NORMAL && !ctx->env.aborted)
+    toad_env_set(&ctx->env, target_name, awaited);
+  toad_value_destroy(&awaited);
   cmeta_data_value_destroy(toad_value_cmeta_data(), &value);
   if (ctx->env.flow != toad_FLOW_NORMAL || ctx->env.aborted) ts_mir_promote_env_error(ctx);
   return result;
@@ -2436,25 +2530,11 @@ double ts_mir_function_expr_assign(void *ctx_ptr, const char *target_name, void 
 
   if (!ctx || !target_name || !node || node->type != TOAD_NODE_FUNCTION_EXPRESSION) return 0.0;
 
-  value.type = TOAD_VAL_FUNCTION;
-  value.data.function.arg_params = node->data.func_def.arg_params;
-  value.data.function.arg_count = node->data.func_def.arg_count;
-  value.data.function.body = node->data.func_def.body;
-  {
-    /* Capture only the free variables of the closure body. */
-    char **free_vars =
-        toad_collect_closure_free_vars(node->data.func_def.body, node->data.func_def.arg_params,
-                                         node->data.func_def.arg_count, &ctx->env.arena);
-    size_t fv_count = 0;
-    while (free_vars && free_vars[fv_count])
-      fv_count++;
-    value.data.function.closure_env =
-        free_vars ? toad_env_snapshot_names(&ctx->env, (const char *const *)free_vars, fv_count)
-                  : toad_env_snapshot(&ctx->env);
+  if (!ts_mir_runtime_leaf_value(node, &ctx->env, &value)) {
+    ts_mir_value_arg_error(&ctx->env, node);
+    ts_mir_promote_env_error(ctx);
+    return 0.0;
   }
-  value.data.function.owner_class = NULL;
-  value.data.function.is_static_method = 0;
-  value.data.function.access_level = TOAD_ACCESS_PUBLIC;
   toad_env_set(&ctx->env, target_name, value);
   return 0.0;
 }

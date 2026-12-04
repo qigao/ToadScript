@@ -102,7 +102,7 @@ spec("Toad Benchmark") {
       before_each() {
         ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
         check_not_null(ctx);
-        toad_script_run(ctx, "func add(a, b) { return a + b; }");
+        toad_script_run(ctx, "function add(a, b) { return a + b; }");
       }
 
       after_each() {
@@ -333,7 +333,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 100000000;
-        toad_script_run(ctx, "func square(x) { return x * x; }");
+        toad_script_run(ctx, "function square(x) { return x * x; }");
         bench_reset_runtime(ctx);
         toad_script_compile_mir(ctx, script);
       }
@@ -666,8 +666,8 @@ spec("Toad Benchmark") {
     describe("Simple Closure Fixture") {
       toad_script_ctx_t *ctx = NULL;
       const char *setup =
-          "func makeAdder(x) {"
-          "  return func(y) { return x + y; };"
+          "function makeAdder(x) {"
+          "  return function(y) { return x + y; };"
           "}"
           "add5 = makeAdder(5);";
       const char *test_script = "result = add5(10);";
@@ -702,8 +702,8 @@ spec("Toad Benchmark") {
     describe("Multiple Captures Fixture") {
       toad_script_ctx_t *ctx = NULL;
       const char *setup =
-          "func makeCalc(a, b) {"
-          "  return func(x) { return a * x + b; };"
+          "function makeCalc(a, b) {"
+          "  return function(x) { return a * x + b; };"
           "}"
           "calc = makeCalc(2, 3);";
       const char *test_script = "result = calc(5);";
@@ -738,8 +738,8 @@ spec("Toad Benchmark") {
     describe("Closure in Loop Fixture") {
       toad_script_ctx_t *ctx = NULL;
       const char *setup =
-          "func makeMultiplier(factor) {"
-          "  return func(n) { return factor * n; };"
+          "function makeMultiplier(factor) {"
+          "  return function(n) { return factor * n; };"
           "}"
           "times3 = makeMultiplier(3);";
       const char *test_script =
@@ -778,8 +778,8 @@ spec("Toad Benchmark") {
     describe("Complex Closure Fixture") {
       toad_script_ctx_t *ctx = NULL;
       const char *setup =
-          "func makeFormula(a, b, c) {"
-          "  return func(x) { return a * x * x + b * x + c; };"
+          "function makeFormula(a, b, c) {"
+          "  return function(x) { return a * x * x + b * x + c; };"
           "}"
           "quadratic = makeFormula(1, -5, 6);";
       const char *test_script =
@@ -818,8 +818,8 @@ spec("Toad Benchmark") {
     describe("No Capture Fixture") {
       toad_script_ctx_t *ctx = NULL;
       const char *setup =
-          "func makeConst(c) {"
-          "  return func() { return 42; };"
+          "function makeConst(c) {"
+          "  return function() { return 42; };"
           "}"
           "getC = makeConst(999);";
       const char *test_script =

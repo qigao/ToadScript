@@ -104,7 +104,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func value(){return 42;};export(\"value\");",
+                             "function value(){return 42;};export(\"value\");",
                              &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_INTERPRETER, result,
@@ -135,7 +135,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func value(){return 1;};export(\"value\");",
+                             "function value(){return 1;};export(\"value\");",
                              &module),
                 TOAD_SCRIPT_STATUS_OK);
     toad_script_instance_options_init(&options);
@@ -173,7 +173,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(second_ctx, &second_result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(first_ctx, first_result,
-                             "func value(){return 1;};export(\"value\");",
+                             "function value(){return 1;};export(\"value\");",
                              &module),
                 TOAD_SCRIPT_STATUS_OK);
     toad_script_instance_options_init(&options);
@@ -190,7 +190,7 @@ spec("Toad mode-fixed Host instances") {
 
   it("keeps initializer state isolated between instances in both modes") {
     static const char source[] =
-        "counter=1;func next(){counter=counter+1;return counter;};"
+        "counter=1;function next(){counter=counter+1;return counter;};"
         "export(\"next\");";
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
     toad_script_result_t *result = NULL;
@@ -243,7 +243,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func value(){return 42;};export(\"value\");",
+                             "function value(){return 42;};export(\"value\");",
                              &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_JIT, result, &instance),
@@ -286,7 +286,7 @@ spec("Toad mode-fixed Host instances") {
       check_equal(compile_text(
                       ctx, result,
                       "destroy_module_on_init();"
-                      "func value(){return 42;};export(\"value\");",
+                      "function value(){return 42;};export(\"value\");",
                       &module),
                   TOAD_SCRIPT_STATUS_OK);
       probe.module = module;
@@ -331,7 +331,7 @@ spec("Toad mode-fixed Host instances") {
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(
                     ctx, result,
-                    "func invoke(){return destroy_probe();};export(\"invoke\");",
+                    "function invoke(){return destroy_probe();};export(\"invoke\");",
                     &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_INTERPRETER, result,
@@ -361,7 +361,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func value(){return 1;};export(\"value\");",
+                             "function value(){return 1;};export(\"value\");",
                              &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_INTERPRETER, result,
@@ -389,7 +389,7 @@ spec("Toad mode-fixed Host instances") {
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(
                     ctx, result,
-                    "func add(a,b){return a+b;};export(\"add\");", &module),
+                    "function add(a,b){return a+b;};export(\"add\");", &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_INTERPRETER, result,
                                 &first),
@@ -449,7 +449,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func f(){return 1;};export(\"f\");", &module),
+                             "function f(){return 1;};export(\"f\");", &module),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_JIT, result, &first),
                 TOAD_SCRIPT_STATUS_OK);
@@ -476,7 +476,7 @@ spec("Toad mode-fixed Host instances") {
     check_equal(toad_script_result_create(ctx, &result),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func f(){return 1;};export(\"f\");", &module),
+                             "function f(){return 1;};export(\"f\");", &module),
                 TOAD_SCRIPT_STATUS_OK);
     ctx->next_instance_generation = UINT32_MAX;
     check_equal(create_instance(module, TOAD_SCRIPT_EXEC_INTERPRETER, result,

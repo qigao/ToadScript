@@ -1548,29 +1548,10 @@ static toad_value_t fn_is_instance(size_t argc, toad_value_t *args,
     return toad_val_num(argc > 0 && args[0].type == TOAD_VAL_INSTANCE ? 1.0 : 0.0);
 }
 
-static int toad_string_equals(toad_value_t value, const char *text) {
-    size_t len = text ? strlen(text) : 0;
-    return value.type == TOAD_VAL_STRING &&
-           value.data.string.len == len &&
-           value.data.string.data &&
-           memcmp(value.data.string.data, text, len) == 0;
-}
-
 static toad_value_t fn_await(size_t argc, toad_value_t *args,
                                 toad_env_t *env, mem_pool_t *arena) {
     (void)env; (void)arena;
-    if (argc < 1) return toad_val_num(0);
-
-    if (toad_value_is_object_like(&args[0]) && toad_map_has(&args[0], "status") &&
-        toad_map_has(&args[0], "value")) {
-        toad_value_t status = toad_map_get(&args[0], "status");
-        if (toad_string_equals(status, "suspended") ||
-            toad_string_equals(status, "dead")) {
-            return toad_map_get(&args[0], "value");
-        }
-    }
-
-    return args[0];
+    return argc == 1 ? args[0] : toad_val_num(0);
 }
 
 /* =========================================================================

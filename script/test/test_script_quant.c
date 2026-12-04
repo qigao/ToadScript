@@ -281,10 +281,10 @@ spec("toad_script_quant") {
     }
   }
 
-  describe("Function Syntax (func)") {
-    it("should allow defining and calling func in script") {
+  describe("Function Syntax") {
+    it("defines and calls a named function") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func double_val(x) { "
+      const char *script = "function double_val(x) { "
                            "  return x * 2; "
                            "}"
                            "res = double_val(21);";
@@ -294,9 +294,9 @@ spec("toad_script_quant") {
       toad_script_free(ctx);
     }
 
-    it("should support recursion with func") {
+    it("supports recursive functions") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func factorial(n) { "
+      const char *script = "function factorial(n) { "
                            "  if (n <= 1) { return 1; } "
                            "  else { return n * factorial(n - 1); } "
                            "};"
@@ -304,6 +304,59 @@ spec("toad_script_quant") {
 
       check((toad_script_run(ctx, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "res")) - (double)(120.0)) <= (double)(0.001));
+      toad_script_free(ctx);
+    }
+
+    it("should enforce recursion limits on MIR function calls") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script = "function descend(n) { "
+                           "  if (n <= 0) { return 0; } "
+                           "  return descend(n - 1) + 1; "
+                           "};"
+                           "res = descend(100000);";
+      check_not_null(ctx);
+      if (!ctx) return;
+      ctx->env.max_recursion = 32;
+      check(toad_script_run(ctx, script) != 0);
+      check(ctx->env.aborted != 0);
+      check(toad_script_get_error_code(ctx) != TOAD_SCRIPT_ERROR_NONE);
+      toad_script_free(ctx);
+    }
+
+    it("should enforce recursion limits through specialized HOF calls") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script = "function apply(f, n) { return f(n); };"
+                           "function descend(n) { "
+                           "  if (n <= 0) { return 0; } "
+                           "  return descend(n - 1) + 1; "
+                           "};"
+                           "res = apply(descend, 100000);";
+      check_not_null(ctx);
+      if (!ctx) return;
+      ctx->env.max_recursion = 32;
+      check(toad_script_run(ctx, script) != 0);
+      check(ctx->env.aborted != 0);
+      check(toad_script_get_error_code(ctx) != TOAD_SCRIPT_ERROR_NONE);
+      toad_script_free(ctx);
+    }
+
+    it("should enforce recursion limits through mutually recursive MIR calls") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script = "function even(n) { "
+                           "  if (n <= 0) { return 0; } "
+                           "  return odd(n - 1); "
+                           "};"
+                           "function odd(n) { "
+                           "  if (n <= 0) { return 1; } "
+                           "  return even(n - 1); "
+                           "};"
+                           "res = even(100000);";
+      check_not_null(ctx);
+      if (!ctx) return;
+      ctx->env.max_recursion = 32;
+      check(toad_script_run(ctx, script) != 0);
+      check(ctx->env.aborted != 0);
+      check(toad_script_get_error_code(ctx) != TOAD_SCRIPT_ERROR_NONE);
       toad_script_free(ctx);
     }
   }
@@ -315,7 +368,7 @@ spec("toad_script_quant") {
       // Write it using native file_write (or just setup beforehand? native is easier if we have
       // ctx) But we can use toad_script_run to write it!
       toad_script_run(ctx, "write_file(\"utils.toad\", "
-                            "\"var MODULE_VERSION = 2.0; func square(x) { return x * x; };\");");
+                            "\"var MODULE_VERSION = 2.0; function square(x) { return x * x; };\");");
 
       // Main script
       const char *script = "import(\"utils.toad\"); "
@@ -333,7 +386,7 @@ spec("toad_script_quant") {
 
     it("should resolve nested relative script imports from run_file") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *util_src = "func helper(x) { return x + 1; };";
+      const char *util_src = "function helper(x) { return x + 1; };";
       const char *child_src = "import(\"./utils.toad\");";
       const char *main_src = "import(\"sub/child.toad\"); res = helper(7);";
       char root_dir[SALTS_FS_MAX_PATH];
@@ -393,7 +446,7 @@ spec("toad_script_quant") {
     it("should return explicit script exports as a module map") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *module_src = "load_count = load_count + 1; "
-                               "func add1(x) { return x + 1; }; "
+                               "function add1(x) { return x + 1; }; "
                                "export(\"add1\"); "
                                "export(\"answer\", 41); "
                                "export(\"load_count\");";
@@ -425,7 +478,7 @@ spec("toad_script_quant") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *module_src = "shared = 99; "
                                "secret = 5; "
-                               "func add_secret(x) { return x + secret; }; "
+                               "function add_secret(x) { return x + secret; }; "
                                "export(\"add_secret\"); "
                                "export(\"shared\");";
       char module_path[SALTS_FS_MAX_PATH];

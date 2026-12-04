@@ -252,6 +252,12 @@ static int ts_node_mentions_this_field(toad_node_t *node, const char *member_nam
   case TOAD_NODE_FLOW:
     return ts_node_mentions_this_field(node->data.flow.value, member_name);
 
+  case TOAD_NODE_TEMPLATE_STRING:
+    for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+      if (ts_node_mentions_this_field(node->data.template_string.parts[i], member_name)) return 1;
+    }
+    return 0;
+
   case TOAD_NODE_IF:
     return ts_node_mentions_this_field(node->data.if_stmt.condition, member_name) ||
            ts_node_mentions_this_field(node->data.if_stmt.if_branch, member_name) ||

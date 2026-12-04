@@ -8,6 +8,7 @@
 #include "internal.h"
 #include "timer.h"
 #include "task.h"
+#include "worker_mod.h"
 #include "host/internal.h"
 #include <mir-gen.h>
 #include <mir.h>
@@ -151,7 +152,7 @@ static void ts_pop_script_dir(toad_script_ctx_t *ctx, char *prev_dir) {
   ctx->current_script_dir = prev_dir;
 }
 
-static int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
+int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
                                   size_t resolved_size) {
   if (!ctx || !name || !resolved || resolved_size == 0) return -1;
 
@@ -204,6 +205,7 @@ static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
 
   ts_task_scheduler_destroy(ctx);
   ts_timer_scheduler_destroy(ctx);
+  ts_worker_pool_destroy(ctx->worker_pool);
   if (ctx->executor) {
     (void)coro_executor_destroy(ctx->executor);
     ctx->executor = NULL;
@@ -300,9 +302,18 @@ void toad_script_free(toad_script_ctx_t *ctx) {
   ts_timer_scheduler_shutdown(ctx);
   ts_task_scheduler_shutdown(ctx);
   if (ctx->executor) {
+    ts_env_lock(ctx);
+    ts_worker_pool_shutdown(ctx->worker_pool);
+    ts_env_unlock(ctx);
+  }
+  if (ctx->executor) {
     (void)coro_executor_shutdown(ctx->executor);
     (void)coro_executor_wait(ctx->executor);
   }
+  /* Task waiters have detached. Join Worker threads before releasing the
+   * context, even when a Host module or result still retains it. */
+  ts_worker_pool_destroy(ctx->worker_pool);
+  ctx->worker_pool = NULL;
   ts_context_release(ctx);
 }
 
@@ -1206,9 +1217,9 @@ static void ts_print_value(const toad_value_t *val, int repl_mode) {
   }
 }
 
-toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
+static toad_script_ctx_t *ts_script_init_context(
     toad_script_init_flags_t flags, toad_script_plugin_authorizer_fn authorizer,
-    void *user_data) {
+    void *user_data, int enable_scheduler) {
   toad_script_ctx_t *ctx = (toad_script_ctx_t *)calloc(1, sizeof(toad_script_ctx_t));
   if (!ctx) return NULL;
 
@@ -1236,33 +1247,29 @@ toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
   ctx->env.max_external_value_bytes = ctx->memory_policy.max_external_value_bytes;
   mem_init(&ctx->scratch_arena, 4096);
 
-  {
+  if (enable_scheduler) {
     coro_executor_config_t executor_config = CORO_EXECUTOR_CONFIG_DEFAULT;
     executor_config.worker_count = 1;
     executor_config.queue_capacity_per_worker = 256;
     executor_config.coroutine_pool.max_capacity = 128;
     ctx->executor = coro_executor_create(&executor_config);
     ctx->executor_queue_capacity = executor_config.queue_capacity_per_worker;
-  }
-  if (!ctx->executor) {
-    toad_script_free(ctx);
-    return NULL;
-  }
-
-  if (ts_timer_scheduler_init(ctx, TS_TIMER_DEFAULT_CAPACITY) != 0) {
-    toad_script_free(ctx);
-    return NULL;
-  }
-  if (ts_task_scheduler_init(ctx, TS_TASK_DEFAULT_CAPACITY) != 0) {
-    toad_script_free(ctx);
-    return NULL;
+    if (!ctx->executor ||
+        ts_timer_scheduler_init(ctx, TS_TIMER_DEFAULT_CAPACITY) != 0 ||
+        ts_task_scheduler_init(ctx, TS_TASK_DEFAULT_CAPACITY) != 0) {
+      toad_script_free(ctx);
+      return NULL;
+    }
   }
 
   toad_env_register_func(&ctx->env, "import", ts_import, ctx);
   toad_env_register_func(&ctx->env, "import_module", ts_import_module, ctx);
   toad_env_register_func(&ctx->env, "export", ts_export, ctx);
-  ts_timer_register_functions(ctx);
-  ts_task_register_functions(ctx);
+  if (enable_scheduler) {
+    ts_timer_register_functions(ctx);
+    ts_task_register_functions(ctx);
+    ts_worker_register_functions(ctx);
+  }
 
   if (flags == TOAD_SCRIPT_INIT_DEFAULT) {
     toad_env_register_func(&ctx->env, "print", ts_print, ctx);
@@ -1279,6 +1286,16 @@ toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
   }
 
   return ctx;
+}
+
+toad_script_ctx_t *ts_script_init_worker(void) {
+  return ts_script_init_context(TOAD_SCRIPT_INIT_BARE, NULL, NULL, 0);
+}
+
+toad_script_ctx_t *toad_script_init_with_plugin_authorizer(
+    toad_script_init_flags_t flags, toad_script_plugin_authorizer_fn authorizer,
+    void *user_data) {
+  return ts_script_init_context(flags, authorizer, user_data, 1);
 }
 
 toad_script_ctx_t *toad_script_init(toad_script_init_flags_t flags) {
@@ -1315,6 +1332,10 @@ int toad_script_run(toad_script_ctx_t *ctx, const char *script) {
   if (!ctx) return -1;
   if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   ts_env_lock(ctx);
+  if (ctx->waiting_for_async) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
   if (ctx->memory_exhausted) {
     set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
               "memory policy: context is exhausted and must be recreated");
@@ -1343,6 +1364,10 @@ int toad_run(toad_script_ctx_t *ctx, const char *script) {
   if (!ctx) return -1;
   if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   ts_env_lock(ctx);
+  if (ctx->waiting_for_async) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
   if (ctx->memory_exhausted) {
     set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
               "memory policy: context is exhausted and must be recreated");

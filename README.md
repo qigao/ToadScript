@@ -76,7 +76,7 @@ it. Other SDKs and host generators use versioned destinations and receipts;
 existing installations with different provenance fail instead of being replaced.
 The restore tool records the resolved `SALTS_BASE_ROOT`, `CMETA_ROOT`,
 `SALTS_UTILS_ROOT`, `SALTSCORE_ROOT`, `CHTTP_ROOT`,
-`VCPKG_INSTALLED_DIR`, `TURBOSCRIPT_RE2C_ROOT` and `LEMON_ROOT`.
+`VCPKG_INSTALLED_DIR` and `TURBOSCRIPT_RE2C_ROOT`.
 
 Third-party dependencies use the selected preinstalled vcpkg-cache triplet,
 including MIR. Slate resolves these dependencies from the restored prefix and

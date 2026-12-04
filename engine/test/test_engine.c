@@ -5,7 +5,6 @@
  */
 
 #include <toad/engine.h>
-#include "../parser/lexer.h"
 #include <toad/module.h>
 #include "tinytest.h"
 #include <math.h>
@@ -13,48 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-void toadParse(void *yyp, int yymajor, toad_token_t yyminor, toad_parse_ctx_t *ctx);
-void *toadParseAlloc(void *(*mallocProc)(size_t));
-void toadParseFree(void *p, void (*freeProc)(void *));
 const toad_module_t *toad_module_string(void);
 
-static toad_node_t *parse_with_recovery_state(const char *input, mem_pool_t *arena,
-                                                toad_parse_ctx_t *ctx_out) {
-    toad_lexer_t lexer;
-    toad_parse_ctx_t ctx;
-    toad_token_t token;
-    void *parser;
-    int ret;
-
-    memset(&ctx, 0, sizeof(ctx));
-    memset(&token, 0, sizeof(token));
-    ctx.arena = arena;
-
-    parser = toadParseAlloc(malloc);
-    if (!parser) return NULL;
-
-    toad_lexer_init(&lexer, input, strlen(input));
-    while ((ret = toad_lexer_next(&lexer, &token)) > 0) {
-        toadParse(parser, ret, token, &ctx);
-        if (ctx.fatal_error) break;
-    }
-
-    if (ret < 0) {
-        ctx.error = 1;
-        ctx.fatal_error = 1;
-        if (ctx.error_msg[0] == '\0') {
-            snprintf(ctx.error_msg, sizeof(ctx.error_msg), "Lexer error at line %d", lexer.line);
-        }
-    } else if (!ctx.fatal_error) {
-        toad_token_t end_token;
-        memset(&end_token, 0, sizeof(end_token));
-        toadParse(parser, 0, end_token, &ctx);
-    }
-
-    toadParseFree(parser, free);
-    if (ctx_out) *ctx_out = ctx;
-    return ctx.root;
-}
 /* Helper to convert toad_value_t to double (handles INTEGER and NUMBER) */
 static double value_to_double(toad_value_t val) {
     if (val.type == TOAD_VAL_INTEGER) return (double)val.data.integer;
@@ -124,6 +83,31 @@ suite("toad_grammar") {
             root = toad_parse(input, 0);
             check(fabs((double)(value_to_double(toad_eval(root, NULL))) - (double)(1.0)) <= (double)(0.0001));
             toad_free(root);
+        }
+
+        it("should short-circuit nullish coalescing and preserve non-null values") {
+            toad_env_t env;
+            toad_node_t *root;
+            toad_value_t result;
+
+            toad_env_init(&env);
+            root = toad_parse("hits = 0; result = 10 ?? (hits = 1); zero = 0 ?? 42; result", 0);
+            check_not_null(root);
+            result = toad_eval(root, &env);
+            check((result.type) == (TOAD_VAL_INTEGER));
+            check((result.data.integer) == (INT64_C(10)));
+            check((toad_env_get(&env, "hits").data.integer) == (INT64_C(0)));
+            check((toad_env_get(&env, "zero").data.integer) == (INT64_C(0)));
+            toad_free(root);
+            toad_env_free(&env);
+
+            toad_env_init(&env);
+            root = toad_parse("result = null ?? 42; result", 0);
+            check_not_null(root);
+            result = toad_eval(root, &env);
+            check((value_to_double(result)) == (42.0));
+            toad_free(root);
+            toad_env_free(&env);
         }
     }
 
@@ -422,7 +406,7 @@ suite("toad_grammar") {
         it("should support script-defined functions (long form)") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func fact(n) { if (n <= 1) return 1; return n * fact(n-1); }; fact(5)";
+            const char *input = "function fact(n) { if (n <= 1) return 1; return n * fact(n-1); }; fact(5)";
             toad_node_t *root = toad_parse(input, 0);
             check(fabs((double)(value_to_double(toad_eval(root, &env))) - (double)(120.0)) <= (double)(0.0001));
             toad_free(root);
@@ -483,10 +467,10 @@ suite("toad_grammar") {
             toad_env_free(&env);
         }
 
-        it("should support struct literals (alias for map)") {
+        it("should keep map literals as the canonical keyed container") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "s = struct{x: 10, y: 20, z: 30}; s.x + s.y + s.z";
+            const char *input = "s = map{x: 10, y: 20, z: 30}; s.x + s.y + s.z";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             check(fabs((double)(value_to_double(toad_eval(root, &env))) - (double)(60.0)) <= (double)(0.0001));
@@ -801,7 +785,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func apply(f, x) { return f(x); };"
+                "function apply(f, x) { return f(x); };"
                 "apply(x => x * 3, 7)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -824,7 +808,7 @@ suite("toad_grammar") {
         it("should support regular functions with multiple parameters") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func add2(x, y) { return x + y; }; add2(10, 20)";
+            const char *input = "function add2(x, y) { return x + y; }; add2(10, 20)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             check(fabs((double)(value_to_double(toad_eval(root, &env))) - (double)(30.0)) <= (double)(0.0001));
@@ -1115,7 +1099,7 @@ suite("toad_grammar") {
         it("should support function parameter destructuring (array)") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func add([a, b]) { a + b }; add([10, 20])";
+            const char *input = "function add([a, b]) { a + b }; add([10, 20])";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -1127,7 +1111,7 @@ suite("toad_grammar") {
         it("should support function parameter destructuring (map)") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func get_val(map{x, y}) { x * y }; get_val(map{x: 5, y: 6, z: 7})";
+            const char *input = "function get_val(map{x, y}) { x * y }; get_val(map{x: 5, y: 6, z: 7})";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -1139,7 +1123,7 @@ suite("toad_grammar") {
         it("should support mixed function parameters with destructuring") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func sum_all(prefix, [a, b], map{suffix: s}) { prefix + a + b + s }; sum_all(100, [1, 2], map{suffix: 10})";
+            const char *input = "function sum_all(prefix, [a, b], map{suffix: s}) { prefix + a + b + s }; sum_all(100, [1, 2], map{suffix: 10})";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -1175,7 +1159,7 @@ suite("toad_grammar") {
         it("should support rest parameters (standard function)") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func sum(...args) { var s = 0; for(v in args) { s += v }; s }; sum(1, 2, 3, 4)";
+            const char *input = "function sum(...args) { var s = 0; for(v in args) { s += v }; s }; sum(1, 2, 3, 4)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -1187,7 +1171,7 @@ suite("toad_grammar") {
         it("should support rest parameters with standard parameters") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func multiply(m, ...args) { var s = 0; for(v in args) { s += v }; s * m }; multiply(10, 1, 2, 3)";
+            const char *input = "function multiply(m, ...args) { var s = 0; for(v in args) { s += v }; s * m }; multiply(10, 1, 2, 3)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -1212,7 +1196,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func inspect(...args) { "
+                "function inspect(...args) { "
                 "  is_list(args) * 1000 + (args[0] == \"x\") * 100 + args[1].code * 10 + args.length() "
                 "}; "
                 "inspect(\"x\", map{code: 4})";
@@ -1228,7 +1212,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func inspect(a, b, c) { (a == \"x\") * 100 + b.code * 10 + c }; "
+                "function inspect(a, b, c) { (a == \"x\") * 100 + b.code * 10 + c }; "
                 "args = list(\"x\", map{code: 4}, 2); "
                 "inspect(...args)";
             toad_node_t *root = toad_parse(input, 0);
@@ -1825,33 +1809,21 @@ suite("toad_grammar") {
             mem_destroy(&arena);
         }
 
-        it("should recover from a broken block at the closing brace") {
+        it("rejects a malformed block at the first syntax error") {
             mem_pool_t arena;
-            toad_parse_ctx_t parse_ctx;
-            toad_node_t *root;
+            int error = 0;
+            char message[256];
             const char *input =
                 "head = 1;\n"
                 "if (flag) { broken + }\n"
                 "tail = 4;\n";
 
-            mem_init(&arena, 1024);
-            memset(&parse_ctx, 0, sizeof(parse_ctx));
-
-            root = parse_with_recovery_state(input, &arena, &parse_ctx);
-
-            check_not_null(root);
-            check((parse_ctx.error) == (1));
-            check((parse_ctx.fatal_error) == (0));
-            check((root->type) == (TOAD_NODE_BLOCK));
-            check((root->data.block.count) == (3));
-            check((root->data.block.statements[1]->type) == (TOAD_NODE_IF));
-            check((root->data.block.statements[1]->data.if_stmt.if_branch->type) == (TOAD_NODE_BLOCK));
-            check((root->data.block.statements[1]->data.if_stmt.if_branch->data.block.count) == (0));
-            check((root->data.block.statements[2]->type) == (TOAD_NODE_ASSIGNMENT));
-            check((strcmp(root->data.block.statements[2]->data.assignment.name, "tail")) == (0));
-            check((strncmp(parse_ctx.error_msg,
-                                 "Syntax error at line 2, col 22 near '}'", 39)) == (0));
-
+            check((mem_init(&arena, 1024)) == (0));
+            check_null(toad_parse_ext(input, strlen(input), &arena, &error,
+                                      message, sizeof(message)));
+            check((error) == (1));
+            check_not_null(strstr(message, "line 2, col 22"));
+            check_not_null(strstr(message, "expected an expression"));
             mem_destroy(&arena);
         }
     }
@@ -1994,7 +1966,7 @@ suite("toad_grammar") {
         it("should preserve throws from return expressions") {
             toad_env_t env;
             toad_env_init(&env);
-            const char *input = "func f() { return no_such_fn(1) }; try { f() } catch (e) { e }";
+            const char *input = "function f() { return no_such_fn(1) }; try { f() } catch (e) { e }";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             toad_value_t res = toad_eval(root, &env);
@@ -2063,7 +2035,7 @@ suite("toad_grammar") {
             /* abs is a standard math function;
                define a simple function for testing */
             const char *input =
-                "func double(x) { return x * 2 };"
+                "function double(x) { return x * 2 };"
                 "5 |> double()";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2076,8 +2048,8 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func add1(x) { return x + 1 };"
-                "func mul2(x) { return x * 2 };"
+                "function add1(x) { return x + 1 };"
+                "function mul2(x) { return x * 2 };"
                 "3 |> add1() |> mul2()";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2093,7 +2065,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func greet(name = \"world\") { return name };"
+                "function greet(name = \"world\") { return name };"
                 "greet()";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2108,7 +2080,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func add(x, y = 10) { return x + y };"
+                "function add(x, y = 10) { return x + y };"
                 "add(5, 20)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2121,7 +2093,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func add(x, y = 10) { return x + y };"
+                "function add(x, y = 10) { return x + y };"
                 "add(5)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2137,7 +2109,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "f = func(x) { return x * 2; };"
+                "f = function(x) { return x * 2; };"
                 "f(10)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
@@ -2150,8 +2122,8 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "func make_adder(x) {"
-                "    return func(y) { return x + y; };"
+                "function make_adder(x) {"
+                "    return function(y) { return x + y; };"
                 "}"
                 "add5 = make_adder(5);"
                 "add5(10)";
@@ -2166,7 +2138,7 @@ suite("toad_grammar") {
             toad_env_t env;
             toad_env_init(&env);
             const char *input =
-                "f = func() {};"
+                "f = function() {};"
                 "is_function(f)";
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);

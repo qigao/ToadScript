@@ -78,4 +78,16 @@ suite("Toad Executor timers") {
     }
     toad_script_free(ctx);
   }
+
+  it("rejects a double value at the uint64 exclusive limit") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_not_equal(toad_script_run(
+                        ctx,
+                        "timer.after(18446744073709551616.0, () => 1);"),
+                    0);
+    check_equal(toad_script_timer_active_count(ctx), (size_t)0);
+    toad_script_free(ctx);
+  }
 }

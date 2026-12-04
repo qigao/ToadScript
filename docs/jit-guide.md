@@ -183,7 +183,7 @@ z = sqrt(144);
 w = abs(-42);
 
 // 用户定义函数
-func double(x) {
+function double(x) {
     return x * 2;
 }
 result = double(21);  // 42
@@ -243,9 +243,9 @@ msg = `Value: ${x}`;
 
 #### 2. 闭包与捕获变量
 ```javascript
-func makeCounter() {
+function makeCounter() {
     var count = 0;
-    return func() {
+    return function() {
         count += 1;
         return count;
     };
@@ -255,14 +255,14 @@ counter = makeCounter();
 
 #### 3. 高阶函数
 ```javascript
-func map(arr, fn) {
+function map(arr, fn) {
     result = [];
     for (x in arr) {
         result.push(fn(x));
     }
     return result;
 }
-doubled = map([1, 2, 3], func(x) { return x * 2; });
+doubled = map([1, 2, 3], function(x) { return x * 2; });
 ```
 
 ---
@@ -307,13 +307,13 @@ if (ret != 0) {
 2. **把闭包移出热循环**
    ```javascript
    // 好：热循环里只做数值调用
-   func process(x, state) {
+   function process(x, state) {
        return x * state;
    }
 
    // 可用但通常通过 helper 路径：闭包捕获
-   func makeProcessor(state) {
-       return func(x) { return x * state; };
+   function makeProcessor(state) {
+       return function(x) { return x * state; };
    }
    ```
 

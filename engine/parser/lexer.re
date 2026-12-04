@@ -71,11 +71,11 @@ static int regex_can_start_after(int token_type) {
         case toad_TOKEN_THROW:
         case toad_TOKEN_CASE:
         case toad_TOKEN_ELSE:
-        case toad_TOKEN_ELIF:
         case toad_TOKEN_DO:
         case toad_TOKEN_IN:
         case toad_TOKEN_AWAIT:
         case toad_TOKEN_QUESTION:
+        case toad_TOKEN_NULLISH:
         case toad_TOKEN_ARROW:
         case toad_TOKEN_PLUS:
         case toad_TOKEN_MINUS:
@@ -215,6 +215,7 @@ lex_start:
         ".." { RET(toad_TOKEN_DOTDOT); }
         "."  { RET(toad_TOKEN_DOT); }
         "?." { RET(toad_TOKEN_QUESTION_DOT); }
+        "??" { RET(toad_TOKEN_NULLISH); }
         "?"  { RET(toad_TOKEN_QUESTION); }
 
         // Comparison
@@ -222,7 +223,13 @@ lex_start:
         "=>" { RET(toad_TOKEN_ARROW); }
         "="  { RET(toad_TOKEN_EQUAL); }
         "!=" { RET(toad_TOKEN_NE); }
-        "<>" { RET(toad_TOKEN_NE); }
+        "<>" {
+            snprintf(lexer->error, sizeof(lexer->error),
+                     "Removed operator '<>' at line %d, col %d; use '!='",
+                     token->line, token->column);
+            lexer->cursor = YYCURSOR;
+            return -1;
+        }
         "<"  { RET(toad_TOKEN_LT); }
         "<=" { RET(toad_TOKEN_LE); }
         ">"  { RET(toad_TOKEN_GT); }
@@ -246,7 +253,13 @@ lex_start:
 
         // Control Flow
         "if"       { RET(toad_TOKEN_IF); }
-        "elif"     { RET(toad_TOKEN_ELIF); }
+        "elif"     {
+            snprintf(lexer->error, sizeof(lexer->error),
+                     "Removed keyword 'elif' at line %d, col %d; use 'else if'",
+                     token->line, token->column);
+            lexer->cursor = YYCURSOR;
+            return -1;
+        }
         "else"     { RET(toad_TOKEN_ELSE); }
         "while"    { RET(toad_TOKEN_WHILE); }
         "do"       { RET(toad_TOKEN_DO); }
@@ -279,14 +292,24 @@ lex_start:
         "await"       { RET(toad_TOKEN_AWAIT); }
         // TODO: 协程语法暂时禁用
         // "function*" { RET(toad_TOKEN_FUNC_GENERATOR); }
-        // "func*"    { RET(toad_TOKEN_FUNC_GENERATOR); }
         "function" { RET(toad_TOKEN_FUNC); }
-        "func"     { RET(toad_TOKEN_FUNC); }
+        "func"     {
+            snprintf(lexer->error, sizeof(lexer->error),
+                     "Removed keyword 'func' at line %d, col %d; use 'function'",
+                     token->line, token->column);
+            lexer->cursor = YYCURSOR;
+            return -1;
+        }
         "map"      { RET(toad_TOKEN_MAP); }
-        "struct"   { RET(toad_TOKEN_STRUCT); }
         "in"       { RET(toad_TOKEN_IN); }
         "null"     { RET(toad_TOKEN_NULL); }
-        "nil"      { RET(toad_TOKEN_NULL); }
+        "nil"      {
+            snprintf(lexer->error, sizeof(lexer->error),
+                     "Removed literal 'nil' at line %d, col %d; use 'null'",
+                     token->line, token->column);
+            lexer->cursor = YYCURSOR;
+            return -1;
+        }
         "switch"   { RET(toad_TOKEN_SWITCH); }
         "case"     { RET(toad_TOKEN_CASE); }
         "default"  { RET(toad_TOKEN_DEFAULT); }
@@ -319,15 +342,7 @@ lex_start:
             return toad_TOKEN_STRING;
         }
 
-        "`" ([^`\\] | "\\" .)* "`" {
-            token->type = toad_TOKEN_TEMPLATE;
-            token->start = token_start;
-            token->length = (size_t)(YYCURSOR - token_start);
-            lexer->cursor = YYCURSOR;
-            lexer_advance_span(lexer, token_start, YYCURSOR);
-            lexer_note_token(lexer, toad_TOKEN_TEMPLATE);
-            return toad_TOKEN_TEMPLATE;
-        }
+        "`" { RET(toad_TOKEN_TEMPLATE); }
 
         "//" [^\n]* {
             lexer->column += (int)(YYCURSOR - token_start);
@@ -451,10 +466,6 @@ lex_start:
                 snprintf(lexer->error, sizeof(lexer->error),
                          "Unterminated string literal at line %d, col %d",
                          token->line, token->column);
-            } else if (*token_start == '`') {
-                snprintf(lexer->error, sizeof(lexer->error),
-                         "Unterminated template literal at line %d, col %d",
-                         token->line, token->column);
             } else {
                 snprintf(lexer->error, sizeof(lexer->error),
                          "Unexpected character '%c' at line %d, col %d",
@@ -464,6 +475,46 @@ lex_start:
             return -1;
         }
     */
+}
+
+toad_template_boundary_t toad_lexer_template_text(toad_lexer_t *lexer, toad_token_t *text) {
+    const char *start = lexer->cursor;
+    const char *end = start;
+    toad_template_boundary_t boundary = TOAD_TEMPLATE_UNTERMINATED;
+
+    while (end < lexer->limit) {
+        if (*end == '`') {
+            boundary = TOAD_TEMPLATE_END;
+            break;
+        }
+        if (lexer->limit - end > 1) {
+            if (*end == '\\') {
+                end += 2;
+                continue;
+            }
+            if (*end == '$' && end[1] == '{') {
+                boundary = TOAD_TEMPLATE_EXPRESSION;
+                break;
+            }
+        }
+        ++end;
+    }
+
+    *text = (toad_token_t){0};
+    text->start = start;
+    text->length = (size_t)(end - start);
+    text->line = lexer->line;
+    text->column = lexer->column;
+    lexer->cursor = end;
+    if (boundary == TOAD_TEMPLATE_END) {
+        ++lexer->cursor;
+        lexer_note_token(lexer, toad_TOKEN_TEMPLATE);
+    } else if (boundary == TOAD_TEMPLATE_EXPRESSION) {
+        lexer->cursor += 2;
+        lexer_note_token(lexer, 0);
+    }
+    lexer_advance_span(lexer, start, lexer->cursor);
+    return boundary;
 }
 
 void toad_lexer_init(toad_lexer_t *lexer, const char *input, size_t length) {

@@ -11,12 +11,23 @@ enum {
   TS_HOST_HARD_LOOP_LIMIT = 10000,
   TS_HOST_HARD_CALLBACK_LIMIT = 1024,
   TS_HOST_HARD_RECURSION_LIMIT = 100,
+  /* Host dispatch keeps several C frames per script call. Reserve a
+   * conservative native-stack slice in addition to the logical environment
+   * size so sanitizers and small-thread stacks fail through the quota before
+   * the process stack guard is reached. */
+  TS_HOST_NATIVE_FRAME_RESERVE_BYTES = 32 * 1024,
   TS_HOST_INTERRUPT_STEP_INTERVAL = 256,
 };
 
 static uint32_t ts_host_min_u32(uint32_t lhs, uint32_t rhs) { return lhs < rhs ? lhs : rhs; }
 
 static size_t ts_host_min_size(size_t lhs, size_t rhs) { return lhs < rhs ? lhs : rhs; }
+
+static uint32_t ts_host_stack_recursion_limit(size_t stack_bytes) {
+  size_t limit = stack_bytes / TS_HOST_NATIVE_FRAME_RESERVE_BYTES;
+  if (limit == 0) return 1;
+  return limit > UINT32_MAX ? UINT32_MAX : (uint32_t)limit;
+}
 
 static int ts_host_budget_fail(ts_host_call_budget_t *budget, toad_script_status_t status,
                                toad_script_error_phase_t phase, const char *message) {
@@ -57,6 +68,9 @@ toad_script_status_t ts_host_call_budget_init(ts_host_call_budget_t *budget,
   budget->recursion_left =
       ts_host_min_u32(ts_host_min_u32(options->max_recursion, instance->limits.max_recursion),
                       TS_HOST_HARD_RECURSION_LIMIT);
+  budget->recursion_left =
+      ts_host_min_u32(budget->recursion_left,
+                      ts_host_stack_recursion_limit(instance->limits.max_stack_bytes));
   budget->recursion_limit = budget->recursion_left;
   budget->stack_bytes_left = instance->limits.max_stack_bytes;
   budget->stack_bytes_limit = budget->stack_bytes_left;

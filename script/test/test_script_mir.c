@@ -902,7 +902,7 @@ spec("toad_script_mir") {
       const char *script = "rows = list(map{id:1, group:\"a\", value:10}, "
                            "map{id:2, group:\"a\", value:20}, map{id:3, group:\"b\", value:5}); "
                            "right = list(map{id:1, name:\"one\"}, map{id:3, name:\"three\"}); "
-                           "func keep_big(row) { return row.value > 9; } "
+                           "function keep_big(row) { return row.value > 9; } "
                            "sel = table.select(rows, \"id\", \"value\"); "
                            "flt = table.filter(rows, \"keep_big\"); "
                            "grp = table.groupby(rows, \"group\", \"value\", \"mean\"); "
@@ -1012,7 +1012,7 @@ spec("toad_script_mir") {
     it("should match interpreter for arrow functions as first-class values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func apply(f, x) { return f(x); }"
+      const char *script = "function apply(f, x) { return f(x); }"
                            "block = (x) => { y = x * x; return y + 1; };"
                            "result = apply(x => x * 3, 7) + block(5);";
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -1026,7 +1026,7 @@ spec("toad_script_mir") {
     it("should match interpreter for function calls with value arguments") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add([a, b]) { a + b }; result = add([20, 22]);";
+      const char *script = "function add([a, b]) { a + b }; result = add([20, 22]);";
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
@@ -1038,7 +1038,7 @@ spec("toad_script_mir") {
     it("should match interpreter for destructured function parameters") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func score(prefix, [a, b, ...rest], map {bonus: extra}) {"
+      const char *script = "function score(prefix, [a, b, ...rest], map {bonus: extra}) {"
                            "  return prefix + a + b + rest[0] + extra;"
                            "}"
                            "result = score(1, [10, 20, 9], map {bonus: 2});";
@@ -1066,7 +1066,7 @@ spec("toad_script_mir") {
     it("should match interpreter for spread call arguments") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func sum(a, b, c) { a + b + c }; args = [10, 20, 12]; result = sum(...args);";
+      const char *script = "function sum(a, b, c) { a + b + c }; args = [10, 20, 12]; result = sum(...args);";
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
@@ -1173,7 +1173,7 @@ spec("toad_script_mir") {
 
     it("should define and call a function") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_run_jit(ctx, "func double(x) { return x * 2; } r = double(21);")) == (0));
+      check((toad_script_run_jit(ctx, "function double(x) { return x * 2; } r = double(21);")) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "r")) - (double)(42.0)) <= (double)(EPS));
       toad_script_free(ctx);
     }
@@ -1186,7 +1186,7 @@ spec("toad_script_mir") {
       memset(script, 0, sizeof(script));
       for (int i = 0; i < 70; ++i) {
         len += (size_t)snprintf(script + len, sizeof(script) - len,
-                                "func f%d(x) { return x + %d; } ", i, i);
+                                "function f%d(x) { return x + %d; } ", i, i);
       }
       len += (size_t)snprintf(script + len, sizeof(script) - len, "result = f69(1);");
 
@@ -1199,8 +1199,8 @@ spec("toad_script_mir") {
 
     it("should specialize monomorphic higher-order function calls into MIR") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add1(x) { return x + 1; }"
-                           "func apply(f, x) { return f(x); }"
+      const char *script = "function add1(x) { return x + 1; }"
+                           "function apply(f, x) { return f(x); }"
                            "result = apply(add1, 41);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1213,8 +1213,8 @@ spec("toad_script_mir") {
 
     it("should specialize repeated flat monomorphic higher-order calls") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add1(x) { return x + 1; }"
-                           "func both(f, x, y) { return f(x) + f(y); }"
+      const char *script = "function add1(x) { return x + 1; }"
+                           "function both(f, x, y) { return f(x) + f(y); }"
                            "result = both(add1, 20, 20);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1227,8 +1227,8 @@ spec("toad_script_mir") {
 
     it("should specialize nested monomorphic higher-order calls") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add1(x) { return x + 1; }"
-                           "func twice(f, x) { return f(f(x)); }"
+      const char *script = "function add1(x) { return x + 1; }"
+                           "function twice(f, x) { return f(f(x)); }"
                            "result = twice(add1, 40);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1241,9 +1241,9 @@ spec("toad_script_mir") {
 
     it("should specialize composed monomorphic higher-order calls") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func inc(x) { return x + 1; }"
-                           "func triple(x) { return x * 3; }"
-                           "func compose(f, g, x) { return f(g(x)); }"
+      const char *script = "function inc(x) { return x + 1; }"
+                           "function triple(x) { return x * 3; }"
+                           "function compose(f, g, x) { return f(g(x)); }"
                            "result = compose(inc, triple, 13);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1256,8 +1256,8 @@ spec("toad_script_mir") {
 
     it("should specialize monomorphic higher-order calls with local temporaries") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add1(x) { return x + 1; }"
-                           "func stage(f, x) { y = f(x); return f(y); }"
+      const char *script = "function add1(x) { return x + 1; }"
+                           "function stage(f, x) { y = f(x); return f(y); }"
                            "result = stage(add1, 40);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1270,7 +1270,7 @@ spec("toad_script_mir") {
 
     it("should specialize inline monomorphic higher-order lambdas") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func apply(f, x) { return f(x); }"
+      const char *script = "function apply(f, x) { return f(x); }"
                            "result = apply(x => x + 1, 41);";
 
       check((toad_script_compile_mir(ctx, script)) == (0));
@@ -1285,7 +1285,7 @@ spec("toad_script_mir") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "base = 40;"
-                           "func addBase(x) { return base + x; }"
+                           "function addBase(x) { return base + x; }"
                            "result = addBase(2);";
 
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -1302,7 +1302,7 @@ spec("toad_script_mir") {
     it("should specialize captured inline higher-order lambdas") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func apply(f, x) { return f(x); }"
+      const char *script = "function apply(f, x) { return f(x); }"
                            "base = 40;"
                            "result = apply(x => base + x, 2);";
 
@@ -1320,7 +1320,7 @@ spec("toad_script_mir") {
     it("should specialize nested captured inline higher-order lambdas") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func twice(f, x) { return f(f(x)); }"
+      const char *script = "function twice(f, x) { return f(f(x)); }"
                            "base = 1;"
                            "result = twice(x => base + x, 40);";
 
@@ -1337,7 +1337,7 @@ spec("toad_script_mir") {
 
     it("should call user function in a loop") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_run_jit(ctx, "func add(a, b) { return a + b; }"
+      check((toad_script_run_jit(ctx, "function add(a, b) { return a + b; }"
                                     "sum = 0; for (i = 0; i < 10; i += 1) { sum = add(sum, i); }")) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "sum")) - (double)(45.0)) <= (double)(EPS));
       toad_script_free(ctx);
@@ -1346,7 +1346,7 @@ spec("toad_script_mir") {
     it("should match interpreter user function results") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func square(x) { return x * x; }"
+      const char *script = "function square(x) { return x * x; }"
                            "sum = 0; for (i = 1; i <= 5; i += 1) { sum += square(i); }";
       toad_script_run(ctx_interp, script);
       toad_script_run_jit(ctx_jit, script);
@@ -1358,8 +1358,8 @@ spec("toad_script_mir") {
     it("should match interpreter for default function arguments") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add(x, y = 10) { return x + y; }"
-                           "func greet(name = \"world\") { return name; }"
+      const char *script = "function add(x, y = 10) { return x + y; }"
+                           "function greet(name = \"world\") { return name; }"
                            "result = add(5) + add(5, 20);"
                            "label = greet();";
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -1375,8 +1375,8 @@ spec("toad_script_mir") {
     it("should match interpreter for pipe operator calls") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add1(x) { return x + 1; }"
-                           "func mul2(x) { return x * 2; }"
+      const char *script = "function add1(x) { return x + 1; }"
+                           "function mul2(x) { return x * 2; }"
                            "result = 3 |> add1() |> mul2();";
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
@@ -1389,7 +1389,7 @@ spec("toad_script_mir") {
     it("should match interpreter for rest parameters") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func sum(...args) {"
+      const char *script = "function sum(...args) {"
                            "  total = 0;"
                            "  for (v in args) { total += v; }"
                            "  return total;"
@@ -1411,11 +1411,11 @@ spec("toad_script_mir") {
     it("should match interpreter for mixed rest values and list spread") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func inspect(...args) {"
+      const char *script = "function inspect(...args) {"
                            "  return is_list(args) * 1000 + (args[0] == \"x\") * 100 + "
                            "         args[1].code * 10 + args.length();"
                            "}"
-                           "func unpack(a, b, c) { return (a == \"x\") * 100 + b.code * 10 + c; }"
+                           "function unpack(a, b, c) { return (a == \"x\") * 100 + b.code * 10 + c; }"
                            "values = list(\"x\", map {code: 4}, 2);"
                            "result = inspect(\"x\", map {code: 4}) + unpack(...values);";
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -1429,7 +1429,7 @@ spec("toad_script_mir") {
     it("should match interpreter for while in script function bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func calc(n) {"
+      const char *script = "function calc(n) {"
                            "  total = 0;"
                            "  i = 0;"
                            "  while (i <= n) {"
@@ -1452,7 +1452,7 @@ spec("toad_script_mir") {
     it("should match interpreter for for and do-while in script function bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func calc(n) {"
+      const char *script = "function calc(n) {"
                            "  total = 0;"
                            "  for (i = 0; i < n; i += 1) { total += i; }"
                            "  j = 0;"
@@ -1471,7 +1471,7 @@ spec("toad_script_mir") {
     it("should match interpreter for for-in in script function bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func collect(v, l, m) {"
+      const char *script = "function collect(v, l, m) {"
                            "  total = 0;"
                            "  for (x in v) { total += x; }"
                            "  for (y in l) { total += y; }"
@@ -1490,7 +1490,7 @@ spec("toad_script_mir") {
     it("should match interpreter for switch in script function bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func choose(x) {"
+      const char *script = "function choose(x) {"
                            "  switch (x) {"
                            "    case 1: { return 10; }"
                            "    case \"a\": { return 20; }"
@@ -1509,7 +1509,7 @@ spec("toad_script_mir") {
     it("should match interpreter for destructuring in script function bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func unpack() {"
+      const char *script = "function unpack() {"
                            "  [a, b, ...rest] = [10, 20, 30, 40];"
                            "  map {x, ...extra} = map {x: 1, y: 2, z: 3};"
                            "  return a + b + rest[0] + rest[1] + x + extra.y + extra.z;"
@@ -1526,8 +1526,8 @@ spec("toad_script_mir") {
     it("should match interpreter for nested named functions in script bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func outer(base) {"
-                           "  func inner(x) { return base + x; }"
+      const char *script = "function outer(base) {"
+                           "  function inner(x) { return base + x; }"
                            "  return inner(2);"
                            "}"
                            "result = outer(40);";
@@ -1542,9 +1542,9 @@ spec("toad_script_mir") {
     it("should match interpreter for nested closures returned from script bodies") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make(base) {"
+      const char *script = "function make(base) {"
                            "  return (x) => {"
-                           "    func adjust(y) { return base + y; }"
+                           "    function adjust(y) { return base + y; }"
                            "    return adjust(x);"
                            "  };"
                            "}"
@@ -1815,7 +1815,7 @@ spec("toad_script_mir") {
     it("should match interpreter for OOP class closures") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter_class(offset) {"
+      const char *script = "function make_counter_class(offset) {"
                            "  class Counter {"
                            "    constructor(base) { this.base = base; }"
                            "    value() { return this.base + offset; }"
@@ -1935,7 +1935,7 @@ spec("toad_script_mir") {
                            "  constructor(value) { this.value = value; }"
                            "  add(delta) { return this.value + delta; }"
                            "};"
-                           "func make_add(value) {"
+                           "function make_add(value) {"
                            "  counter = Counter(value);"
                            "  return counter.add;"
                            "};"
@@ -1954,7 +1954,7 @@ spec("toad_script_mir") {
     it("should match interpreter for bound methods of local classes returned from functions") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_add(value) {"
+      const char *script = "function make_add(value) {"
                            "  class Counter {"
                            "    constructor(value) { this.value = value; }"
                            "    add(delta) { return this.value + delta; }"
@@ -2032,7 +2032,7 @@ spec("toad_script_mir") {
     it("should match interpreter for static methods returned from closures") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_value() {"
+      const char *script = "function make_value() {"
                            "  offset = 2;"
                            "  class Counter { static value(base) { return base + offset; } };"
                            "  return Counter.value;"
@@ -2074,7 +2074,7 @@ spec("toad_script_mir") {
     it("should match interpreter for constructors capturing enclosing variables") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter(value) {"
+      const char *script = "function make_counter(value) {"
                            "  offset = 2;"
                            "  class Counter {"
                            "    constructor(start) { this.value = start + offset; }"
@@ -2097,7 +2097,7 @@ spec("toad_script_mir") {
     it("should match interpreter for instance methods capturing enclosing variables") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter(value) {"
+      const char *script = "function make_counter(value) {"
                            "  offset = 2;"
                            "  class Counter {"
                            "    constructor(value) { this.value = value; }"
@@ -2178,7 +2178,7 @@ spec("toad_script_mir") {
     it("should match interpreter for OOP predicates on returned values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter_class() {"
+      const char *script = "function make_counter_class() {"
                            "  class Counter {"
                            "    get() { return 1; }"
                            "  };"
@@ -2204,9 +2204,9 @@ spec("toad_script_mir") {
     it("should match interpreter for OOP predicates on map member values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_bundle() {"
+      const char *script = "function make_bundle() {"
                            "  class Counter { get() { return 1; } };"
-                           "  return map{ Counter: Counter, make: func() { return Counter(); } };"
+                           "  return map{ Counter: Counter, make: function() { return Counter(); } };"
                            "};"
                            "bundle = make_bundle();"
                            "result = is_class(bundle.Counter) * 100 + "
@@ -2745,7 +2745,7 @@ spec("toad_script_mir") {
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "class Base {};"
                            "class Child extends Base { value() { return 1; } };"
-                           "func make_child() { return Child(); }"
+                           "function make_child() { return Child(); }"
                            "result = (make_child() instanceof Child) * 100 + "
                            "(make_child() instanceof Base) * 10 + "
                            "make_child().value();";
@@ -2763,7 +2763,7 @@ spec("toad_script_mir") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "class Child { value() { return 42; } };"
-                           "func make_child_class() { return Child; }"
+                           "function make_child_class() { return Child; }"
                            "ChildClass = make_child_class();"
                            "child = ChildClass();"
                            "result = child.value() + is_class(ChildClass);";
@@ -2780,7 +2780,7 @@ spec("toad_script_mir") {
     it("should match interpreter for function-returned instance receivers") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter(start) {"
+      const char *script = "function make_counter(start) {"
                            "  class Counter {"
                            "    constructor(value) { this.value = value; }"
                            "    next() { this.value = this.value + 1; return this.value; }"
@@ -3154,7 +3154,7 @@ spec("toad_script_mir") {
     it("should match interpreter for returned interface class identity") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_bundle() {"
+      const char *script = "function make_bundle() {"
                            "  interface Shape { area(); };"
                            "  class Square implements Shape { area() { return 1; } };"
                            "  return map{ Shape: Shape, Square: Square };"
@@ -3177,7 +3177,7 @@ spec("toad_script_mir") {
     it("should match interpreter for instanceof with class value member expressions") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_bundle() {"
+      const char *script = "function make_bundle() {"
                            "  interface Shape { area(); };"
                            "  class Square implements Shape { area() { return 1; } };"
                            "  return map{ Shape: Shape, Square: Square, nested: map{ Shape: Shape } };"
@@ -3200,12 +3200,12 @@ spec("toad_script_mir") {
     it("should match interpreter for callable map member values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_bundle() {"
+      const char *script = "function make_bundle() {"
                            "  class Counter {"
                            "    constructor(value) { this.value = value; }"
                            "    get() { return this.value; }"
                            "  };"
-                           "  return map{ Counter: Counter, add_one: func(x) { return x + 1; } };"
+                           "  return map{ Counter: Counter, add_one: function(x) { return x + 1; } };"
                            "};"
                            "bundle = make_bundle();"
                            "result = bundle.Counter(41).get() + bundle.add_one(0);";
@@ -3222,7 +3222,7 @@ spec("toad_script_mir") {
     it("should match interpreter for returned interface overload identity") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_bundle() {"
+      const char *script = "function make_bundle() {"
                            "  interface Shape { area(); };"
                            "  class Square implements Shape { area() { return 1; } };"
                            "  class Picker {"
@@ -3250,7 +3250,7 @@ spec("toad_script_mir") {
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "interface Shape { global_area(); };"
                            "class Other implements Shape { global_area() { return 1; } };"
-                           "func make_bundle() {"
+                           "function make_bundle() {"
                            "  interface Shape { local_area(); };"
                            "  class Square implements Shape { local_area() { return 1; } };"
                            "  class Picker {"
@@ -3278,7 +3278,7 @@ spec("toad_script_mir") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "interface Shape { global_area(); };"
-                           "func make_bundle() {"
+                           "function make_bundle() {"
                            "  interface Shape { local_area(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  class Square implements Shape { local_area() { return 1; } };"
@@ -3305,13 +3305,13 @@ spec("toad_script_mir") {
     it("should match interpreter for duplicate typed interface requirement identities") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_left() {"
+      const char *script = "function make_left() {"
                            "  interface Shape { left(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  class LeftShape implements Shape { left() { return 1; } };"
                            "  return map{ Shape: Shape, Handler: Handler, LeftShape: LeftShape };"
                            "};"
-                           "func make_right() {"
+                           "function make_right() {"
                            "  interface Shape { right(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  class RightShape implements Shape { right() { return 1; } };"
@@ -3384,7 +3384,7 @@ spec("toad_script_mir") {
     it("should match interpreter for OOP instances returned from functions") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter(start) {"
+      const char *script = "function make_counter(start) {"
                            "  class Counter {"
                            "    constructor(value) { this.value = value; }"
                            "    next() { this.value = this.value + 1; return this.value; }"
@@ -3467,7 +3467,7 @@ spec("toad_script_mir") {
     it("should match interpreter for static fields on returned class values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter_class() {"
+      const char *script = "function make_counter_class() {"
                            "  class Base {};"
                            "  Base.value = 40;"
                            "  class Counter extends Base {};"
@@ -3716,7 +3716,7 @@ spec("toad_script_mir") {
     it("should match interpreter for declared private fields on returned class values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_counter() {"
+      const char *script = "function make_counter() {"
                            "  class Counter {"
                            "    private value = 40;"
                            "    get() { return this.value + 2; }"
@@ -3939,7 +3939,7 @@ spec("toad_script_mir") {
     it("should reject same-name wrong typed interface implementations in JIT") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "interface Shape { global_area(); };"
-                           "func make_handler() {"
+                           "function make_handler() {"
                            "  interface Shape { local_area(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  return Handler;"
@@ -3960,12 +3960,12 @@ spec("toad_script_mir") {
 
     it("should reject incomplete duplicate typed interface requirements in JIT") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func make_left() {"
+      const char *script = "function make_left() {"
                            "  interface Shape { left(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  return map{ Shape: Shape, Handler: Handler };"
                            "};"
-                           "func make_right() {"
+                           "function make_right() {"
                            "  interface Shape { right(); };"
                            "  interface Handler { handle(x: Shape); };"
                            "  return map{ Shape: Shape, Handler: Handler };"
@@ -5441,11 +5441,37 @@ spec("toad_script_mir") {
       toad_script_free(ctx_jit);
     }
 
-    it("should match interpreter for async functions") {
+    it("schedules async calls and awaits nested tasks in both MIR modes") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "async func add_one(x) { return x + 1; }"
-                           "result = await add_one(41);";
+      const char *script =
+          "async function inner(x) { task.yield(); return map{value: x + 1}; }"
+          "async function outer(x) { return await inner(x); }"
+          "handle = outer(41);"
+          "pending = task.active_count();"
+          "answer = await handle;"
+          "result = answer.value;"
+          "settled = task.active_count();";
+
+      check((toad_script_run(ctx_interp, script)) == (0));
+      check((toad_script_run_jit(ctx_jit, script)) == (0));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(42.0)) <= (double)(EPS));
+      check_equal(toad_script_get_num(ctx_interp, "pending"), 1.0);
+      check_equal(toad_script_get_num(ctx_jit, "pending"), 1.0);
+      check_equal(toad_script_get_num(ctx_interp, "settled"), 0.0);
+      check_equal(toad_script_get_num(ctx_jit, "settled"), 0.0);
+
+      toad_script_free(ctx_interp);
+      toad_script_free(ctx_jit);
+    }
+
+    it("preserves ordinary maps through await") {
+      toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script = "packet = map {status: \"suspended\", value: 41};"
+                           "awaited = await packet;"
+                           "result = awaited.value + 1;";
 
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
@@ -5456,16 +5482,84 @@ spec("toad_script_mir") {
       toad_script_free(ctx_jit);
     }
 
-    it("should match interpreter for awaited coroutine-style maps") {
+    it("delivers structured exceptions and consumes async handles once") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      const char *script =
+          "async function fail() { throw map{code: 42}; }"
+          "handle = fail();"
+          "code = try { await handle; } catch (err) { err.code; };";
+      check_equal(toad_script_run_jit(ctx, script), 0);
+      check_equal(toad_script_get_num(ctx, "code"), 42.0);
+      check_equal(toad_script_run_jit(ctx, "result = await handle;"), -1);
+      check_contains(toad_script_get_error(ctx), "consumed");
+      toad_script_free(ctx);
+    }
+
+    it("keeps first-class async functions and returned closures callable") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check_equal(toad_script_run_jit(ctx,
+          "make = async function(x = 40) { return y => x + y; };"
+          "add = await make();"), 0);
+      check_equal(toad_script_run(ctx, "answer = add(2);"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("keeps methods of a class created in an async body callable after await") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "async function make_class(x) {"
+          "  class Reply { static answer() { return x; } }"
+          "  return Reply;"
+          "}"
+          "ReplyType = await make_class(42);"), 0);
+      check_equal(toad_script_run_jit(ctx, "answer = ReplyType.answer();"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("fails exhausted async admission and frees capacity after cancellation and await") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check_equal(toad_script_set_task_capacity(ctx, 1), 0);
+      check_equal(toad_script_run(ctx,
+          "async function value(delay) { if (delay) { task.sleep(delay); } return 42; }"
+          "first = value(10000);"
+          "second = value(0);"), -1);
+      check_contains(toad_script_get_error(ctx), "capacity exhausted");
+      check_equal(toad_script_run(ctx,
+          "cancelled = task.cancel(first);"
+          "observed = \"\";"
+          "try { await first; } catch (err) { observed = err; }"
+          "answer = await value(0);"), 0);
+      check_equal(toad_script_get_num(ctx, "cancelled"), 1.0);
+      check_equal(toad_script_get_str(ctx, "observed"), "task was cancelled");
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+  }
+
+  describe("nullish coalescing") {
+    it("should preserve values, short-circuit the RHS, and match the interpreter") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "packet = map {status: \"suspended\", value: 41};"
-                           "result = (await packet) + 1;";
+      const char *script =
+          "hits = 0;"
+          "result = 10 ?? (hits = 1);"
+          "zero = 0 ?? 42;"
+          "fallback = null ?? 7;";
 
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
-      check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
-      check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(42.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_interp, "result")) - (double)(10.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(10.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_interp, "hits")) - (double)(0.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "hits")) - (double)(0.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "zero")) - (double)(0.0)) <= (double)(EPS));
+      check(fabs((double)(toad_script_get_num(ctx_jit, "fallback")) - (double)(7.0)) <= (double)(EPS));
 
       toad_script_free(ctx_interp);
       toad_script_free(ctx_jit);

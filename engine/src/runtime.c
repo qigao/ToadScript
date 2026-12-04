@@ -19,6 +19,18 @@
 #include <stdatomic.h>
 #endif
 
+static int toad_size_add(size_t left, size_t right, size_t *out) {
+    if (!out || right > SIZE_MAX - left) return 0;
+    *out = left + right;
+    return 1;
+}
+
+static int toad_size_mul(size_t left, size_t right, size_t *out) {
+    if (!out || (left != 0 && right > SIZE_MAX / left)) return 0;
+    *out = left * right;
+    return 1;
+}
+
 /* Global spin lock guarding the captured-scope closure chain shared by a
  * context root. The host may run scripts on one thread while timer/task
  * callbacks run on a coroutine event-loop thread; both mutate the chain
@@ -196,7 +208,10 @@ static int ptr_set_mark_seen(toad_ptr_set_t *set, void *ptr) {
 
     if (set->count == set->capacity) {
         size_t new_capacity = set->capacity ? set->capacity * 2 : 8;
-        void **new_items = (void**)realloc(set->items, new_capacity * sizeof(void*));
+        size_t bytes;
+        if ((set->capacity && new_capacity < set->capacity) ||
+            !toad_size_mul(new_capacity, sizeof(void *), &bytes)) return 0;
+        void **new_items = (void**)realloc(set->items, bytes);
         if (!new_items) return 0;
         set->items = new_items;
         set->capacity = new_capacity;
@@ -1376,7 +1391,12 @@ toad_registration_status_t toad_env_register_funcs_checked(
 void toad_env_register_func(toad_env_t *env, const char *name, toad_native_fn fn, void *user_data) {
     if (!env || !name || !fn) return;
     toad_func_t *new_func = (toad_func_t*)calloc(1, sizeof(toad_func_t));
+    if (!new_func) return;
     new_func->name = strdup(name);
+    if (!new_func->name) {
+        free(new_func);
+        return;
+    }
     new_func->is_script = 0;
     new_func->access_level = TOAD_ACCESS_PUBLIC;
     new_func->data.native.fn = fn;
@@ -1412,12 +1432,16 @@ void toad_env_set_constant(toad_env_t *env, const char *name, toad_value_t value
 
 void toad_env_add_module(toad_env_t *env, const toad_module_t *mod) {
     if (!env || !mod) return;
+    size_t new_count;
+    size_t bytes;
+    if (!toad_size_add(env->module_count, 1, &new_count) ||
+        !toad_size_mul(new_count, sizeof(toad_module_t *), &bytes)) return;
     const toad_module_t **new_arr = (const toad_module_t **)realloc(
-        (void *)env->modules, (env->module_count + 1) * sizeof(toad_module_t *));
+        (void *)env->modules, bytes);
     if (!new_arr) return;
     new_arr[env->module_count] = mod;
     env->modules = new_arr;
-    env->module_count++;
+    env->module_count = new_count;
 
     /* Invalidate sorted cache — will be rebuilt on next call */
     if (env->mod_cache) { free(env->mod_cache); env->mod_cache = NULL; }
@@ -1796,8 +1820,13 @@ static int grow_value_array(toad_value_t **vals, size_t *cap, size_t needed) {
 
     size_t new_cap = (*cap > 0) ? *cap : 4;
     while (new_cap < needed) {
+        if (new_cap > SIZE_MAX / 2u) {
+            new_cap = needed;
+            break;
+        }
         new_cap *= 2;
     }
+    if (new_cap < needed || new_cap > SIZE_MAX / sizeof(toad_value_t)) return 0;
 
     toad_value_t *new_vals = (toad_value_t*)realloc(*vals, new_cap * sizeof(toad_value_t));
     if (!new_vals) return 0;
@@ -1808,6 +1837,7 @@ static int grow_value_array(toad_value_t **vals, size_t *cap, size_t needed) {
 }
 
 toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *env, size_t *out_count) {
+    if (!out_count || (count && !nodes) || count > SIZE_MAX / sizeof(toad_value_t)) return NULL;
     size_t cap = count > 0 ? count : 4;
     toad_value_t *vals = (toad_value_t*)malloc(cap * sizeof(toad_value_t));
     if (!vals) {
@@ -1817,10 +1847,18 @@ toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *en
     size_t actual = 0;
 
     for (size_t i = 0; i < count; ++i) {
+        if (!nodes[i]) {
+            toad_values_destroy(vals, actual);
+            free(vals);
+            *out_count = 0;
+            return NULL;
+        }
         if (nodes[i]->type == TOAD_NODE_SPREAD) {
             toad_value_t el = toad_env_eval_node(nodes[i]->data.spread.child, env);
             if (el.type == TOAD_VAL_VECTOR) {
-                if (!grow_value_array(&vals, &cap, actual + el.data.vector.size)) {
+                size_t needed;
+                if (!toad_size_add(actual, el.data.vector.size, &needed) ||
+                    !grow_value_array(&vals, &cap, needed)) {
                     toad_value_destroy(&el);
                     toad_values_destroy(vals, actual);
                     free(vals);
@@ -1832,7 +1870,9 @@ toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *en
                 }
                 toad_value_destroy(&el);
             } else if (el.type == TOAD_VAL_LIST) {
-                if (!grow_value_array(&vals, &cap, actual + el.data.list.count)) {
+                size_t needed;
+                if (!toad_size_add(actual, el.data.list.count, &needed) ||
+                    !grow_value_array(&vals, &cap, needed)) {
                     toad_value_destroy(&el);
                     toad_values_destroy(vals, actual);
                     free(vals);
@@ -1853,7 +1893,9 @@ toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *en
                 }
                 toad_value_destroy(&el);
             } else {
-                if (!grow_value_array(&vals, &cap, actual + 1)) {
+                size_t needed;
+                if (!toad_size_add(actual, 1, &needed) ||
+                    !grow_value_array(&vals, &cap, needed)) {
                     toad_value_destroy(&el);
                     toad_values_destroy(vals, actual);
                     free(vals);
@@ -1863,7 +1905,9 @@ toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *en
                 vals[actual++] = el;
             }
         } else {
-            if (!grow_value_array(&vals, &cap, actual + 1)) {
+            size_t needed;
+            if (!toad_size_add(actual, 1, &needed) ||
+                !grow_value_array(&vals, &cap, needed)) {
                 toad_values_destroy(vals, actual);
                 free(vals);
                 *out_count = 0;
@@ -2079,7 +2123,13 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
     toad_class_set_abstract(klass, node->data.class_def.is_abstract);
     toad_class_set_interface(klass, node->data.class_def.is_interface);
     toad_env_t *class_closure = toad_env_snapshot(env);
-    if (class_closure) class_closure->is_class_closure = 1;
+    if (!class_closure) return throw_error(env, node, "Cannot capture class scope");
+    class_closure->is_class_closure = 1;
+    /* A class returned from an async body can outlive the body snapshot.
+     * Class clones retain this closure, so its arena owns the method syntax. */
+    const toad_node_t *definition = toad_node_copy(node, &class_closure->arena);
+    if (!definition) return throw_error(env, node, "Cannot copy class definition");
+    node = definition;
 
     if (parent && toad_class_is_final(parent)) {
         return throw_error(env, node, "Cannot extend final class '%s'",
@@ -2224,6 +2274,7 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
 
 static toad_value_t *numeric_args_to_values(size_t argc, const double *argv) {
     if (argc == 0) return NULL;
+    if (argc > SIZE_MAX / sizeof(toad_value_t)) return NULL;
     toad_value_t *args = (toad_value_t *)calloc(argc, sizeof(toad_value_t));
     if (!args) return NULL;
     for (size_t i = 0; i < argc; ++i) {
@@ -2240,7 +2291,9 @@ static toad_value_t *numeric_args_to_values_buffer(size_t argc, const double *ar
 
     toad_value_t *args = stack_args;
     if (argc > stack_cap) {
-        args = (toad_value_t *)malloc(argc * sizeof(toad_value_t));
+        size_t bytes;
+        if (!toad_size_mul(argc, sizeof(toad_value_t), &bytes)) return NULL;
+        args = (toad_value_t *)malloc(bytes);
         if (!args) return NULL;
         if (needs_free) *needs_free = 1;
     }
@@ -3054,11 +3107,14 @@ static int mc_get_var(mc_ctx_t *mc, toad_value_t *out, const char **name) {
 }
 
 static toad_value_t *mc_prepare_call_args(mc_ctx_t *mc, toad_value_t *stack_args, size_t stack_cap) {
-    size_t call_argc = mc->argc + 1;
+    size_t call_argc;
+    if (!mc || !toad_size_add(mc->argc, 1, &call_argc)) return NULL;
     toad_value_t *call_args = stack_args;
 
     if (call_argc > stack_cap) {
-        call_args = (toad_value_t*)malloc(call_argc * sizeof(toad_value_t));
+        size_t bytes;
+        if (!toad_size_mul(call_argc, sizeof(toad_value_t), &bytes)) return NULL;
+        call_args = (toad_value_t*)malloc(bytes);
         if (!call_args) return NULL;
     }
 
@@ -3121,8 +3177,10 @@ static int rt_dispatch_provider_method(mc_ctx_t *mc, toad_value_t *out) {
         return 0;
     }
 
-    if (provider.data.string.len + strlen(mc->method) + 2 >= sizeof(full_name))
-        return 0;
+    size_t method_len = strlen(mc->method);
+    size_t full_len;
+    if (!toad_size_add(provider.data.string.len, method_len, &full_len) ||
+        !toad_size_add(full_len, 2, &full_len) || full_len >= sizeof(full_name)) return 0;
 
     snprintf(full_name, sizeof(full_name), "%.*s.%s",
              (int)provider.data.string.len, provider.data.string.data, mc->method);
@@ -3745,8 +3803,10 @@ toad_value_t eval_typed_array_method(mc_ctx_t *mc) {
         return list;
     }
     if (strcmp(m, "toVector") == 0 || strcmp(m, "to_vector") == 0) {
-        double *data = (double *)mem_alloc(mc->arena,
-                                           mc->obj.data.typed_array.count * sizeof(double));
+        size_t bytes;
+        if (!toad_size_mul(mc->obj.data.typed_array.count, sizeof(double), &bytes))
+            return toad_val_vec(NULL, 0);
+        double *data = (double *)mem_alloc(mc->arena, bytes);
         if (!data && mc->obj.data.typed_array.count > 0) return toad_val_vec(NULL, 0);
         for (size_t i = 0; i < mc->obj.data.typed_array.count; ++i)
             data[i] = val_to_double(toad_typed_array_get_value(mc->obj, i));
@@ -3816,8 +3876,12 @@ toad_value_t eval_vector_method(mc_ctx_t *mc) {
         (mc->args[0].type == TOAD_VAL_NUMBER || mc->args[0].type == TOAD_VAL_INTEGER)) {
         toad_value_t var; const char *vn;
         if (mc_get_var(mc, &var, &vn) && var.type == TOAD_VAL_VECTOR) {
-            size_t new_sz = var.data.vector.size + 1;
-            double *new_data = (double*)mem_alloc(mc->arena, new_sz * sizeof(double));
+            size_t new_sz;
+            size_t bytes;
+            if (!toad_size_add(var.data.vector.size, 1, &new_sz) ||
+                !toad_size_mul(new_sz, sizeof(double), &bytes)) return zero;
+            double *new_data = (double*)mem_alloc(mc->arena, bytes);
+            if (!new_data) return zero;
             if (var.data.vector.data)
                 memcpy(new_data, var.data.vector.data, var.data.vector.size * sizeof(double));
             new_data[new_sz - 1] = val_to_double(mc->args[0]);
@@ -3849,7 +3913,11 @@ toad_value_t eval_vector_method(mc_ctx_t *mc) {
     }
 
     if (strcmp(m, "reverse") == 0) {
-        double *data = (double*)mem_alloc(mc->arena, mc->obj.data.vector.size * sizeof(double));
+        size_t bytes;
+        if (!toad_size_mul(mc->obj.data.vector.size, sizeof(double), &bytes)) return zero;
+        double *data = mc->obj.data.vector.size
+            ? (double*)mem_alloc(mc->arena, bytes) : NULL;
+        if (mc->obj.data.vector.size && !data) return zero;
         for (size_t i = 0; i < mc->obj.data.vector.size; ++i)
             data[i] = mc->obj.data.vector.data[mc->obj.data.vector.size - 1 - i];
         return toad_val_vec(data, mc->obj.data.vector.size);
@@ -4034,15 +4102,22 @@ static int toad_collector_add(toad_free_var_collector_t *c, const char *name) {
     }
     if (c->count == c->capacity) {
         size_t new_cap = c->capacity ? c->capacity * 2 : 16;
-        new_names = (char **)mem_alloc(c->arena, new_cap * sizeof(char *));
+        size_t bytes;
+        if ((c->capacity && new_cap < c->capacity) ||
+            !toad_size_mul(new_cap, sizeof(char *), &bytes)) return 0;
+        new_names = (char **)mem_alloc(c->arena, bytes);
         if (!new_names) return 0;
         if (c->names) memcpy(new_names, c->names, c->count * sizeof(char *));
         c->names = new_names;
         c->capacity = new_cap;
     }
-    c->names[c->count] = (char *)mem_alloc(c->arena, strlen(name) + 1);
+    if (c->count == SIZE_MAX) return 0;
+    size_t name_len = strlen(name);
+    size_t name_bytes;
+    if (!toad_size_add(name_len, 1, &name_bytes)) return 0;
+    c->names[c->count] = (char *)mem_alloc(c->arena, name_bytes);
     if (!c->names[c->count]) return 0;
-    memcpy(c->names[c->count], name, strlen(name) + 1);
+    memcpy(c->names[c->count], name, name_bytes);
     c->count++;
     return 1;
 }
@@ -4191,6 +4266,11 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
         case TOAD_NODE_SPREAD:
             toad_collect_free_vars_node(node->data.spread.child, c);
             break;
+        case TOAD_NODE_TEMPLATE_STRING:
+            for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+                toad_collect_free_vars_node(node->data.template_string.parts[i], c);
+            }
+            break;
         default:
             break;
     }
@@ -4203,7 +4283,7 @@ char **toad_collect_closure_free_vars(const toad_node_t *body,
     toad_free_var_collector_t c;
     char **result;
     size_t i, j, out = 0;
-    if (!arena || !body) return NULL;
+    if (!arena || !body || (arg_count && !arg_params)) return NULL;
     memset(&c, 0, sizeof(c));
     c.arena = arena;
     toad_collect_free_vars_node(body, &c);
@@ -4212,7 +4292,11 @@ char **toad_collect_closure_free_vars(const toad_node_t *body,
         if (result) result[0] = NULL;
         return result;
     }
-    result = (char **)mem_alloc(arena, (c.count + 1) * sizeof(char *));
+    size_t result_count;
+    size_t result_bytes;
+    if (!toad_size_add(c.count, 1, &result_count) ||
+        !toad_size_mul(result_count, sizeof(char *), &result_bytes)) return NULL;
+    result = (char **)mem_alloc(arena, result_bytes);
     if (!result) return NULL;
     for (i = 0; i < c.count; ++i) {
         int is_param = 0;

@@ -47,7 +47,7 @@ var prices = [100, 102, 104, 103, 105];
 var user = map{name: "Alice", age: 30};
 
 // 空值
-var empty = null;  // 或 nil
+var empty = null;
 ```
 
 ### 运算符
@@ -95,7 +95,7 @@ for (price in prices) {
 
 ```javascript
 // 函数定义
-func square(x) {
+function square(x) {
     return x * x;
 }
 
@@ -106,7 +106,7 @@ var double = (x) => x * 2;
 var result2 = double(10);  // 20
 
 // 默认参数
-func greet(name = "World") {
+function greet(name = "World") {
     return "Hello, " + name;
 }
 
@@ -277,7 +277,7 @@ var latest_rsi = rsi[len(rsi) - 1];
 var signal = "持有";
 if (latest_rsi < 30) {
     signal = "买入 - 超卖";
-} elif (latest_rsi > 70) {
+} else if (latest_rsi > 70) {
     signal = "卖出 - 超买";
 }
 

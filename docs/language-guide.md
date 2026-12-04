@@ -177,7 +177,7 @@ Represents absence of value:
 
 ```javascript
 var empty = null;
-var nothing = nil;  // equivalent to null
+var nothing = null;
 ```
 
 ### Built-in Constants
@@ -190,7 +190,7 @@ var nothing = nil;  // equivalent to null
 | `nan` | NaN | Not a Number |
 | `true` | true | Boolean true |
 | `false` | false | Boolean false |
-| `null` / `nil` | null | Null value |
+| `null` | null | Null value |
 
 ### Type Introspection
 
@@ -312,7 +312,6 @@ x ^ y    // Power (exponentiation)
 ```javascript
 x == y   // Equal
 x != y   // Not equal
-x <> y   // Not equal (alternative)
 x < y    // Less than
 x <= y   // Less than or equal
 x > y    // Greater than
@@ -376,6 +375,18 @@ var missing = null;
 var value = missing?.property;   // null (no error)
 ```
 
+#### Nullish Coalescing
+
+`??` treats only `null` as absent, preserves `0`, `false`, and empty strings,
+and short-circuits the right-hand expression. It is not equivalent to the
+boolean-returning `or` operator.
+
+```javascript
+var configured = null;
+var timeout = configured ?? 30;  // 30
+var zero = 0 ?? 30;              // 0
+```
+
 #### Spread Operator
 
 Expand elements in function calls or array literals:
@@ -406,7 +417,7 @@ if (condition) {
 
 if (condition1) {
     // code
-} elif (condition2) {
+} else if (condition2) {
     // code
 } else {
     // code
@@ -479,7 +490,7 @@ for (var i = 0; i < 10; i += 1) {
 ### Function Definition
 
 ```javascript
-func add(a, b) {
+function add(a, b) {
     return a + b;
 }
 
@@ -499,7 +510,7 @@ var result = square(5);  // 25
 ### Anonymous Functions
 
 ```javascript
-var multiply = func(a, b) {
+var multiply = function(a, b) {
     return a * b;
 };
 
@@ -529,7 +540,7 @@ var result = double(5);  // 10
 ### Default Parameters
 
 ```javascript
-func greet(name = "World", greeting = "Hello") {
+function greet(name = "World", greeting = "Hello") {
     return greeting + ", " + name + "!";
 }
 
@@ -543,7 +554,7 @@ greet("Bob", "Hi");         // "Hi, Bob!"
 Functions can accept variable number of arguments:
 
 ```javascript
-func sum_all(...args) {
+function sum_all(...args) {
     var total = 0;
     for (arg in args) {
         total += arg;
@@ -558,14 +569,14 @@ sum_all(1, 2, 3, 4, 5);  // 15
 ### Recursion
 
 ```javascript
-func factorial(n) {
+function factorial(n) {
     if (n <= 1) return 1;
     return n * factorial(n - 1);
 }
 
 factorial(5);  // 120
 
-func fibonacci(n) {
+function fibonacci(n) {
     if (n <= 1) return n;
     return fibonacci(n - 1) + fibonacci(n - 2);
 }
@@ -578,9 +589,9 @@ fibonacci(10);  // 55
 Functions can capture variables from outer scope:
 
 ```javascript
-func makeCounter() {
+function makeCounter() {
     var count = 0;
-    return func() {
+    return function() {
         count += 1;
         return count;
     };
@@ -919,7 +930,7 @@ Script imports now support an explicit export surface:
 
 ```javascript
 // math_utils.toad
-func add1(x) { return x + 1; };
+function add1(x) { return x + 1; };
 export("add1");
 export("answer", 41);
 
@@ -947,7 +958,7 @@ When you want module exports without global leakage, use `import_module()`:
 // scoped_math.toad
 shared = 99;
 secret = 5;
-func add_secret(x) { return x + secret; };
+function add_secret(x) { return x + secret; };
 export("add_secret");
 export("shared");
 
@@ -1006,7 +1017,7 @@ Load other Toad files:
 
 ```javascript
 // utils.toad
-func helper(x) {
+function helper(x) {
     return x * 2;
 }
 
@@ -1099,7 +1110,7 @@ try {
 ### Assertions
 
 ```javascript
-func divide(a, b) {
+function divide(a, b) {
     assert(b != 0, "Division by zero");
     return a / b;
 }
@@ -1117,7 +1128,7 @@ Toad enforces resource limits to prevent runaway scripts:
 
 ```javascript
 // Default: 1000 levels
-func infinite() {
+function infinite() {
     return infinite();  // Error after 1000 calls
 }
 ```
@@ -1171,7 +1182,7 @@ var x = 10
 var y = 20
 
 // After blocks, semicolons are optional
-func test() {
+function test() {
     return 42;
 }  // No semicolon needed
 ```

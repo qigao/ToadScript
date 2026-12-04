@@ -6,7 +6,7 @@
 `script/` 拥有脚本生命周期、宿主 API、插件加载策略、任务/计时器和 MIR/JIT。
 保留这两个 owner，避免让通用解释器依赖宿主调度及 MIR 生命周期。
 
-- `toad_syntax` 静态库包含 re2c lexer、Lemon parser、AST，
+- `toad_syntax` 静态库包含 re2c lexer、递归下降与 Pratt parser、AST，
   以及 `toad_parse*`、`toad_free`。公开依赖 Base 的日期类型及 Utils 的绑定描述。
 - `toad_engine` 静态库包含值、环境、解释执行、类、集合和内建模块。
   公开依赖 Syntax，容器实现使用 CMeta 的 CSTL。
@@ -61,11 +61,21 @@ CLI 从 `turbo_script_repl` 改为 `toad`，共享库名为 `toad_script`。
 
 ## 生成与验证
 
-语法输入仍由 `engine/parser/grammar.y` 和 `lexer.re` 所有。
-Slate 构建图生成 parser、lexer 和带命名空间的 token header。
-`<toad/grammar.h>` 包装 `toad/detail/grammar_gen.h`。
-生成文件在 build tree，安装时保留相同命名空间，不提交手写生成副本。
+Slate 从 `engine/parser/lexer.re` 生成 lexer。语句、声明和类型位置由
+`engine/src/grammar/recursive_parser.c` 处理，表达式通过 Pratt 的绑定优先级解析。
+旧版 Lemon 的 token 编号保存在源码头文件 `toad/detail/grammar_gen.h`，
+继续通过 `<toad/grammar.h>` 提供给 SDK 使用者。
 `engine/parser/regenerate.bat release` 通过 Slate 的 `toad_syntax` 目标运行。
+
+此次切换将上下文关键字、模板插值和错误位置归入同一个前端。继续扩展 Lemon
+的初期改动较小。手写前端需要显式维护优先级和递归深度，但可以在插值中使用
+普通表达式解析并保留原文件位置。`toad_parse*` 沿用原有入口和 arena 所有权。
+解析期间借用输入源码。模板片段和插值子树都复制或分配到 AST 的 arena，
+随该 arena 一起释放。复制 AST 时将两者复制到目标 arena。递归解析最多进入
+512 层，超限和语法错误经现有错误输出返回。宿主模块的 AST 节点和导入配额
+覆盖插值子树，模板原始文本计入字符串配额。迁移使用 Engine 语法回归和
+Script 的 MIR/JIT 用例验收。
+需要回滚时一并撤回 parser、模板 AST 消费和 Slate 构建变更。
 
 测试保留在 owner 的 `test/` 目录，名称使用 `test_engine_*` 与
 `test_script_*`。使用当前 `msvc-release-user` 等 user presets 进行 configure、
@@ -74,7 +84,7 @@ Slate 构建图生成 parser、lexer 和带命名空间的 token header。
 
 ## Slate SDK 安装
 
-完整 Release 安装由 `toad` 目标收集公开头文件、生成的语法头文件和 SDK 清单。
+完整 Release 安装由 `toad` 目标收集公开头文件和 SDK 清单。
 Script 和 Engine 库由它的公开依赖关系纳入开发组件安装。Toad 分别恢复
 SaltsBase、CMeta 和 SaltsUtils SDK。安装的 `share/Toad/module.json` 复用构建图
 里的依赖声明，使下游可以用匹配的 SDK 路径完成链接。

@@ -130,19 +130,6 @@
         "RE2C_ROOT"
       ],
       "pathBin": true
-    },
-    {
-      "name": "lemon",
-      "github": "qigao/vcpkg-cache",
-      "versionEnv": "VCPKG_CACHE_VERSION",
-      "packageId": "Qigao.Lemon.Binary",
-      "packageVersion": "1.0.0",
-      "payloadTemplate": "tools/{host_rid}",
-      "requiredBinary": "bin/lemon",
-      "rootEnvs": [
-        "LEMON_ROOT"
-      ],
-      "pathBin": false
     }
   ]
 }

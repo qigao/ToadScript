@@ -144,10 +144,6 @@ int ts_find_math_dispatch(ts_mir_compiler_t *c, const char *name, size_t argc,
   *import = *(MIR_item_t *)(ext_base + entry->import_offset);
   return 1;
 }
-static ts_compiled_func_t *ts_find_hof_specialized_call(ts_mir_compiler_t *c,
-                                                        toad_node_t *call_node,
-                                                        int numeric_arg_indices[16],
-                                                        size_t *numeric_arg_count);
 static MIR_reg_t ts_emit_assignment(ts_mir_compiler_t *c, toad_node_t *node);
 static int ts_compile_data_access_and_assignment(ts_mir_compiler_t *c, toad_node_t *node,
                                                  MIR_reg_t *out);
@@ -429,6 +425,7 @@ static int ts_call_name_needs_value_eval(const char *name) {
          ts_name_starts_with(name, "csv.") ||
          ts_name_starts_with(name, "os.") ||
          ts_name_starts_with(name, "map.") ||
+         ts_name_starts_with(name, "worker.") ||
          ts_name_starts_with(name, "parser.json_") ||
          ts_name_starts_with(name, "parser.xml_") ||
          ts_name_starts_with(name, "parser.csv_") ||
@@ -475,7 +472,8 @@ int ts_runtime_call_needs_value_eval(ts_mir_compiler_t *c, const char *name,
   MIR_item_t import = NULL;
   if (!c || !name) return 0;
   if (ts_find_math_dispatch(c, name, argc, &proto, &import)) return 0;
-  return ts_call_name_needs_value_eval(name) || ts_resolves_runtime_func(c, name);
+  return ts_call_name_needs_value_eval(name) || ts_resolves_runtime_func(c, name) ||
+         ts_mir_is_async_function(c, name);
 }
 
 int ts_expr_list_contains_value_call(ts_mir_compiler_t *c, size_t count,
@@ -503,7 +501,7 @@ int ts_expr_contains_value_call(ts_mir_compiler_t *c, toad_node_t *node) {
 
   case TOAD_NODE_FUNCTION_CALL:
     if (node->data.function.name && strcmp(node->data.function.name, "await") == 0) {
-      return 0;
+      return 1;
     }
     if (ts_runtime_call_needs_value_eval(c, node->data.function.name,
                                          node->data.function.arg_count)) {
@@ -549,6 +547,7 @@ int ts_expr_contains_value_call(ts_mir_compiler_t *c, toad_node_t *node) {
                                             node->data.member_call.args);
 
   case TOAD_NODE_BINARY_OP:
+    if (node->data.binary.op == toad_TOKEN_NULLISH) return 1;
     if (ts_binary_is_null_eq_compare(node)) return 1;
     return ts_expr_contains_value_call(c, node->data.binary.left) ||
            ts_expr_contains_value_call(c, node->data.binary.right);
@@ -1521,6 +1520,12 @@ MIR_reg_t ts_compile_expr(ts_mir_compiler_t *c, toad_node_t *node) {
     return ts_mir_get_or_create_reg(c, node->data.variable.name);
 
   case TOAD_NODE_BINARY_OP: {
+    /* Preserve null-only/value-preserving short-circuit semantics through the
+     * managed value bridge until MIR has a first-class nullable value type. */
+    if (node->data.binary.op == toad_TOKEN_NULLISH) {
+      return ts_emit_runtime_value_node(c, node);
+    }
+
     /*  Unary operators (left == NULL) */
     if (node->data.binary.left == NULL) {
       MIR_reg_t operand = ts_compile_expr(c, node->data.binary.right);
@@ -1766,6 +1771,12 @@ MIR_reg_t ts_compile_expr(ts_mir_compiler_t *c, toad_node_t *node) {
     size_t argc = node->data.function.arg_count;
     const char *name = node->data.function.name;
     if (!name) return 0;
+    /* A budgeted Host call must not use a direct MIR-to-MIR edge for a script
+     * function: that edge never enters eval_script_function and therefore
+     * bypasses the Host recursion/stack safe point.  Keep numeric arguments on
+     * the ordinary runtime dispatch path below.  It calls toad_call_internal,
+     * which propagates the attached safe-point callback while avoiding the
+     * considerably heavier value-expression bridge. */
     MIR_reg_t hof_res = ts_try_emit_hof_specialized_call(c, node);
     if (hof_res) return hof_res;
     const char *alias_name = ts_find_func_alias(c, name);
@@ -1794,7 +1805,8 @@ MIR_reg_t ts_compile_expr(ts_mir_compiler_t *c, toad_node_t *node) {
 
     /*  Check if function was compiled as native MIR */
     ts_compiled_func_t *cf = ts_find_compiled_func(c, name);
-    if (cf && cf->arg_count == argc) {
+    if (!c->lowering_policy.budgeted && cf && cf->arg_count == argc &&
+        (!c->lowering_policy.guard_recursive || !cf->recursive)) {
       MIR_reg_t call_res = ts_emit_compiled_func_call(c, cf, argc, arg_regs);
       if (call_res) return call_res;
     }
@@ -2139,6 +2151,27 @@ done:
   return valid;
 }
 
+static void ts_emit_worker_loop_tick(ts_mir_compiler_t *c, MIR_label_t exit) {
+  if (!c->lowering_policy.budgeted) return;
+  MIR_reg_t proceed = ts_mir_new_temp_ireg(c);
+  MIR_append_insn(c->ctx, c->func,
+                  MIR_new_call_insn(c->ctx, 4,
+                                   MIR_new_ref_op(c->ctx, c->ext.worker_loop_tick_proto),
+                                   MIR_new_ref_op(c->ctx, c->ext.worker_loop_tick_import),
+                                   MIR_new_reg_op(c->ctx, proceed), MIR_new_reg_op(c->ctx, c->ctx_reg)));
+  MIR_append_insn(c->ctx, c->func,
+                  MIR_new_insn(c->ctx, MIR_BEQ, MIR_new_label_op(c->ctx, exit),
+                               MIR_new_reg_op(c->ctx, proceed), MIR_new_int_op(c->ctx, 0)));
+}
+
+void ts_emit_script_definition(ts_mir_compiler_t *c, toad_node_t *node) {
+  MIR_append_insn(c->ctx, c->func,
+                  MIR_new_call_insn(c->ctx, 4, MIR_new_ref_op(c->ctx, c->ext.define_func_proto),
+                                   MIR_new_ref_op(c->ctx, c->ext.define_func_import),
+                                   MIR_new_reg_op(c->ctx, c->ctx_reg),
+                                   MIR_new_uint_op(c->ctx, (uint64_t)(uintptr_t)node)));
+}
+
 void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node) {
   if (!c || c->failed || !node) return;
 
@@ -2233,6 +2266,7 @@ void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node) {
 
     MIR_append_insn(c->ctx, c->func, loop_label);
     ts_compile_branch_false(c, node->data.while_loop.condition, end_label);
+    ts_emit_worker_loop_tick(c, end_label);
     if (!c->failed && node->data.while_loop.body)
       ts_compile_stmt(c, node->data.while_loop.body);
     if (!c->failed)
@@ -2274,6 +2308,7 @@ void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node) {
     MIR_append_insn(c->ctx, c->func, loop_label);
     if (node->data.for_loop.condition)
       ts_compile_branch_false(c, node->data.for_loop.condition, end_label);
+    ts_emit_worker_loop_tick(c, end_label);
     if (!c->failed && node->data.for_loop.body)
       ts_compile_stmt(c, node->data.for_loop.body);
     if (!c->failed)
@@ -2318,6 +2353,7 @@ void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node) {
     if (!loop_frame) goto do_while_state_cleanup;
 
     MIR_append_insn(c->ctx, c->func, loop_label);
+    ts_emit_worker_loop_tick(c, end_label);
     if (node->data.do_while.body) ts_compile_stmt(c, node->data.do_while.body);
     if (!c->failed)
       (void)ts_mir_managed_slot_snapshot_capture(c, first_slot, &body_state);
@@ -2387,17 +2423,9 @@ void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node) {
     break;
   }
 
-  /* Phase 6+9: Function definition — already compiled in pre-scan, just register in env */
-  case TOAD_NODE_FUNCTION_DEFINITION: {
-    /* The MIR function was already compiled during ts_prescan_functions.
-     * Register it in env so runtime helper dispatch and reflection see it. */
-    MIR_append_insn(c->ctx, c->func,
-                    MIR_new_call_insn(c->ctx, 4, MIR_new_ref_op(c->ctx, c->ext.define_func_proto),
-                                      MIR_new_ref_op(c->ctx, c->ext.define_func_import),
-                                      MIR_new_reg_op(c->ctx, c->ctx_reg),
-                                      MIR_new_uint_op(c->ctx, (uint64_t)(uintptr_t)node)));
+  case TOAD_NODE_FUNCTION_DEFINITION:
+    if (!c->lowering_policy.budgeted) ts_emit_script_definition(c, node);
     break;
-  }
 
   /* For-in: native compilation for pre-bound vectors; other collections are unsupported. */
   case TOAD_NODE_FOR_IN: {

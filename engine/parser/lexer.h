@@ -26,6 +26,14 @@ typedef struct {
 void toad_lexer_init(toad_lexer_t *lexer, const char *input, size_t length);
 int  toad_lexer_next(toad_lexer_t *lexer, toad_token_t *token);
 
+typedef enum {
+    TOAD_TEMPLATE_UNTERMINATED,
+    TOAD_TEMPLATE_EXPRESSION,
+    TOAD_TEMPLATE_END
+} toad_template_boundary_t;
+
+toad_template_boundary_t toad_lexer_template_text(toad_lexer_t *lexer, toad_token_t *text);
+
 #ifdef __cplusplus
 }
 #endif

@@ -82,22 +82,20 @@ slate build --preset debug-tests --target test_script_mir_core --build-dir build
 valgrind --leak-check=full --show-leak-kinds=all build/mir-debug/bin/test_script_mir_core
 ```
 
-### 使用 AddressSanitizer（Linux Clang）
+### 使用 AddressSanitizer
 
-在本地 `slate.json` 的 `presets` 中添加一个带插桩的调试 preset。
-
-```json
-{
-  "asan-tests": {
-    "inherits": "debug-tests",
-    "config": "asan-tests",
-    "options": {"sanitizers": "address"}
-  }
-}
-```
+Linux 使用 Clang 和项目自带的 `asan-tests` preset。
 
 ```sh
-slate test --preset asan-tests --compiler clang --filter test_script_mir_core
+slate test --preset asan-tests --compiler clang --filter test_script_worker_pool
+```
+
+Windows 使用 LLVM-MinGW，并在运行 Slate 前将 `LLVM_MINGW_ROOT` 的 `bin`
+目录加入当前进程的 PATH，以便加载 AddressSanitizer DLL。
+
+```powershell
+$env:Path = "$env:LLVM_MINGW_ROOT/bin;$env:Path"
+slate test --preset asan-tests --filter test_script_worker_pool
 ```
 
 ---

@@ -398,8 +398,21 @@ double ts_mir_member_get_assign(void *ctx_ptr, const char *target_name, const ch
   return ts_mir_numeric_value(value);
 }
 
+static int64_t ts_mir_worker_loop_tick(void *ctx_ptr) {
+  toad_script_ctx_t *ctx = ctx_ptr;
+  return !ctx->env.aborted && ts_host_safe_point(ctx, TOAD_SAFE_POINT_LOOP, 1) == 0;
+}
+
 void ts_mir_init_externals(ts_mir_compiler_t *c) {
   MIR_context_t ctx = c->ctx;
+
+  if (c->lowering_policy.budgeted) {
+    MIR_type_t result = MIR_T_I64;
+    MIR_var_t arg = {MIR_T_P, "ctx", 0};
+    c->ext.worker_loop_tick_proto =
+        MIR_new_proto_arr(ctx, ts_mir_prefixed_item_name(c, "p_worker_loop_tick"), 1, &result, 1, &arg);
+    c->ext.worker_loop_tick_import = MIR_new_import(ctx, "ts_mir_worker_loop_tick");
+  }
 
   /* fmod(double, double) -> double */
   {
@@ -1012,6 +1025,7 @@ void ts_mir_load_externals(MIR_context_t ctx) {
   MIR_load_external(ctx, "fmin", (void *)fmin);
 
   /* Runtime bridge functions */
+  MIR_load_external(ctx, "ts_mir_worker_loop_tick", (void *)ts_mir_worker_loop_tick);
   MIR_load_external(ctx, "ts_mir_load_var", (void *)ts_mir_load_var);
   MIR_load_external(ctx, "ts_mir_store_var", (void *)ts_mir_store_var);
   MIR_load_external(ctx, "ts_mir_assign_var", (void *)ts_mir_assign_var);

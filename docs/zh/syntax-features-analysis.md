@@ -8,7 +8,7 @@ Toad 已经从表达式求值器演进为一门动态类型脚本语言。它的
 
 - C/JavaScript 风格块结构：`{ ... }`
 - 动态类型变量：`var` / `let` / 隐式赋值
-- 函数声明：`func name(args) { ... }`
+- 函数声明：`function name(args) { ... }`
 - 现代表达式语法：箭头函数、解构、spread、optional chaining、pipe
 - class/interface OOP：类、接口、继承、`super`、访问控制、重载
 
@@ -24,7 +24,7 @@ Toad 已经从表达式求值器演进为一门动态类型脚本语言。它的
 | list | `list("x", 1, map{})` | 异构集合 |
 | map | `map{name: "Alice"}` | 键值结构 |
 | object | parser 返回值 | 宿主模块产出的 plain record object |
-| null | `null`, `nil` | 空值 |
+| null | `null` | 空值 |
 | class value / instance | `Counter`, `Counter(1)` | OOP 运行时值 |
 
 类型内省函数包括 `typeof`、`is_number`、`is_string`、`is_vector`、`is_map`、`is_object`、`is_list`、`is_null`。
@@ -64,9 +64,10 @@ var map{name, age} = map{name: "Alice", age: 30};
 基础操作符：
 
 - 算术：`+ - * / % ^`
-- 比较：`== != <> < <= > >=`
+- 比较：`== != < <= > >=`
 - 逻辑：`and or not`，以及 `&& || !`
 - 成员访问：`.`、`?.`
+- 空值合并：`??`（只把 `null` 视为空值，并短路右侧）
 - 索引和切片：`v[i]`、`v[start..end]`
 - 三元表达式：`cond ? a : b`
 - spread：`...xs`
@@ -78,6 +79,7 @@ var map{name, age} = map{name: "Alice", age: 30};
 ```javascript
 var label = score > 80 ? "A" : "B";
 var city = user?.address?.city;
+var timeout = configured ?? 30;
 var out = [1, -2, 3] |> filter(x => x > 0) |> map(x => x * 10);
 ```
 
@@ -88,7 +90,7 @@ var out = [1, -2, 3] |> filter(x => x > 0) |> map(x => x * 10);
 ```javascript
 if (x > 0) {
     print("positive");
-} elif (x == 0) {
+} else if (x == 0) {
     print("zero");
 } else {
     print("negative");
@@ -134,7 +136,7 @@ try {
 命名函数：
 
 ```javascript
-func add(a, b) {
+function add(a, b) {
     return a + b;
 }
 ```
@@ -142,7 +144,7 @@ func add(a, b) {
 匿名函数和箭头函数：
 
 ```javascript
-var square = func(x) { return x * x; };
+var square = function(x) { return x * x; };
 var double = x => x * 2;
 var add = (a, b) => a + b;
 var make = () => map{id: 1};
@@ -151,13 +153,13 @@ var make = () => map{id: 1};
 还支持默认参数、递归和闭包：
 
 ```javascript
-func greet(name = "world") {
+function greet(name = "world") {
     return "hello " + name;
 }
 
-func makeCounter() {
+function makeCounter() {
     var count = 0;
-    return func() {
+    return function() {
         count += 1;
         return count;
     };
@@ -258,7 +260,6 @@ Toad 当前对外执行模型是“全部 MIR”：同一份 AST 经过验证后
 
 以下能力目前不应当作为已完成语法宣传：
 
-- `async` / `await` 语法糖
 - `yield` / generator，grammar 中仍标为暂时禁用
 - 属性式 getter/setter
 - 包管理器、REPL、调试器、profiler 等工具链能力
@@ -271,6 +272,9 @@ Toad 当前语法可以概括为：
 
 下一阶段语法层面更适合补齐：
 
-- `async` / `await` 语法糖
 - 错误栈和调试体验
 - grammar、language guide、测试之间的一致性清理
+
+`async function` 已支持 Task 调度。调用返回
+`AsyncHandle`，`await` 消费句柄并取得结果，或在等待方抛出任务异常。
+具体契约见 [语言参考](../grammar.md#async-functions-and-await)。

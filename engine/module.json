@@ -71,8 +71,8 @@
       "sources": {
         "files": [
           "src/grammar/parser.c",
-          "$builddir/engine/lexer_gen.c",
-          "$builddir/engine/toad/detail/grammar_gen.c"
+          "src/grammar/recursive_parser.c",
+          "$builddir/engine/lexer_gen.c"
         ]
       },
       "public": {
@@ -83,23 +83,6 @@
         "includeDirs": ["parser", "$builddir/engine", "src"]
       },
       "preTasks": [
-        {
-          "name": "grammar_input",
-          "builtin": "copy_if_different",
-          "inputs": ["parser/grammar.y"],
-          "outputs": ["$builddir/engine/toad/detail/grammar_gen.y"]
-        },
-        {
-          "name": "grammar",
-          "tool": "lemon",
-          "inputs": [
-            "$builddir/engine/toad/detail/grammar_gen.y",
-            "${envPath:LEMON_ROOT}/bin/lemon${host:exe}",
-            "${envPath:LEMON_ROOT}/share/lemon/lempar.c"
-          ],
-          "outputs": ["$builddir/engine/toad/detail/grammar_gen.c", "$builddir/engine/toad/detail/grammar_gen.h"],
-          "args": ["-T${envPath:LEMON_ROOT}/share/lemon/lempar.c", "$builddir/engine/toad/detail/grammar_gen.y"]
-        },
         {
           "name": "lexer",
           "tool": "re2c",

@@ -32,7 +32,7 @@ Unsupported lowering forms must return explicit errors. The host may explicitly 
 ## Core Components
 
 - `engine/parser/lexer.re`: lexer source.
-- `engine/parser/grammar.y`: grammar and AST construction.
+- `engine/src/grammar/recursive_parser.c` handles grammar and AST construction.
 - `engine/include/toad/types.h`: AST and runtime value definitions.
 - `engine/src/validate.c`: semantic validation.
 - `script/src/script.c`: host API, context lifetime, imports, plugins, bindings.

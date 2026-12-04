@@ -195,6 +195,22 @@ toad_script_status_t ts_host_validate_value_views(const toad_script_value_view_t
                                                    size_t count,
                                                    const ts_host_value_limits_t *limits);
 
+/* The returned view and all its descendants belong to arena. */
+toad_script_status_t ts_host_clone_value_view(mem_pool_t *arena,
+                                               const toad_script_value_view_t *value,
+                                               const ts_host_value_limits_t *limits,
+                                               toad_script_value_view_t *out);
+/* Like clone_value_view, also consumes the measured nodes and bytes on success. */
+toad_script_status_t ts_host_clone_value_view_bounded(mem_pool_t *arena,
+                                                        const toad_script_value_view_t *value,
+                                                        ts_host_value_limits_t *remaining,
+                                                        toad_script_value_view_t *out);
+/* The view borrows scalar buffers from value and descriptors from arena. */
+toad_script_status_t ts_host_view_from_engine(mem_pool_t *arena,
+                                               const toad_value_t *value,
+                                               const ts_host_value_limits_t *limits,
+                                               toad_script_value_view_t *out);
+
 /* Convert into target_ctx's engine ownership domain. On success the caller
  * owns out_value and must destroy it before target_ctx; on failure out_value
  * is TOAD_VAL_NULL and owns no resource. */
@@ -228,6 +244,10 @@ toad_script_status_t ts_host_result_check_context(const toad_script_result_t *re
 
 /* Internal test/instance seams over immutable module-owned state. */
 size_t ts_host_module_export_count(const toad_script_module_t *module);
+toad_script_status_t ts_host_module_compile_worker(
+    toad_script_ctx_t *ctx, toad_script_string_view_t source, toad_node_t **ast,
+    const toad_script_module_options_t *options, toad_script_interrupt_fn interrupt,
+    void *interrupt_data, toad_script_result_t *result, toad_script_module_t **out_module);
 const char *ts_host_module_export_name(const toad_script_module_t *module, size_t index);
 uint32_t ts_host_module_export_arity(const toad_script_module_t *module, size_t index);
 size_t ts_host_module_parse_count(const toad_script_module_t *module);
@@ -255,6 +275,11 @@ ts_host_module_compile_test_parse_oom(toad_script_ctx_t *ctx, toad_script_string
                                       toad_script_module_t **out_module);
 toad_script_status_t ts_host_module_test_ast_usage(toad_node_t *root,
                                                     const toad_script_module_options_t *options);
+
+toad_script_status_t ts_host_instance_create_worker(
+    toad_script_module_t *module, const toad_script_instance_options_t *options,
+    const toad_script_call_options_t *initializer_options, toad_script_result_t *result,
+    toad_script_instance_t **out_instance);
 
 /* Narrow Task 4 seams prove fixed mode and isolated runtime state. Generic
  * value marshalling remains outside this layer until Task 5. */

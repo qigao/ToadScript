@@ -124,7 +124,7 @@ suite("CMeta native modules attached to Host contexts") {
     check_equal(host.attach(host.load(MAINTENANCE_PATH)), TOAD_SCRIPT_STATUS_OK);
     check_equal(
         host.compile(
-            "func calculate(x){return "
+            "function calculate(x){return "
             "plant_cost(plant_normalize(x,2.0),10.0)+plant_limit();};export(\"calculate\");"),
         TOAD_SCRIPT_STATUS_OK);
     for (auto mode : {TOAD_SCRIPT_EXEC_INTERPRETER, TOAD_SCRIPT_EXEC_JIT}) {
@@ -142,7 +142,7 @@ suite("CMeta native modules attached to Host contexts") {
   it("preserves bool results and rejects mismatched integer arguments") {
     Host host;
     check_equal(host.attach(host.load(CALIBRATION_PATH)), TOAD_SCRIPT_STATUS_OK);
-    check_equal(host.compile("func calculate(x){return plant_positive(x);};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(x){return plant_positive(x);};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     for (auto mode : {TOAD_SCRIPT_EXEC_INTERPRETER, TOAD_SCRIPT_EXEC_JIT}) {
       host.instantiate(mode);
@@ -166,7 +166,7 @@ suite("CMeta native modules attached to Host contexts") {
   it("rejects lossy integer promotion and bool coercion without changing module bindings") {
     Host host;
     check_equal(host.attach(host.load(CALIBRATION_PATH)), TOAD_SCRIPT_STATUS_OK);
-    check_equal(host.compile("func calculate(x){return plant_gain(x);};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(x){return plant_gain(x);};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     for (auto mode : {TOAD_SCRIPT_EXEC_INTERPRETER, TOAD_SCRIPT_EXEC_JIT}) {
       host.instantiate(mode);
@@ -194,7 +194,7 @@ suite("CMeta native modules attached to Host contexts") {
     Host host;
     check_equal(host.attach(host.load(CALIBRATION_PATH)), TOAD_SCRIPT_STATUS_OK);
     check_equal(
-        host.compile("func calculate(){return plant_normalize(1.0,0.0);};export(\"calculate\");"),
+        host.compile("function calculate(){return plant_normalize(1.0,0.0);};export(\"calculate\");"),
         TOAD_SCRIPT_STATUS_OK);
     for (auto mode : {TOAD_SCRIPT_EXEC_INTERPRETER, TOAD_SCRIPT_EXEC_JIT}) {
       host.instantiate(mode);
@@ -206,14 +206,14 @@ suite("CMeta native modules attached to Host contexts") {
     Host host;
     check_equal(host.attach(host.load(SCALARS_PATH)), TOAD_SCRIPT_STATUS_OK);
     const char *sources[] = {
-        "func helper(x){return native_enabled(x);};func calculate(x){return "
+        "function helper(x){return native_enabled(x);};function calculate(x){return "
         "helper(x);};export(\"calculate\");",
-        "func helper(x){return native_counter(x);};func calculate(x){return "
+        "function helper(x){return native_counter(x);};function calculate(x){return "
         "helper(x);};export(\"calculate\");",
-        "func helper(x){return native_sample(x);};func calculate(x){return "
+        "function helper(x){return native_sample(x);};function calculate(x){return "
         "helper(x);};export(\"calculate\");",
-        "func calculate(){native_notify();return native_notified();};export(\"calculate\");",
-        "func calculate(){return native_notify();};export(\"calculate\");"};
+        "function calculate(){native_notify();return native_notified();};export(\"calculate\");",
+        "function calculate(){return native_notify();};export(\"calculate\");"};
     for (unsigned kind = 0; kind < sizeof(sources) / sizeof(sources[0]); ++kind) {
       check_equal(host.compile(sources[kind]), TOAD_SCRIPT_STATUS_OK);
       for (auto mode : {TOAD_SCRIPT_EXEC_INTERPRETER, TOAD_SCRIPT_EXEC_JIT}) {
@@ -254,9 +254,9 @@ suite("CMeta native modules attached to Host contexts") {
     add_echo(host, "plant_gain");
     check_equal(host.attach(plugin), TOAD_SCRIPT_STATUS_INVALID_STATE);
     check_equal(
-        host.compile("func calculate(x){return plant_normalize(x,2.0);};export(\"calculate\");"),
+        host.compile("function calculate(x){return plant_normalize(x,2.0);};export(\"calculate\");"),
         TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
-    check_equal(host.compile("func calculate(x){return plant_gain(x);};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(x){return plant_gain(x);};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     host.instantiate(TOAD_SCRIPT_EXEC_INTERPRETER);
     toad_script_value_view_t input{}, output{};
@@ -283,7 +283,7 @@ suite("CMeta native modules attached to Host contexts") {
     std::thread worker([&] { other = host.attach(plugin); });
     worker.join();
     check_equal(other, TOAD_SCRIPT_STATUS_WRONG_THREAD);
-    check_equal(host.compile("func calculate(x){return x;};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(x){return x;};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     check_equal(host.attach(plugin), TOAD_SCRIPT_STATUS_INVALID_STATE);
     host.close_module();
@@ -294,7 +294,7 @@ suite("CMeta native modules attached to Host contexts") {
     check_equal(host.attach(host.load(INTERFACE_PATH)), TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
     check_equal(host.attach(host.load(UNKNOWN_PATH)), TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
     check_equal(
-        host.compile("func calculate(){return native_admissible();};export(\"calculate\");"),
+        host.compile("function calculate(){return native_admissible();};export(\"calculate\");"),
         TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
   }
   it("preserves a full callback table and recovers after the owner frees capacity") {
@@ -315,7 +315,7 @@ suite("CMeta native modules attached to Host contexts") {
     Host host;
     size_t plugin = host.load(MAINTENANCE_PATH);
     check_equal(host.attach(plugin), TOAD_SCRIPT_STATUS_OK);
-    check_equal(host.compile("func calculate(){return plant_limit();};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(){return plant_limit();};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     host.instantiate(TOAD_SCRIPT_EXEC_JIT);
     host.stop(plugin);
@@ -347,7 +347,7 @@ suite("CMeta native modules attached to Host contexts") {
     Host host;
     size_t plugin = host.load(MAINTENANCE_PATH);
     check_equal(host.attach(plugin), TOAD_SCRIPT_STATUS_OK);
-    check_equal(host.compile("func calculate(){return plant_limit();};export(\"calculate\");"),
+    check_equal(host.compile("function calculate(){return plant_limit();};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
     host.instantiate(TOAD_SCRIPT_EXEC_INTERPRETER);
     host.stop(plugin);

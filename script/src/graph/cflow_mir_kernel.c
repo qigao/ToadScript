@@ -147,7 +147,7 @@ bool ts_cflow_mir_kernel_bind(toad_script_ctx_t *runtime_ctx,
   compiler.ts_ctx = runtime_ctx;
   compiler.ast_root = (toad_node_t *)lambda;
   compiler.lowering_policy =
-      (ts_mir_lowering_policy_t){TS_MIR_HOST_SLOTS_DISABLED, NULL};
+      (ts_mir_lowering_policy_t){TS_MIR_HOST_SLOTS_DISABLED, NULL, 0, 0};
   snprintf(compiler.item_prefix, sizeof(compiler.item_prefix), "ts_cflow");
   ts_mir_init_externals(&compiler);
 

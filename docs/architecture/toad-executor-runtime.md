@@ -3,19 +3,52 @@
 ## Decision
 
 Toad no longer accepts or stores a CoroNet context, cancellation token,
-or callback-post executor. Each `toad_script_ctx_t` owns one Salts coroutine
-executor with exactly one shard and one re-entrant context evaluation mutex
+or callback-post executor. Each context created by the public initialization
+API owns a Salts coroutine executor with one shard and a re-entrant evaluation mutex
 (`env_mutex`). Script tasks and timers run only on that shard, and both host
 thread execution and shard callbacks serialize root-environment access via
 `env_mutex` (releasing it across every coroutine yield/await suspension). An
 Engine environment is therefore never concurrently evaluated by two threads or
 callbacks.
 
+The private Worker context runs the synchronous Host module and instance APIs
+on its owning OS thread. Worker execution uses that thread directly.
+
+A Task waiting for a Worker registers its await with the Task scheduler and the
+Worker slot. The pool mutex protects the join claim and the borrowed await
+handle. Completion and Task cancellation can both signal the await. The
+resumed Task detaches it before consuming the result or abandoning the join.
+Context teardown closes Worker admission, drains the executor and joins the
+Worker threads before destroying the executor.
+
 > [!NOTE]
 > Network I/O in `modules/net` (`CHttp`) is currently synchronous and
 > caller-driven. Invoking blocking HTTP/WebSocket calls inside a task or timer
 > blocks the sole executor shard until the I/O returns or times out; cooperative
 > cancellation does not interrupt in-flight `CHttp` socket waits.
+
+## Language-level async
+
+The parser lowers `async function` to a parameter-binding function that submits
+its body as a callback through an internal call. Both MIR modes use the
+managed-value path for the resulting `AsyncHandle`. The callback carries a
+retained closure snapshot with its syntax and captured bindings. The Task slot
+owns the callback from admission through completion and retains the result and
+exception until consumption. The Task capacity and memory policy bound admission.
+
+Each async slot accepts one await claim. A host thread waits for the
+executor finalizer with the evaluation mutex released. A coroutine waits
+through the executor's suspension slot and detaches its waiter before resuming
+or reporting cancellation. The consumer copies the result or thrown value into
+the receiving environment and returns the slot to the registry. An outstanding
+async handle prevents registry resizing. Context shutdown follows the Task
+cancellation and drain protocol.
+
+The earlier syntax discarded the modifier and ran the body synchronously.
+Use an ordinary `function` for synchronous calls or await the handle at the result
+boundary. The MIR tests cover admission, nested awaits, cancellation, managed
+results, and exception propagation. A rollback must restore the parser, MIR
+dispatch, Task registry and associated tests together.
 
 ## Data and ownership protocol
 

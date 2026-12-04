@@ -123,7 +123,7 @@ spec("toad_script_scientific") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
           // Define f(x) = x^2, integrate from 0 to 3 → should be 9
-          "func f(x) { return x * x; }; "
+          "function f(x) { return x * x; }; "
           "area = integrate(\"f\", 0, 3, 1000); "
           // derivative of x^2 at x=2 → should be 4
           "slope = derivative(\"f\", 2);";
@@ -737,8 +737,8 @@ spec("toad_script_scientific") {
       const char *script =
           "var data = map{"
           "name:\"Ada\","
-          "emit:func(raw) { return \"{{name}}\"; },"
-          "wrap:func(raw) { return \"[{{name}}:\" + raw + \"]\"; }"
+          "emit:function(raw) { return \"{{name}}\"; },"
+          "wrap:function(raw) { return \"[{{name}}:\" + raw + \"]\"; }"
           "};"
           "var rendered = template_render(\"{{emit}} {{#wrap}}inside{{/wrap}}\", data);";
       int res = toad_script_run(ctx, script);
@@ -791,8 +791,8 @@ spec("toad_script_scientific") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
           "var data = map{"
-          "num:func(raw) { return 42; },"
-          "null_value:func(raw) { return null; }"
+          "num:function(raw) { return 42; },"
+          "null_value:function(raw) { return null; }"
           "};"
           "var rendered = template_render(\"{{num}}/{{null_value}}\", data);";
       int res = toad_script_run(ctx, script);
@@ -828,7 +828,7 @@ spec("toad_script_scientific") {
     it("should expose core regex functions without loading a plugin") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "var h = regex.compile(\"[0-9]+\"); "
-                           "func has_digits(s) { return regex.search(h, s); } "
+                           "function has_digits(s) { return regex.search(h, s); } "
                            "var full = regex.match(h, \"12345\"); "
                            "var no_full = regex.match(h, \"123abc\"); "
                            "var pos = has_digits(\"abc123def\"); "
@@ -1487,7 +1487,7 @@ spec("toad_script_scientific") {
           "rows = list(map{id:1, group:\"a\", value:10}, map{id:2, group:\"a\", value:20}, "
           "map{id:3, group:\"b\", value:5}); "
           "right = list(map{id:1, name:\"one\"}, map{id:3, name:\"three\"}); "
-          "func keep_big(row) { return row.value > 9; } "
+          "function keep_big(row) { return row.value > 9; } "
           "sel = table.select(rows, \"id\", \"value\"); "
           "flt = table.filter(rows, \"keep_big\"); "
           "grp = table.groupby(rows, \"group\", \"value\", \"mean\"); "

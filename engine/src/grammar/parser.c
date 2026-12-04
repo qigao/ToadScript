@@ -5,13 +5,9 @@
  */
 
 #include "../internal.h"
-#include "../../parser/lexer.h"
 #include <toad/detail/grammar_gen.h>
 
-void toadParse(void *yyp, int yymajor, toad_token_t yyminor, toad_parse_ctx_t *ctx);
-void *toadParseAlloc(void *(*mallocProc)(size_t));
-void toadParseFree(void *p, void (*freeProc)(void*));
-void toadParseTrace(FILE *TraceFILE, char *zTracePrompt);
+void toad_parse_source(const char *input, size_t length, toad_parse_ctx_t *ctx);
 
 
 // Deep copy an AST node and its children into a new arena
@@ -226,8 +222,21 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
         case TOAD_NODE_TEMPLATE_STRING:
             if (src->data.template_string.template_str) {
                 dst->data.template_string.template_str = mem_strdup(dest_arena, src->data.template_string.template_str);
+                if (!dst->data.template_string.template_str) return NULL;
             }
             dst->data.template_string.len = src->data.template_string.len;
+            dst->data.template_string.parts = NULL;
+            if (src->data.template_string.part_count) {
+                size_t count = src->data.template_string.part_count;
+                if (count > SIZE_MAX / sizeof(toad_node_t *)) return NULL;
+                dst->data.template_string.parts = mem_alloc(dest_arena, count * sizeof(toad_node_t *));
+                if (!dst->data.template_string.parts) return NULL;
+                for (size_t i = 0; i < count; ++i) {
+                    toad_node_t *part = toad_node_copy(src->data.template_string.parts[i], dest_arena);
+                    if (!part) return NULL;
+                    dst->data.template_string.parts[i] = part;
+                }
+            }
             break;
 
         case TOAD_NODE_TRY_CATCH:
@@ -553,44 +562,9 @@ toad_node_t *toad_parse_ext(const char *input, size_t length,
     if (!input) return NULL;
     if (length == 0) length = strlen(input);
 
-    toad_lexer_t lexer;
-    toad_lexer_init(&lexer, input, length);
-
-    toad_parse_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    toad_parse_ctx_t ctx = {0};
     ctx.arena = arena;
-
-    void *parser = toadParseAlloc(malloc);
-    if (!parser) {
-        if (error) *error = 1;
-        return NULL;
-    }
-
-    toad_token_t token;
-    memset(&token, 0, sizeof(token));
-    int ret;
-    while ((ret = toad_lexer_next(&lexer, &token)) > 0) {
-        toadParse(parser, ret, token, &ctx);
-        if (ctx.fatal_error) break;
-    }
-
-    if (ret < 0) {
-        ctx.error = 1;
-        ctx.fatal_error = 1;
-        if (ctx.error_msg[0] == '\0') {
-            if (lexer.error[0] != '\0') {
-                snprintf(ctx.error_msg, sizeof(ctx.error_msg), "%s", lexer.error);
-            } else {
-                snprintf(ctx.error_msg, sizeof(ctx.error_msg), "Lexer error at line %d", lexer.line);
-            }
-        }
-    } else if (!ctx.fatal_error) {
-        toad_token_t end_token;
-        memset(&end_token, 0, sizeof(end_token));
-        toadParse(parser, 0, end_token, &ctx);
-    }
-
-    toadParseFree(parser, free);
+    toad_parse_source(input, length, &ctx);
 
     if (error) *error = ctx.error;
     if (ctx.error && error_msg && error_msg_len > 0) {
@@ -722,6 +696,12 @@ size_t toad_node_count(const toad_node_t *node) {
             count += toad_node_count(node->data.spread.child);
             break;
 
+        case TOAD_NODE_TEMPLATE_STRING:
+            for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+                count += toad_node_count(node->data.template_string.parts[i]);
+            }
+            break;
+
         case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
             count += toad_node_count(node->data.destructuring.targets);
             count += toad_node_count(node->data.destructuring.value);
@@ -781,7 +761,6 @@ size_t toad_node_count(const toad_node_t *node) {
         case TOAD_NODE_INTEGER:
         case TOAD_NODE_VARIABLE:
         case TOAD_NODE_STRING:
-        case TOAD_NODE_TEMPLATE_STRING:
         case TOAD_NODE_THIS:
         case TOAD_NODE_NULL:
             break;
@@ -896,6 +875,13 @@ size_t toad_node_depth(const toad_node_t *node) {
             d = toad_node_depth(node->data.spread.child); if (d > max_d) max_d = d;
             break;
 
+        case TOAD_NODE_TEMPLATE_STRING:
+            for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+                d = toad_node_depth(node->data.template_string.parts[i]);
+                if (d > max_d) max_d = d;
+            }
+            break;
+
         case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
             d = toad_node_depth(node->data.destructuring.targets); if (d > max_d) max_d = d;
             d = toad_node_depth(node->data.destructuring.value); if (d > max_d) max_d = d;
@@ -951,7 +937,6 @@ size_t toad_node_depth(const toad_node_t *node) {
         case TOAD_NODE_INTEGER:
         case TOAD_NODE_VARIABLE:
         case TOAD_NODE_STRING:
-        case TOAD_NODE_TEMPLATE_STRING:
         case TOAD_NODE_THIS:
         case TOAD_NODE_NULL:
             break;

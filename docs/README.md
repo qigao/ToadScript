@@ -20,6 +20,7 @@ It is not a full TypeScript implementation and does not try to replace Pandas/Nu
 - **[Native Module Example](../examples/native_modules/README.md)** - Compose C/C++ CMeta plugins in a closed Host module
 - **[Module Documentation](modules/)** - Domain-specific module guides
 - **[Architecture](advanced/architecture.md)** - Internal design and implementation
+- **[Worker parallel execution](advanced/workers.md)** - Worker functions, handles, and Task integration
 - **[DSL Charter](DSL_CHARTER.md)** - Language scope, semantic contracts, and roadmap
 
 ### Quick Reference

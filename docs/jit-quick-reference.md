@@ -58,7 +58,7 @@ toad_script_free(ctx);
 | For-in 循环 | ✅ | ✅ | 快 |
 | 常量 (const) | ✅ | ✅ | 快 |
 | 异常处理 | ⚠️ | ✅ | helper |
-| async/await 语法糖 | ⚠️ | ✅ | helper |
+| Task 调度的 `async function` 与 `await` | ✅ | ✅ | executor |
 
 **图例**: ✅ 完全支持 | ⚠️ 部分支持/受限 | ❌ 不支持；JIT 不支持的形式应显式报错，不应静默回退
 
@@ -74,7 +74,7 @@ toad_script_free(ctx);
 | 数学函数 | 8-12x | `for (i = 0; i < 10000; i++) { sum += sin(i); }` |
 | 向量访问（预绑定） | 10x+ | `for (i = 0; i < 10000; i++) { sum += data[i]; }` |
 | 条件分支 | 8x+ | `if (x > 0) { y = 1; } else { y = -1; }` |
-| 函数调用 | 800x+ | `func double(x) { return x * 2; }` |
+| 函数调用 | 800x+ | `function double(x) { return x * 2; }` |
 | OOP 字段读写 | 17x+ | `c.value = c.value + 1;` |
 | OOP `super.method(...)` | 7x+ | `return super.value(x) + 1;` |
 | 字符串操作 | helper 路径 | `str = "Hello" + " World";` |
@@ -140,12 +140,12 @@ toad_script_run(ctx, "str = 'Value: ' + result;");
 ```c
 // 差：闭包不适合 JIT 热路径
 toad_script_run_jit(ctx,
-    "func makeAdder(x) { return func(y) { return x + y; }; }"
+    "function makeAdder(x) { return function(y) { return x + y; }; }"
     "for (i = 0; i < 1000; i++) { add5 = makeAdder(5); result = add5(i); }");
 
 // 好：无闭包版本
 toad_script_run_jit(ctx,
-    "func add(x, y) { return x + y; }"
+    "function add(x, y) { return x + y; }"
     "for (i = 0; i < 1000; i++) { result = add(5, i); }");
 ```
 

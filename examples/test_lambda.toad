@@ -12,7 +12,7 @@ print("5 + 10 = ", add(5, 10));
 // 3. Lambda 作为高阶函数参数传递 (Callback 机制)
 // 由于引擎支持将闭包/函数作为对象传递，我们可以自己写一个高阶函数
 
-func my_map(arr, callback) {
+function my_map(arr, callback) {
     let result = [];
     for (var i = 0; i < arr.length(); i += 1) {
         result.push(callback(arr[i]));

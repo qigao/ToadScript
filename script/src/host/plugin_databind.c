@@ -15,6 +15,18 @@
 #define TS_DATABIND_VALUE_DEPTH 32u
 #define TS_DATABIND_MAX_ITEMS 4096u
 
+static int ts_databind_size_add(size_t left, size_t right, size_t *out) {
+  if (!out || right > SIZE_MAX - left) return 0;
+  *out = left + right;
+  return 1;
+}
+
+static int ts_databind_size_mul(size_t left, size_t right, size_t *out) {
+  if (!out || (left != 0u && right > SIZE_MAX / left)) return 0;
+  *out = left * right;
+  return 1;
+}
+
 typedef struct toad_plugin_databind_binding_s {
   const cmeta_plugin_export *entry;
   cmeta_plugin_function_invoke_fn invoke;
@@ -220,7 +232,10 @@ static cserde_status ts_databind_writer_write(
       }
       if (token->kind != CSERDE_STRING)
         return CSERDE_INVALID_TOKEN;
-      frame->key = (char *)malloc(token->value.slice.size + 1u);
+      size_t key_bytes;
+      if (!ts_databind_size_add(token->value.slice.size, 1u, &key_bytes))
+        return CSERDE_LIMIT_EXCEEDED;
+      frame->key = (char *)malloc(key_bytes);
       if (!frame->key) return CSERDE_SINK_ERROR;
       if (token->value.slice.size != 0u)
         memcpy(frame->key, token->value.slice.data,
@@ -850,7 +865,7 @@ toad_value_t toad_plugin_databind_call(
   void **invoke_params = NULL;
   size_t *param_bytes = NULL;
   unsigned char *workspace = NULL;
-  size_t workspace_bytes;
+  size_t workspace_bytes = 0u;
   int native_status = 0;
   int response_initialized = 0;
   int request_bound = 0;
@@ -911,12 +926,23 @@ toad_value_t toad_plugin_databind_call(
       param_count, sizeof(*invoke_params));
   param_bytes = (size_t *)calloc(
       param_count, sizeof(*param_bytes));
-  workspace_bytes =
-      TS_DATABIND_WORKSPACE_BASE +
-      (data_bind_binding_plan_ingress_count(binding->plan) +
-       data_bind_binding_plan_egress_count(binding->plan) +
-       data_bind_binding_plan_error_count(binding->plan)) *
-          256u;
+  size_t workspace_items;
+  size_t workspace_extra;
+  if (!ts_databind_size_add(
+          data_bind_binding_plan_ingress_count(binding->plan),
+          data_bind_binding_plan_egress_count(binding->plan),
+          &workspace_items) ||
+      !ts_databind_size_add(
+          workspace_items,
+          data_bind_binding_plan_error_count(binding->plan),
+          &workspace_items) ||
+      !ts_databind_size_mul(workspace_items, 256u, &workspace_extra) ||
+      !ts_databind_size_add(TS_DATABIND_WORKSPACE_BASE, workspace_extra,
+                            &workspace_bytes)) {
+    ts_databind_set_env_error(
+        env, "DataBind Service workspace size overflow", NULL);
+    goto done;
+  }
   workspace = (unsigned char *)calloc(1u, workspace_bytes);
 
   if (!request || !response || !params || !invoke_params ||

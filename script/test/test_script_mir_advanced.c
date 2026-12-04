@@ -934,10 +934,10 @@ spec("toad_script_mir_advanced") {
       toad_script_free(ctx_jit);
     }
 
-    it("should match interpreter for async functions") {
+    it("should match interpreter for functions awaited through the host helper") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "async func add_one(x) { return x + 1; }"
+      const char *script = "function add_one(x) { return x + 1; }"
                            "result = await add_one(41);";
 
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -949,11 +949,12 @@ spec("toad_script_mir_advanced") {
       toad_script_free(ctx_jit);
     }
 
-    it("should match interpreter for awaited coroutine-style maps") {
+    it("should match interpreter for awaited ordinary maps") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "packet = map {status: \"suspended\", value: 41};"
-                           "result = (await packet) + 1;";
+                           "awaited = await packet;"
+                           "result = awaited.value + 1;";
 
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));

@@ -8,6 +8,7 @@
 
 enum { TS_TIMER_MAX_CAPACITY = 65536, TS_TIMER_ERROR_SIZE = 256 };
 #define TS_TIMER_MAX_DELAY_MS ((uint64_t)UINT_MAX - 1U)
+#define TS_TIMER_U64_EXCLUSIVE_LIMIT 18446744073709551616.0
 
 typedef enum {
   T_EMPTY = 0,
@@ -93,7 +94,8 @@ static int val_u64(toad_value_t v, uint64_t *o) {
     return 0;
   }
   if (v.type == TOAD_VAL_NUMBER && isfinite(v.data.number) && v.data.number >= 0 &&
-      floor(v.data.number) == v.data.number && v.data.number <= (double)UINT64_MAX) {
+      floor(v.data.number) == v.data.number &&
+      v.data.number < TS_TIMER_U64_EXCLUSIVE_LIMIT) {
     *o = (uint64_t)v.data.number;
     return 0;
   }
@@ -342,6 +344,7 @@ static int start(toad_script_ctx_t *c, tkind kind, uint64_t interval, toad_value
 
   memset(j, 0, sizeof(*j));
   j->s = s;
+  if (s->next_id == INT64_MAX) s->next_id = 0;
   j->id = ++s->next_id;
   if (j->id <= 0) j->id = s->next_id = 1;
   j->kind = kind;

@@ -417,13 +417,16 @@ void toad_script_call_options_init(toad_script_call_options_t *options) {
   options->max_result_bytes = TS_HOST_INSTANCE_RESULT_LIMIT;
 }
 
-toad_script_status_t toad_script_instance_create(toad_script_module_t *module,
-                                                   const toad_script_instance_options_t *options,
-                                                   toad_script_result_t *result,
-                                                   toad_script_instance_t **out_instance) {
+toad_script_status_t ts_host_instance_create_worker(
+    toad_script_module_t *module, const toad_script_instance_options_t *options,
+    const toad_script_call_options_t *initializer_options, toad_script_result_t *result,
+    toad_script_instance_t **out_instance) {
   toad_script_instance_t *instance = NULL;
   toad_script_status_t status;
   toad_script_ctx_t *ctx;
+  toad_script_error_phase_t failure_phase = TOAD_SCRIPT_ERROR_PHASE_INSTANTIATE;
+  const char *failure_message = "instance initialization failed";
+  ts_host_call_budget_t budget;
   if (!module) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
   ctx = module->ctx;
   status = ts_host_check_owner_thread(ctx);
@@ -469,14 +472,31 @@ toad_script_status_t toad_script_instance_create(toad_script_module_t *module,
   instance->state = TS_HOST_INSTANCE_READY;
   status = ts_host_instance_runtime_create(module, options, &instance->runtime_ctx);
   if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
+  if (initializer_options) {
+    status = ts_host_call_budget_init(&budget, instance, initializer_options);
+    if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
+    status = ts_host_call_budget_attach(instance->runtime_ctx, &budget);
+    if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
+  }
   status = ts_host_module_execute_initializer_with_runtime(module, instance->runtime_ctx,
                                                            instance->mode == TOAD_SCRIPT_EXEC_JIT);
+  if (initializer_options) {
+    ts_host_call_budget_detach(instance->runtime_ctx, &budget);
+    toad_script_status_t budget_status = ts_host_call_budget_status(&budget);
+    if (budget_status != TOAD_SCRIPT_STATUS_OK) {
+      status = budget_status;
+      failure_message = ts_host_call_budget_message(&budget);
+      if (status == TOAD_SCRIPT_STATUS_INTERRUPTED)
+        failure_phase = TOAD_SCRIPT_ERROR_PHASE_INTERRUPT;
+    }
+  }
   if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
   status = ts_host_instance_bind_exports(module, instance->runtime_ctx);
   if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
   instance->initializer_count = 1;
   if (ts_host_instance_retained_bytes(instance->runtime_ctx) > options->max_retained_bytes) {
     status = TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
+    failure_message = "instance retained memory limit exceeded";
     goto fail;
   }
   instance->generation = (uint32_t)ctx->next_instance_generation;
@@ -488,13 +508,17 @@ fail:
   ts_host_instance_runtime_destroy(instance->runtime_ctx);
   free(instance);
   status = ts_host_instance_fail(
-      result, status, TOAD_SCRIPT_ERROR_PHASE_INSTANTIATE, ts_host_instance_module_name(module),
-      (toad_script_string_view_t){0},
-      status == TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED ? "instance retained memory limit exceeded"
-                                                   : "instance initialization failed",
-      options->max_result_bytes);
+      result, status, failure_phase, ts_host_instance_module_name(module),
+      (toad_script_string_view_t){0}, failure_message, options->max_result_bytes);
   ts_host_module_release(module);
   return status;
+}
+
+toad_script_status_t toad_script_instance_create(toad_script_module_t *module,
+                                                const toad_script_instance_options_t *options,
+                                                toad_script_result_t *result,
+                                                toad_script_instance_t **out_instance) {
+  return ts_host_instance_create_worker(module, options, NULL, result, out_instance);
 }
 
 toad_script_status_t toad_script_instance_destroy(toad_script_instance_t *instance,

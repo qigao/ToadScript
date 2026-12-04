@@ -52,6 +52,12 @@ typedef enum ts_mir_host_slot_policy_e {
 typedef struct ts_mir_lowering_policy_s {
   ts_mir_host_slot_policy_t host_slots;
   toad_script_ctx_t *registry_owner_ctx;
+  /* Host/Worker artifacts preserve call and loop safe points. */
+  int budgeted;
+  /* Standalone numeric lowering may retain direct calls for non-recursive
+   * functions, but recursive targets must use the runtime dispatcher so the
+   * engine recursion limit remains authoritative. */
+  int guard_recursive;
 } ts_mir_lowering_policy_t;
 
 /* =========================================================================
@@ -106,6 +112,7 @@ struct ts_mir_externals_s {
   MIR_item_t load_var_proto, load_var_import;
   MIR_item_t store_var_proto, store_var_import;
   MIR_item_t assign_var_proto, assign_var_import;
+  MIR_item_t worker_loop_tick_proto, worker_loop_tick_import;
 
   // Function call bridges
   MIR_item_t call0_proto, call0_import;
@@ -199,6 +206,7 @@ typedef struct {
   MIR_item_t proto;
   size_t arg_count;
   int has_closure_env;
+  int recursive;
 } ts_compiled_func_t;
 
 /* =========================================================================
@@ -344,7 +352,7 @@ struct ts_mir_compiler_s {
 };
 
 int ts_mir_artifact_compile(toad_script_ctx_t *compile_ctx, toad_node_t *ast,
-                            const ts_host_export_table_t *exports,
+                            const ts_host_export_table_t *exports, int budgeted,
                             ts_mir_artifact_t **out_artifact);
 void ts_mir_artifact_destroy(ts_mir_artifact_t *artifact);
 int ts_mir_artifact_execute_numeric(ts_mir_artifact_t *artifact, toad_script_ctx_t *runtime_ctx,
@@ -479,6 +487,8 @@ int ts_find_math_dispatch(ts_mir_compiler_t *c, const char *name, size_t argc, M
                           MIR_item_t *import);
 int ts_call_args_need_ast_eval(ts_mir_compiler_t *c, size_t argc, toad_node_t **args);
 int ts_runtime_call_needs_value_eval(ts_mir_compiler_t *c, const char *name, size_t argc);
+int ts_mir_is_async_function(ts_mir_compiler_t *c, const char *name);
+int ts_mir_function_body_is_async(const toad_node_t *body);
 int ts_expr_list_contains_value_call(ts_mir_compiler_t *c, size_t count, toad_node_t **nodes);
 int ts_env_has_func(toad_env_t *env, const char *name);
 int ts_resolves_core_compat_func(const char *name);
@@ -637,6 +647,7 @@ double ts_mir_oop_predicate(void *ctx_ptr, int64_t kind, const char *name, const
 size_t ts_compile_call_args(ts_mir_compiler_t *c, size_t argc, toad_node_t **args,
                             MIR_reg_t out_regs[16]);
 void ts_compile_stmt(ts_mir_compiler_t *c, toad_node_t *node);
+void ts_emit_script_definition(ts_mir_compiler_t *c, toad_node_t *node);
 MIR_reg_t ts_emit_compiled_func_call(ts_mir_compiler_t *c, ts_compiled_func_t *cf, size_t argc,
                                      const MIR_reg_t *arg_regs);
 MIR_reg_t ts_try_emit_hof_specialized_call(ts_mir_compiler_t *c, toad_node_t *call_node);

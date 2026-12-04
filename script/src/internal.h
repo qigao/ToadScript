@@ -18,6 +18,7 @@
 
 typedef struct ts_timer_scheduler_s ts_timer_scheduler_t;
 typedef struct ts_task_scheduler_s ts_task_scheduler_t;
+typedef struct ts_worker_pool_s ts_worker_pool_t;
 struct ts_mir_owned_string_block_s;
 #ifndef TS_HOST_CALL_BUDGET_T_DEFINED
 #define TS_HOST_CALL_BUDGET_T_DEFINED
@@ -110,8 +111,10 @@ struct toad_script_ctx_s {
   int env_mutex_initialized;
   _Atomic(const void *) env_lock_owner;
   size_t env_lock_depth;
+  int waiting_for_async; /* Protected by env_mutex. */
   ts_timer_scheduler_t *timer_scheduler;
   ts_task_scheduler_t *task_scheduler;
+  ts_worker_pool_t *worker_pool;
 
   /* JIT compiling tracking to prevent memory leak and data race */
   int mir_mod_idx;
@@ -160,6 +163,11 @@ struct toad_script_ctx_s {
 struct toad_script_compiled_s {
   char *source;
 };
+
+/* Private context for a worker OS thread. Its host module API is synchronous. */
+toad_script_ctx_t *ts_script_init_worker(void);
+int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
+                           size_t resolved_size);
 
 toad_node_t *toad_script_parse_with_error(toad_script_ctx_t *ctx, const char *script);
 /* Internal deterministic seam: fails the parser arena allocation. */

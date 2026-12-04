@@ -47,7 +47,7 @@ var prices = [100, 102, 104, 103, 105];
 var user = map{name: "Alice", age: 30};
 
 // Null values
-var empty = null;  // or nil
+var empty = null;
 ```
 
 ### Operators
@@ -95,7 +95,7 @@ for (price in prices) {
 
 ```javascript
 // Function definition
-func square(x) {
+function square(x) {
     return x * x;
 }
 
@@ -106,7 +106,7 @@ var double = (x) => x * 2;
 var result2 = double(10);  // 20
 
 // Default parameters
-func greet(name = "World") {
+function greet(name = "World") {
     return "Hello, " + name;
 }
 
@@ -275,7 +275,7 @@ var latest_rsi = rsi[len(rsi) - 1];
 var signal = "HOLD";
 if (latest_rsi < 30) {
     signal = "BUY - Oversold";
-} elif (latest_rsi > 70) {
+} else if (latest_rsi > 70) {
     signal = "SELL - Overbought";
 }
 

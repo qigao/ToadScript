@@ -1177,6 +1177,22 @@
         "name": "test_script_task"
       }
     },
+    "test_script_worker_pool": {
+      "kind": "executable",
+      "testOnly": true,
+      "when": {
+        "native": true
+      },
+      "sources": {
+        "files": ["test_script_worker_pool.c"]
+      },
+      "private": {
+        "deps": ["toad_script_lib", "tinytest", "salts", "toad_engine", "mir_jit"]
+      },
+      "test": {
+        "name": "test_script_worker_pool"
+      }
+    },
     "test_script_timer": {
       "kind": "executable",
       "testOnly": true,

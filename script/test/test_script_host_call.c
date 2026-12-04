@@ -12,15 +12,15 @@
 
 static const char k_call_source[] =
     "counter=0;"
-    "func echo(value){return value;};"
-    "func zero(){return 7;};"
-    "func sum16(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){"
+    "function echo(value){return value;};"
+    "function zero(){return 7;};"
+    "function sum16(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){"
     "return a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p;};"
-    "func next(){counter=counter+1;return counter;};"
-    "func owned_record(){return map {items:list(map {text:\"Saved\"})};};"
-    "func borrowed_record(){saved=map {items:list(map {text:\"Saved\"})};return saved;};"
-    "func assigned_text(){first=\"Sa\"+\"ved\";second=\"Other\"+\"text\";return first;};"
-    "func throwing_record(){throw map {items:list(map {text:\"Failed\"})};};"
+    "function next(){counter=counter+1;return counter;};"
+    "function owned_record(){return map {items:list(map {text:\"Saved\"})};};"
+    "function borrowed_record(){saved=map {items:list(map {text:\"Saved\"})};return saved;};"
+    "function assigned_text(){first=\"Sa\"+\"ved\";second=\"Other\"+\"text\";return first;};"
+    "function throwing_record(){throw map {items:list(map {text:\"Failed\"})};};"
     "export(\"echo\");export(\"zero\");export(\"sum16\");export(\"next\");"
     "export(\"owned_record\");export(\"borrowed_record\");export(\"throwing_record\");"
     "export(\"assigned_text\");";
@@ -182,7 +182,8 @@ static void run_value_matrix(toad_script_execution_mode_t mode) {
       {.kind = TOAD_SCRIPT_VALUE_INT64, .as.integer = INT64_MIN},
       {.kind = TOAD_SCRIPT_VALUE_INT64, .as.integer = INT64_MAX},
       {.kind = TOAD_SCRIPT_VALUE_NUMBER, .as.number = 3.141592653589793},
-      {.kind = TOAD_SCRIPT_VALUE_STRING, .as.string = {"Toad \xE2\x9C\x93", 15}},
+      {.kind = TOAD_SCRIPT_VALUE_STRING,
+       .as.string = {"Toad \xE2\x9C\x93", sizeof("Toad \xE2\x9C\x93") - 1}},
       {.kind = TOAD_SCRIPT_VALUE_ARRAY, .as.array = {NULL, 0}},
       {.kind = TOAD_SCRIPT_VALUE_RECORD, .as.record = {NULL, 0}},
       {.kind = TOAD_SCRIPT_VALUE_RECORD,

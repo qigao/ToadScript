@@ -89,7 +89,7 @@ spec("Toad immutable Host modules") {
     toad_script_result_t *result = NULL;
     toad_script_module_t *module = NULL;
     toad_script_module_options_t options;
-    char source[96] = "func add(a, b) { return a + b; };export(\"add\");";
+    char source[96] = "function add(a, b) { return a + b; };export(\"add\");";
     char name[16] = "math";
     check_equal(toad_script_result_create(ctx, &result), TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
@@ -103,7 +103,7 @@ spec("Toad immutable Host modules") {
     check_equal(ts_host_module_export_arity(module, 0), (uint32_t)2);
     check_equal(ts_host_module_parse_count(module), (size_t)1);
     check_equal(ts_host_module_lower_count(module), (size_t)1);
-    check_not_null(strstr(ts_host_module_source(module), "func add"));
+    check_not_null(strstr(ts_host_module_source(module), "function add"));
     check_equal(ts_host_module_name(module), "math");
     destroy_fixture(ctx, result, module);
   }
@@ -124,10 +124,10 @@ spec("Toad immutable Host modules") {
   it("rejects malformed and semantically invalid exports with compile errors") {
     static const char *const invalid[] = {
         "export(\"missing\");",
-        "func f() { return 1; };export(\"f\");export(\"f\");",
-        "name = \"f\";func f() { return 1; };export(name);",
-        "func f() { return 1; };export(\"f\", 1);",
-        "func f(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q) { return 1; };export(\"f\");"};
+        "function f() { return 1; };export(\"f\");export(\"f\");",
+        "name = \"f\";function f() { return 1; };export(name);",
+        "function f() { return 1; };export(\"f\", 1);",
+        "function f(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p,q) { return 1; };export(\"f\");"};
     for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i) {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_result_t *result = NULL;
@@ -144,8 +144,8 @@ spec("Toad immutable Host modules") {
 
   it("accepts exported arities zero one and sixteen") {
     const char *source =
-        "func z(){return 0;};func o(a){return a;};"
-        "func s(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){return a;};"
+        "function z(){return 0;};function o(a){return a;};"
+        "function s(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){return a;};"
         "export(\"z\");export(\"o\");export(\"s\");";
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
     toad_script_result_t *result = NULL;
@@ -175,7 +175,7 @@ spec("Toad immutable Host modules") {
     check_equal(error.line, (uint32_t)2);
     check_greater(error.column, (uint32_t)0);
     check_equal(compile_text(ctx, result,
-                             "func f(){return 1;};\nexport(\"missing\");",
+                             "function f(){return 1;};\nexport(\"missing\");",
                              &options, &module), TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
     error.struct_size = sizeof(error);
     check_equal(toad_script_result_get_error(result, &error), TOAD_SCRIPT_STATUS_OK);
@@ -189,7 +189,7 @@ spec("Toad immutable Host modules") {
     toad_script_result_t *result = NULL;
     toad_script_module_t *module = NULL;
     toad_script_module_options_t options;
-    const char *source = "func add(a,b){return a+b;};export(\"add\");";
+    const char *source = "function add(a,b){return a+b;};export(\"add\");";
     check_equal(toad_script_result_create(ctx, &result), TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
     options.max_source_bytes = strlen(source) - 1;
@@ -211,6 +211,8 @@ spec("Toad immutable Host modules") {
     options.max_imports = 0;
     check_equal(compile_text(ctx, result, "import(\"x\");", &options, &module),
                 TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED);
+    check_equal(compile_text(ctx, result, "x = `${import(\"x\")}`;", &options, &module),
+                TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED);
     destroy_fixture(ctx, result, NULL);
   }
 
@@ -228,7 +230,7 @@ spec("Toad immutable Host modules") {
     descriptor.name = (toad_script_string_view_t){"host_a", 6};
     check_equal(toad_script_context_register_host_function(
                     ctx, &descriptor, noop_host, NULL, result), TOAD_SCRIPT_STATUS_OK);
-    check_equal(compile_text(ctx, result, "func f(){return 1;};export(\"f\");",
+    check_equal(compile_text(ctx, result, "function f(){return 1;};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     descriptor.name = (toad_script_string_view_t){"host_b", 6};
     check_equal(toad_script_context_register_host_function(
@@ -254,7 +256,7 @@ spec("Toad immutable Host modules") {
                     ctx, &descriptor, noop_host, NULL, result), TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
     check_equal(compile_text(ctx, result,
-                             "func f(a){return host_count(a);};export(\"f\");",
+                             "function f(a){return host_count(a);};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     destroy_fixture(ctx, result, module);
   }
@@ -270,7 +272,7 @@ spec("Toad immutable Host modules") {
     toad_script_module_options_init(&options);
     check_equal(toad_script_result_create(ctx, &result), TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func add(a,b){return a+b;};export(\"add\");",
+                             "function add(a,b){return a+b;};export(\"add\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     check_equal(ts_host_module_execute_numeric(module, 0, 0, args, 2, &interp),
                 TOAD_SCRIPT_STATUS_OK);
@@ -284,7 +286,7 @@ spec("Toad immutable Host modules") {
 
   it("retains named MIR bindings across repeated interpreter and JIT lifetimes") {
     const char *source =
-        "func named(input){let local_value=input+1;"
+        "function named(input){let local_value=input+1;"
         "local_value=local_value*2;return local_value;};export(\"named\");";
 
     for (int lifetime = 0; lifetime < 4; ++lifetime) {
@@ -324,7 +326,7 @@ spec("Toad immutable Host modules") {
     toad_script_module_options_init(&options);
     check_equal(toad_script_result_create(ctx, &result), TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func add(a,b){return a+b;};export(\"add\");",
+                             "function add(a,b){return a+b;};export(\"add\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     for (int jit = 0; jit <= 1; ++jit) {
       output = 99;
@@ -340,7 +342,7 @@ spec("Toad immutable Host modules") {
 
   it("executes arity sixteen safely through interpreter and JIT") {
     const char *source =
-        "func sum(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){"
+        "function sum(a,b,c,d,e,f,g,h,i,j,k,l,m,n,o,p){"
         "return a+b+c+d+e+f+g+h+i+j+k+l+m+n+o+p;};export(\"sum\");";
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
     toad_script_result_t *result = NULL;
@@ -384,12 +386,12 @@ spec("Toad immutable Host modules") {
                 TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
     check_equal(compile_text(ctx, result,
-                             "func f(){return host_count();};export(\"f\");",
+                             "function f(){return host_count();};export(\"f\");",
                              &options, &module),
                 TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC);
     check_null(module);
     check_equal(compile_text(ctx, result,
-                             "func f(a){return host_count(a);};export(\"f\");",
+                             "function f(a){return host_count(a);};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     descriptor.name = (toad_script_string_view_t){"host_after_freeze", 17};
     check_equal(toad_script_context_register_host_function(
@@ -428,7 +430,7 @@ spec("Toad immutable Host modules") {
                 TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
     check_equal(compile_text(ctx, result,
-                             "func f(a){return host_count(a);};export(\"f\");",
+                             "function f(a){return host_count(a);};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     for (int jit = 0; jit <= 1; ++jit) {
       toad_script_ctx_t runtime = {0};
@@ -463,7 +465,7 @@ spec("Toad immutable Host modules") {
                 TOAD_SCRIPT_STATUS_OK);
     toad_script_module_options_init(&options);
     check_equal(compile_text(ctx, result,
-                             "func f(a){return host_fail(a);};export(\"f\");",
+                             "function f(a){return host_fail(a);};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     ctx->env.flow = toad_FLOW_NORMAL;
     ctx->env.error_msg[0] = '\0';
@@ -493,7 +495,7 @@ spec("Toad immutable Host modules") {
     toad_script_module_options_init(&options);
     check_equal(toad_script_result_create(ctx, &result), TOAD_SCRIPT_STATUS_OK);
     check_equal(compile_text(ctx, result,
-                             "func f(){return 1;};export(\"f\");",
+                             "function f(){return 1;};export(\"f\");",
                              &options, &module), TOAD_SCRIPT_STATUS_OK);
     check_equal(ts_host_module_execute_initializer(module, 0), TOAD_SCRIPT_STATUS_OK);
     check_equal(ts_host_module_execute_initializer(module, 1), TOAD_SCRIPT_STATUS_OK);

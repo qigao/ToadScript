@@ -297,7 +297,7 @@ var data = map{
     name: "Ada",
     user: map{city: "Paris"},
     items: list(map{name: "one"}, map{name: "two"}),
-    wrap: func(raw) { return "[" + raw + ":" + "{{name}}" + "]"; }
+    wrap: function(raw) { return "[" + raw + ":" + "{{name}}" + "]"; }
 };
 
 var partials = map{item: "{{name}};"};
@@ -613,7 +613,7 @@ class 字段声明是唯一类型来源。JSON/YAML 未声明字段或类型不�
 var os = os_name();
 if (os == "windows") {
     print("运行在 Windows 上");
-} elif (os == "linux") {
+} else if (os == "linux") {
     print("运行在 Linux 上");
 }
 

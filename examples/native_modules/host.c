@@ -12,7 +12,7 @@ int main(int argc, char **argv) {
   toad_script_module_t *module = NULL;
   toad_script_instance_t *instance = NULL;
   toad_script_module_options_t options;
-  const char *source = "func calculate(raw){value=plant_normalize(raw,2.0);"
+  const char *source = "function calculate(raw){value=plant_normalize(raw,2.0);"
                        "return plant_cost(value,10.0)+plant_limit();};export(\"calculate\");";
   if (argc != 3) {
     fprintf(stderr, "Usage: example_native_modules <calibration-plugin> <maintenance-plugin>\n");

@@ -176,7 +176,7 @@ var item = mixed[0];  // "hello"
 
 ```javascript
 var empty = null;
-var nothing = nil;  // 等价于 null
+var nothing = null;
 ```
 
 ### 内置常量
@@ -189,7 +189,7 @@ var nothing = nil;  // 等价于 null
 | `nan` | NaN | 非数字 |
 | `true` | 1.0 | 布尔真 |
 | `false` | 0.0 | 布尔假 |
-| `null` / `nil` | null | 空值 |
+| `null` | null | 空值 |
 
 ### 类型内省
 
@@ -311,7 +311,6 @@ x ^ y    // 幂运算
 ```javascript
 x == y   // 等于
 x != y   // 不等于
-x <> y   // 不等于（替代写法）
 x < y    // 小于
 x <= y   // 小于等于
 x > y    // 大于
@@ -375,6 +374,16 @@ var missing = null;
 var value = missing?.property;   // null（无错误）
 ```
 
+#### 空值合并
+
+`??` 只把 `null` 视为空值，并且会短路右侧表达式；`0`、`false` 和空字符串都会被保留。它与返回布尔结果的逻辑 `or` 不等价。
+
+```javascript
+var configured = null;
+var timeout = configured ?? 30;  // 30
+var zero = 0 ?? 30;              // 0
+```
+
 #### 展开运算符
 
 在函数调用或数组字面量中展开元素：
@@ -405,7 +414,7 @@ if (condition) {
 
 if (condition1) {
     // 代码
-} elif (condition2) {
+} else if (condition2) {
     // 代码
 } else {
     // 代码
@@ -478,7 +487,7 @@ for (var i = 0; i < 10; i += 1) {
 ### 函数定义
 
 ```javascript
-func add(a, b) {
+function add(a, b) {
     return a + b;
 }
 
@@ -498,7 +507,7 @@ var result = square(5);  // 25
 ### 匿名函数
 
 ```javascript
-var multiply = func(a, b) {
+var multiply = function(a, b) {
     return a * b;
 };
 
@@ -528,7 +537,7 @@ var result = double(5);  // 10
 ### 默认参数
 
 ```javascript
-func greet(name = "World", greeting = "Hello") {
+function greet(name = "World", greeting = "Hello") {
     return greeting + ", " + name + "!";
 }
 
@@ -542,7 +551,7 @@ greet("Bob", "Hi");         // "Hi, Bob!"
 函数可以接受可变数量的参数：
 
 ```javascript
-func sum_all(...args) {
+function sum_all(...args) {
     var total = 0;
     for (arg in args) {
         total += arg;
@@ -557,14 +566,14 @@ sum_all(1, 2, 3, 4, 5);  // 15
 ### 递归
 
 ```javascript
-func factorial(n) {
+function factorial(n) {
     if (n <= 1) return 1;
     return n * factorial(n - 1);
 }
 
 factorial(5);  // 120
 
-func fibonacci(n) {
+function fibonacci(n) {
     if (n <= 1) return n;
     return fibonacci(n - 1) + fibonacci(n - 2);
 }
@@ -577,9 +586,9 @@ fibonacci(10);  // 55
 函数可以捕获外部作用域的变量：
 
 ```javascript
-func makeCounter() {
+function makeCounter() {
     var count = 0;
-    return func() {
+    return function() {
         count += 1;
         return count;
     };
@@ -896,7 +905,7 @@ os_name(), pid(), uptime_ms(), monotonic_ms()
 
 ```javascript
 // utils.toad
-func helper(x) {
+function helper(x) {
     return x * 2;
 }
 
@@ -979,7 +988,7 @@ try {
 ### 断言
 
 ```javascript
-func divide(a, b) {
+function divide(a, b) {
     assert(b != 0, "除数不能为零");
     return a / b;
 }
@@ -997,7 +1006,7 @@ Toad 强制执行资源限制以防止失控脚本：
 
 ```javascript
 // 默认：1000 层
-func infinite() {
+function infinite() {
     return infinite();  // 1000 次调用后出错
 }
 ```
@@ -1051,7 +1060,7 @@ var x = 10
 var y = 20
 
 // 块后面的分号是可选的
-func test() {
+function test() {
     return 42;
 }  // 不需要分号
 ```

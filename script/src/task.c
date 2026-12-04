@@ -1,5 +1,6 @@
 #include "task.h"
 #include <toad/engine.h>
+#include <toad/grammar.h>
 #include "threads/threads.h"
 #include <limits.h>
 #include <math.h>
@@ -10,6 +11,7 @@
 enum { TS_TASK_MAX_CAPACITY = 65536, TS_TASK_ERROR_SIZE = 256 };
 #define TS_TASK_MAGIC UINT64_C(0x54535441534B4A4F)
 #define TS_TASK_MAX_SLEEP_MS ((uint64_t)UINT_MAX - 1U)
+#define TS_TASK_U64_EXCLUSIVE_LIMIT 18446744073709551616.0
 
 typedef enum {
   TS_TASK_EMPTY = 0,
@@ -40,6 +42,7 @@ typedef struct ts_task_job_s {
   int await_active;
   int native_failed;
   int auto_release;
+  int async_claimed;
   int env_initialized;
   size_t readers;
   coro_executor_await_t await_handle;
@@ -55,6 +58,7 @@ typedef struct ts_task_job_s {
 struct ts_task_scheduler_s {
   toad_script_ctx_t *ctx;
   sync_mutex_t mutex;
+  sync_cond_t changed;
   ts_task_job_t *jobs;
   size_t capacity;
   size_t active_count;
@@ -63,6 +67,27 @@ struct ts_task_scheduler_s {
 };
 
 static SALTS_THREAD_LOCAL ts_task_job_t *ts_task_current_job;
+static const char async_handle_type[] = "AsyncHandle";
+static atomic_uint_least64_t next_async_ticket = 1;
+
+/* Negative registry ids separate language handles from numeric task ids. */
+static int64_t async_id(void) {
+  uint_least64_t ticket = atomic_load_explicit(&next_async_ticket, memory_order_relaxed);
+  while (ticket <= INT64_MAX) {
+    if (atomic_compare_exchange_weak_explicit(&next_async_ticket, &ticket, ticket + 1,
+                                              memory_order_relaxed, memory_order_relaxed))
+      return -(int64_t)ticket;
+  }
+  return 0;
+}
+
+int ts_async_is_handle(toad_value_t value) {
+  return value.type == TOAD_VAL_ENUM && value.data.enum_val.value < 0 &&
+         value.data.enum_val.type_name.len == sizeof(async_handle_type) - 1 &&
+         value.data.enum_val.type_name.data &&
+         memcmp(value.data.enum_val.type_name.data, async_handle_type,
+                sizeof(async_handle_type) - 1) == 0;
+}
 
 static int terminal(ts_task_state_t s) {
   return s == TS_TASK_COMPLETED || s == TS_TASK_FAILED || s == TS_TASK_CANCELLED;
@@ -115,7 +140,8 @@ static int as_u64(toad_value_t v, uint64_t *out) {
     return 0;
   }
   if (v.type == TOAD_VAL_NUMBER && isfinite(v.data.number) && v.data.number >= 0 &&
-      floor(v.data.number) == v.data.number && v.data.number <= (double)UINT64_MAX) {
+      floor(v.data.number) == v.data.number &&
+      v.data.number < TS_TASK_U64_EXCLUSIVE_LIMIT) {
     *out = (uint64_t)v.data.number;
     return 0;
   }
@@ -367,14 +393,14 @@ static void task_finalize(void *arg) {
   sync_mutex_lock(&s->mutex);
   j->in_flight = 0;
   deactivate_locked(s, j);
+  if (j->id < 0) sync_cond_broadcast(&s->changed);
   sync_mutex_unlock(&s->mutex);
 }
 
 static int spawn_task(toad_script_ctx_t *c, toad_value_t cb, ts_task_completion_fn done,
-                      void *done_arg, int drop, int64_t *out) {
+                      void *done_arg, int drop, int64_t id, int64_t *out) {
   ts_task_scheduler_t *s = c ? c->task_scheduler : NULL;
   ts_task_job_t *j = NULL;
-  int64_t id;
   coro_executor_task_t task;
   int rc;
 
@@ -402,8 +428,10 @@ static int spawn_task(toad_script_ctx_t *c, toad_value_t cb, ts_task_completion_
               "task.spawn: registry capacity exhausted; release completed tasks");
     return -1;
   }
-  id = ++s->next_id;
-  if (id <= 0) id = s->next_id = 1;
+  if (id == 0) {
+    if (s->next_id == INT64_MAX) s->next_id = 0;
+    id = ++s->next_id;
+  }
   j->id = id;
   j->callback = cb;
   retain_callback(j);
@@ -463,7 +491,9 @@ static int wait_for(ts_task_job_t *j, uint32_t ms) {
 
   if (!ms) {
     saved_lock = ts_env_suspend_unlock(c);
+    ts_task_current_job = NULL;
     rc = coro_executor_yield();
+    ts_task_current_job = j;
     ts_env_resume_lock(c, saved_lock);
     return rc ? rc : (is_cancelled(j) ? SALTS_ECANCELED : SALTS_OK);
   }
@@ -481,7 +511,9 @@ static int wait_for(ts_task_job_t *j, uint32_t ms) {
   if (cancelled) (void)coro_executor_await_complete(c->executor, h, SALTS_ECANCELED);
 
   saved_lock = ts_env_suspend_unlock(c);
+  ts_task_current_job = NULL;
   rc = coro_executor_await_for(h, ms, &status);
+  ts_task_current_job = j;
   ts_env_resume_lock(c, saved_lock);
 
   sync_mutex_lock(&j->scheduler->mutex);
@@ -493,13 +525,71 @@ static int wait_for(ts_task_job_t *j, uint32_t ms) {
   return rc ? rc : (cancelled || status == SALTS_ECANCELED ? SALTS_ECANCELED : SALTS_OK);
 }
 
+int ts_task_wait_await(toad_script_ctx_t *ctx, coro_executor_await_t await, int *status) {
+  ts_task_job_t *job = current_job(ctx);
+  int cancelled = 0;
+  if (job) {
+    sync_mutex_lock(&job->scheduler->mutex);
+    job->await_handle = await;
+    job->await_active = 1;
+    cancelled = job->cancelled;
+    job->state = cancelled ? TS_TASK_CANCELLING : TS_TASK_WAITING;
+    sync_mutex_unlock(&job->scheduler->mutex);
+  }
+  if (cancelled) (void)coro_executor_await_complete(ctx->executor, await, SALTS_ECANCELED);
+  size_t depth = ts_env_suspend_unlock(ctx);
+  ts_task_current_job = NULL;
+  int rc = coro_executor_await(await, status);
+  ts_task_current_job = job;
+  ts_env_resume_lock(ctx, depth);
+  if (job) {
+    sync_mutex_lock(&job->scheduler->mutex);
+    job->await_active = 0;
+    cancelled = job->cancelled;
+    if (!cancelled) job->state = TS_TASK_RUNNING;
+    sync_mutex_unlock(&job->scheduler->mutex);
+  }
+  return rc == SALTS_OK && cancelled ? SALTS_ECANCELED : rc;
+}
+
 static toad_value_t fn_spawn(size_t n, toad_value_t *a, toad_env_t *e, void *d) {
   toad_script_ctx_t *c = (toad_script_ctx_t *)d;
   int64_t id = 0;
   (void)e;
   if (n != 1 || a[0].type != TOAD_VAL_FUNCTION)
     return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.spawn: expected one function argument");
-  return spawn_task(c, a[0], NULL, NULL, 0, &id) ? toad_val_num(0) : toad_val_int(id);
+  return spawn_task(c, a[0], NULL, NULL, 0, 0, &id) ? toad_val_num(0) : toad_val_int(id);
+}
+
+static toad_value_t async_throw(toad_env_t *env, const char *message) {
+  toad_value_t error = { .type = TOAD_VAL_NULL };
+  copy_error(env->error_msg, sizeof(env->error_msg), message);
+  if (toad_value_copy_to_env(toad_val_str(vstr_from_cstr(message)), env, &error) != 0) {
+    env->aborted = 1;
+    return toad_val_num(0);
+  }
+  toad_value_destroy(&env->error_value);
+  env->error_value = error;
+  env->flow = toad_FLOW_THROW;
+  return toad_val_num(0);
+}
+
+static toad_value_t fn_async_submit(size_t n, toad_value_t *a, toad_env_t *env, void *data) {
+  toad_script_ctx_t *ctx = data;
+  if (n != 1 || a[0].type != TOAD_VAL_FUNCTION || !a[0].data.function.closure_env)
+    return async_throw(env, "async: failed to capture function body");
+  if (toad_env_retained_bytes(a[0].data.function.closure_env) > ctx->memory_policy.max_task_bytes)
+    return async_throw(env, "async: function capture exceeds task memory quota");
+  int64_t id = async_id();
+  if (id == 0) return async_throw(env, "async: handle space exhausted");
+  if (spawn_task(ctx, a[0], NULL, NULL, 0, id, &id) != 0) {
+    /* spawn_task reports into the root or current task environment. The call
+     * frame must also carry the failure through ordinary function dispatch. */
+    env->aborted = 1;
+    copy_error(env->error_msg, sizeof(env->error_msg), ts_task_execution_env(ctx)->error_msg);
+    return toad_val_num(0);
+  }
+  return toad_val_enum(vstr_from_cstr(async_handle_type), (vstr){0}, id, 0);
 }
 
 static toad_value_t fn_yield(size_t n, toad_value_t *a, toad_env_t *e, void *d) {
@@ -515,7 +605,9 @@ static toad_value_t fn_yield(size_t n, toad_value_t *a, toad_env_t *e, void *d) 
                      "task.yield: may only be called from task.spawn callback");
   if (is_cancelled(j)) return fail_task(c, TOAD_SCRIPT_ERROR_CANCELLED, "task was cancelled");
   saved_lock = ts_env_suspend_unlock(c);
+  ts_task_current_job = NULL;
   rc = coro_executor_yield();
+  ts_task_current_job = j;
   ts_env_resume_lock(c, saved_lock);
   if (rc != SALTS_OK)
     return fail_task(c, TOAD_SCRIPT_ERROR_STATE, "task.yield: executor yield failed");
@@ -596,6 +688,72 @@ static void unlink_join_waiter_locked(ts_task_job_t *target, ts_task_join_waiter
   }
 }
 
+toad_value_t ts_async_await(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_t handle) {
+  ts_task_scheduler_t *s = ctx->task_scheduler;
+  int on_executor = ctx->executor && coro_executor_current() == ctx->executor;
+  if (!s) return async_throw(env, "await: executor is unavailable");
+
+  sync_mutex_lock(&s->mutex);
+  ts_task_job_t *target = find_locked(s, handle.data.enum_val.value);
+  if (!target || target == current_job(ctx) || target->async_claimed) {
+    sync_mutex_unlock(&s->mutex);
+    return async_throw(env, "await: invalid, consumed, or already awaited AsyncHandle");
+  }
+  target->async_claimed = 1;
+
+  if (target->in_flight && on_executor) {
+    coro_executor_await_t await;
+    int status = SALTS_OK;
+    if (coro_executor_await_begin(&await) != SALTS_OK) {
+      target->async_claimed = 0;
+      sync_mutex_unlock(&s->mutex);
+      return async_throw(env, "await: executor cannot reserve a suspension");
+    }
+    ts_task_join_waiter_t waiter = {await, target->join_waiters};
+    target->join_waiters = &waiter;
+    sync_mutex_unlock(&s->mutex);
+    int rc = ts_task_wait_await(ctx, await, &status);
+    sync_mutex_lock(&s->mutex);
+    unlink_join_waiter_locked(target, &waiter);
+    if (rc != SALTS_OK || status != SALTS_OK) {
+      target->async_claimed = 0;
+      sync_mutex_unlock(&s->mutex);
+      return async_throw(env, "await: task wait interrupted");
+    }
+  } else if (target->in_flight) {
+    ctx->waiting_for_async = 1;
+    size_t depth = ts_env_suspend_unlock(ctx);
+    while (target->in_flight) sync_cond_wait(&s->changed, &s->mutex);
+    sync_mutex_unlock(&s->mutex);
+    ts_env_resume_lock(ctx, depth);
+    ctx->waiting_for_async = 0;
+    sync_mutex_lock(&s->mutex);
+  }
+
+  ts_task_state_t state = target->state;
+  target->state = TS_TASK_RELEASING;
+  sync_mutex_unlock(&s->mutex);
+  toad_value_t result = toad_val_num(0);
+  if (state == TS_TASK_COMPLETED) {
+    result = toad_value_clone_to_env(target->result, env);
+  } else if (state == TS_TASK_FAILED && target->env.flow == toad_FLOW_THROW &&
+             !target->env.aborted) {
+    toad_value_destroy(&env->error_value);
+    env->error_value = toad_value_clone_to_env(target->env.error_value, env);
+    env->flow = toad_FLOW_THROW;
+    env->error_line = target->env.error_line;
+    env->error_column = target->env.error_column;
+    copy_error(env->error_msg, sizeof(env->error_msg), target->error);
+  } else {
+    result = async_throw(env, target->error);
+  }
+  reset_job_payloads(target);
+  sync_mutex_lock(&s->mutex);
+  clear_job_header_locked(target);
+  sync_mutex_unlock(&s->mutex);
+  return result;
+}
+
 static toad_value_t fn_join(size_t n, toad_value_t *a, toad_env_t *e, void *d) {
   toad_script_ctx_t *c = (toad_script_ctx_t *)d;
   ts_task_scheduler_t *s = c->task_scheduler;
@@ -664,7 +822,9 @@ static toad_value_t fn_join(size_t n, toad_value_t *a, toad_env_t *e, void *d) {
     sync_mutex_unlock(&s->mutex);
 
     saved_lock = ts_env_suspend_unlock(c);
+    ts_task_current_job = NULL;
     rc = coro_executor_await(h, &status);
+    ts_task_current_job = self;
     ts_env_resume_lock(c, saved_lock);
 
     sync_mutex_lock(&s->mutex);
@@ -685,8 +845,9 @@ static toad_value_t fn_cancel(size_t n, toad_value_t *a, toad_env_t *e, void *d)
   toad_script_ctx_t *c = (toad_script_ctx_t *)d;
   int64_t id = 0;
   (void)e;
-  if (n != 1 || as_id(a[0], &id))
-    return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.cancel: expected a positive task id");
+  if (n == 1 && ts_async_is_handle(a[0])) id = a[0].data.enum_val.value;
+  else if (n != 1 || as_id(a[0], &id))
+    return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.cancel: expected a task id or AsyncHandle");
   return toad_val_bool(request_cancel_by_id(c->task_scheduler, id) == SALTS_OK);
 }
 
@@ -695,12 +856,14 @@ static toad_value_t fn_release(size_t n, toad_value_t *a, toad_env_t *e, void *d
   ts_task_scheduler_t *s = c->task_scheduler;
   int64_t id = 0;
   (void)e;
-  if (n != 1 || as_id(a[0], &id))
-    return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.release: expected a positive task id");
+  if (n == 1 && ts_async_is_handle(a[0])) id = a[0].data.enum_val.value;
+  else if (n != 1 || as_id(a[0], &id))
+    return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.release: expected a task id or AsyncHandle");
 
   sync_mutex_lock(&s->mutex);
   ts_task_job_t *j = find_locked(s, id);
-  if (!j || !terminal(j->state) || j->in_flight || j->readers != 0 || j->join_waiters != NULL) {
+  if (!j || !terminal(j->state) || j->in_flight || j->readers != 0 ||
+      j->join_waiters != NULL || j->async_claimed) {
     sync_mutex_unlock(&s->mutex);
     return toad_val_bool(0);
   }
@@ -736,6 +899,7 @@ int ts_task_scheduler_init(toad_script_ctx_t *c, size_t cap) {
   s->ctx = c;
   s->capacity = cap;
   sync_mutex_init(&s->mutex);
+  sync_cond_init(&s->changed);
   for (size_t i = 0; i < cap; ++i) {
     s->jobs[i].magic = TS_TASK_MAGIC;
     s->jobs[i].scheduler = s;
@@ -771,6 +935,7 @@ void ts_task_scheduler_destroy(toad_script_ctx_t *c) {
     reset_job_payloads(&s->jobs[i]);
     clear_job_header_locked(&s->jobs[i]);
   }
+  sync_cond_destroy(&s->changed);
   sync_mutex_destroy(&s->mutex);
   free(s->jobs);
   free(s);
@@ -778,6 +943,7 @@ void ts_task_scheduler_destroy(toad_script_ctx_t *c) {
 }
 
 void ts_task_register_functions(toad_script_ctx_t *c) {
+  toad_env_register_func(&c->env, TOAD_ASYNC_SUBMIT_NAME, fn_async_submit, c);
   toad_env_register_func(&c->env, "task.spawn", fn_spawn, c);
   toad_env_register_func(&c->env, "task.yield", fn_yield, c);
   toad_env_register_func(&c->env, "task.sleep", fn_sleep, c);
@@ -792,7 +958,7 @@ void ts_task_register_functions(toad_script_ctx_t *c) {
 int ts_task_spawn_managed(toad_script_ctx_t *c, toad_value_t cb, ts_task_completion_fn done,
                           void *done_arg, int64_t *id) {
   return !c || !done || !id ? SALTS_EINVAL
-                            : (spawn_task(c, cb, done, done_arg, 1, id) ? SALTS_EINVAL : SALTS_OK);
+                            : (spawn_task(c, cb, done, done_arg, 1, 0, id) ? SALTS_EINVAL : SALTS_OK);
 }
 
 int ts_task_cancel_managed(toad_script_ctx_t *c, int64_t id) {
@@ -865,7 +1031,7 @@ int toad_script_set_task_capacity(toad_script_ctx_t *c, size_t cap) {
     return -1;
   }
   for (size_t i = 0; i < s->capacity; ++i) {
-    if (s->jobs[i].in_flight || s->jobs[i].readers != 0 ||
+    if (s->jobs[i].in_flight || s->jobs[i].readers != 0 || s->jobs[i].id < 0 ||
         s->jobs[i].state == TS_TASK_RELEASING) {
       sync_mutex_unlock(&s->mutex);
       free(new_jobs);

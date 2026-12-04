@@ -13,12 +13,12 @@ enum {
 };
 
 static const char k_state_source[] =
-    "func ok(){return 7;};\n"
-    "func handled(){return try {throw \"caught\";} catch(e){42;};};\n"
-    "func runtime_fail(){return runtime_fail();};\n"
-    "func host_failure(){return host_fail();};\n"
-    "func nested(){return host_nested();};\n"
-    "func large(){return \"large\";};\n"
+    "function ok(){return 7;};\n"
+    "function handled(){return try {throw \"caught\";} catch(e){42;};};\n"
+    "function runtime_fail(){return runtime_fail();};\n"
+    "function host_failure(){return host_fail();};\n"
+    "function nested(){return host_nested();};\n"
+    "function large(){return \"large\";};\n"
     "export(\"ok\");export(\"handled\");export(\"runtime_fail\");"
     "export(\"host_failure\");export(\"nested\");export(\"large\");";
 

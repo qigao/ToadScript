@@ -206,20 +206,20 @@ toad_script_status_t ts_host_validate_value_view(const toad_script_value_view_t 
   return ts_host_validate_value_views(value, 1, limits);
 }
 
-toad_script_status_t ts_host_validate_value_views(const toad_script_value_view_t *values,
-                                                   size_t count,
-                                                   const ts_host_value_limits_t *limits) {
+static toad_script_status_t ts_host_validate_value_views_impl(
+    const toad_script_value_view_t *values, size_t count, const ts_host_value_limits_t *limits,
+    size_t *nodes, size_t *bytes) {
   ts_host_validation_state_t state = {0};
   stl_status init_status;
   toad_script_status_t status = TOAD_SCRIPT_STATUS_OK;
-  if ((!values && count != 0) || !limits || limits->max_depth == 0 || limits->max_nodes == 0 ||
-      limits->max_bytes == 0)
+  if ((!values && count != 0) || !limits || limits->max_depth == 0 || limits->max_nodes == 0)
     return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
 
   state.limits = limits;
+  size_t active_capacity = limits->max_nodes < limits->max_depth ? limits->max_nodes : limits->max_depth;
   init_status =
       hash_set_init_bytes(&state.active_containers, sizeof(const toad_script_value_view_t *),
-                          alignof(const toad_script_value_view_t *), limits->max_nodes, hash_bytes,
+                          alignof(const toad_script_value_view_t *), active_capacity, hash_bytes,
                           hash_key_equal, NULL);
   if (init_status != STL_OK) return ts_host_stl_status(init_status);
   for (size_t i = 0; i < count; ++i) {
@@ -227,7 +227,18 @@ toad_script_status_t ts_host_validate_value_views(const toad_script_value_view_t
     if (status != TOAD_SCRIPT_STATUS_OK) break;
   }
   hash_set_destroy(&state.active_containers);
+  if (status == TOAD_SCRIPT_STATUS_OK) {
+    if (nodes) *nodes = state.nodes;
+    if (bytes) *bytes = state.bytes;
+  }
   return status;
+}
+
+toad_script_status_t ts_host_validate_value_views(const toad_script_value_view_t *values,
+                                                   size_t count,
+                                                   const ts_host_value_limits_t *limits) {
+  if (!limits || !limits->max_bytes) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  return ts_host_validate_value_views_impl(values, count, limits, NULL, NULL);
 }
 
 static char *ts_host_copy_string(mem_pool_t *arena, toad_script_string_view_t source) {
@@ -279,6 +290,33 @@ static toad_script_status_t ts_host_copy_view(mem_pool_t *arena,
   }
   *target = copy;
   return TOAD_SCRIPT_STATUS_OK;
+}
+
+toad_script_status_t ts_host_clone_value_view(mem_pool_t *arena,
+                                               const toad_script_value_view_t *value,
+                                               const ts_host_value_limits_t *limits,
+                                               toad_script_value_view_t *out) {
+  toad_script_status_t status = ts_host_validate_value_view(value, limits);
+  if (status != TOAD_SCRIPT_STATUS_OK) return status;
+  return ts_host_copy_view(arena, value, out);
+}
+
+toad_script_status_t ts_host_clone_value_view_bounded(mem_pool_t *arena,
+                                                        const toad_script_value_view_t *value,
+                                                        ts_host_value_limits_t *remaining,
+                                                        toad_script_value_view_t *out) {
+  if (!remaining->max_nodes || !remaining->max_depth) return TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
+  size_t nodes = 0;
+  size_t bytes = 0;
+  toad_script_status_t status =
+      ts_host_validate_value_views_impl(value, 1, remaining, &nodes, &bytes);
+  if (status != TOAD_SCRIPT_STATUS_OK) return status;
+  status = ts_host_copy_view(arena, value, out);
+  if (status == TOAD_SCRIPT_STATUS_OK) {
+    remaining->max_nodes -= nodes;
+    remaining->max_bytes -= bytes;
+  }
+  return status;
 }
 
 static toad_script_status_t ts_host_build_toad_value(mem_pool_t *key_arena,
@@ -527,6 +565,17 @@ static toad_script_status_t ts_host_toad_to_view(ts_host_toad_view_state_t *stat
   }
 }
 
+toad_script_status_t ts_host_view_from_engine(mem_pool_t *arena,
+                                               const toad_value_t *value,
+                                               const ts_host_value_limits_t *limits,
+                                               toad_script_value_view_t *out) {
+  if (!arena || !limits) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  ts_host_toad_view_state_t state = {0};
+  state.arena = arena;
+  state.limits = limits;
+  return ts_host_toad_to_view(&state, value, out, 1U);
+}
+
 toad_script_status_t toad_script_result_create(toad_script_ctx_t *ctx,
                                                  toad_script_result_t **out_result) {
   toad_script_result_t *result;
@@ -605,9 +654,7 @@ toad_script_status_t ts_host_result_store_view(toad_script_result_t *result,
   toad_script_status_t status = ts_host_result_check_thread(result);
   if (status != TOAD_SCRIPT_STATUS_OK) return status;
   ts_host_result_clear_unchecked(result);
-  status = ts_host_validate_value_view(value, limits);
-  if (status != TOAD_SCRIPT_STATUS_OK) return status;
-  status = ts_host_copy_view(&result->view_arena, value, &copy);
+  status = ts_host_clone_value_view(&result->view_arena, value, limits, &copy);
   if (status != TOAD_SCRIPT_STATUS_OK) {
     ts_host_result_clear_unchecked(result);
     return status;
@@ -621,7 +668,6 @@ toad_script_status_t ts_host_result_store_engine(toad_script_result_t *result,
                                                   const toad_value_t *value,
                                                   const ts_host_value_limits_t *limits) {
   mem_pool_t temporary_arena;
-  ts_host_toad_view_state_t state;
   toad_script_value_view_t view = ts_host_null_view();
   toad_script_status_t status;
   if (!result || !value || !limits) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
@@ -629,10 +675,7 @@ toad_script_status_t ts_host_result_store_engine(toad_script_result_t *result,
   if (status != TOAD_SCRIPT_STATUS_OK) return status;
   ts_host_result_clear_unchecked(result);
   if (mem_init(&temporary_arena, 0) != 0) return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
-  memset(&state, 0, sizeof(state));
-  state.arena = &temporary_arena;
-  state.limits = limits;
-  status = ts_host_toad_to_view(&state, value, &view, 1U);
+  status = ts_host_view_from_engine(&temporary_arena, value, limits, &view);
   if (status == TOAD_SCRIPT_STATUS_OK) status = ts_host_result_store_view(result, &view, limits);
   mem_destroy(&temporary_arena);
   if (status != TOAD_SCRIPT_STATUS_OK) ts_host_result_clear_unchecked(result);

@@ -285,7 +285,7 @@ spec("OOP runtime") {
                 "  increment() { this.value = this.value + 1; return this.value; }"
                 "  get() { return this.value; }"
                 "};"
-                "func make_counter(value) { return Counter(value); };"
+                "function make_counter(value) { return Counter(value); };"
                 "c = make_counter(7);"
                 "c.increment();"
                 "c.get()");
@@ -299,7 +299,7 @@ spec("OOP runtime") {
                 "  constructor(value) { this.value = value; }"
                 "  add(delta) { return this.value + delta; }"
                 "};"
-                "func make_add(value) { c = Counter(value); return c.add; };"
+                "function make_add(value) { c = Counter(value); return c.add; };"
                 "add = make_add(40);"
                 "add(2)");
 
@@ -308,7 +308,7 @@ spec("OOP runtime") {
 
         it("should keep instances of local classes returned from functions alive") {
             toad_value_t result = eval_script(
-                "func make_counter(value) {"
+                "function make_counter(value) {"
                 "  class Counter {"
                 "    constructor(value) { this.value = value; }"
                 "    get() { return this.value; }"
@@ -323,7 +323,7 @@ spec("OOP runtime") {
 
         it("should keep bound methods of local classes returned from functions alive") {
             toad_value_t result = eval_script(
-                "func make_add(value) {"
+                "function make_add(value) {"
                 "  class Counter {"
                 "    constructor(value) { this.value = value; }"
                 "    add(delta) { return this.value + delta; }"
@@ -457,7 +457,7 @@ spec("OOP runtime") {
 
         it("should keep class values returned from functions alive") {
             toad_value_t result = eval_script(
-                "func make_counter_class() {"
+                "function make_counter_class() {"
                 "  class Counter {"
                 "    constructor(value) { this.value = value; }"
                 "    get() { return this.value; }"
@@ -473,7 +473,7 @@ spec("OOP runtime") {
 
         it("should let constructors capture enclosing variables") {
             toad_value_t result = eval_script(
-                "func make_counter(value) {"
+                "function make_counter(value) {"
                 "  offset = 2;"
                 "  class Counter {"
                 "    constructor(start) { this.value = start + offset; }"
@@ -489,7 +489,7 @@ spec("OOP runtime") {
 
         it("should let instance methods capture enclosing variables") {
             toad_value_t result = eval_script(
-                "func make_counter(value) {"
+                "function make_counter(value) {"
                 "  offset = 2;"
                 "  class Counter {"
                 "    constructor(value) { this.value = value; }"
@@ -619,7 +619,7 @@ spec("OOP runtime") {
 
         it("should let static methods capture enclosing variables") {
             toad_value_t result = eval_script(
-                "func make_counter_class() {"
+                "function make_counter_class() {"
                 "  offset = 2;"
                 "  class Counter { static value(base) { return base + offset; } };"
                 "  return Counter;"
@@ -632,7 +632,7 @@ spec("OOP runtime") {
 
         it("should keep captures when static methods are stored") {
             toad_value_t result = eval_script(
-                "func make_value() {"
+                "function make_value() {"
                 "  offset = 2;"
                 "  class Counter { static value(base) { return base + offset; } };"
                 "  return Counter.value;"
@@ -764,7 +764,7 @@ spec("OOP runtime") {
 
         it("should keep static fields on class values returned from functions") {
             toad_value_t result = eval_script(
-                "func make_store_class() {"
+                "function make_store_class() {"
                 "  class Store {};"
                 "  Store.value = 42;"
                 "  return Store;"
@@ -777,7 +777,7 @@ spec("OOP runtime") {
 
         it("should keep inherited static fields on returned class values") {
             toad_value_t result = eval_script(
-                "func make_child_class() {"
+                "function make_child_class() {"
                 "  class Base {};"
                 "  Base.value = 40;"
                 "  class Child extends Base {};"
@@ -1056,7 +1056,7 @@ spec("OOP runtime") {
 
         it("should preserve declared private fields on returned class values") {
             toad_value_t result = eval_script(
-                "func make_counter() {"
+                "function make_counter() {"
                 "  class Counter {"
                 "    private value = 40;"
                 "    get() { return this.value + 2; }"
@@ -1210,9 +1210,9 @@ spec("OOP runtime") {
 
         it("should expose OOP values through predicates on map members") {
             toad_value_t result = eval_script(
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  class Counter { get() { return 1; } };"
-                "  return map{ Counter: Counter, make: func() { return Counter(); } };"
+                "  return map{ Counter: Counter, make: function() { return Counter(); } };"
                 "};"
                 "bundle = make_bundle();"
                 "is_class(bundle.Counter) * 100 + "
@@ -1989,7 +1989,7 @@ spec("OOP runtime") {
 
         it("should preserve interface identity across returned class values") {
             toad_value_t result = eval_script(
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  interface Shape { area(); };"
                 "  class Square implements Shape { area() { return 1; } };"
                 "  return map{ Shape: Shape, Square: Square };"
@@ -2005,7 +2005,7 @@ spec("OOP runtime") {
 
         it("should support instanceof with class value member expressions") {
             toad_value_t result = eval_script(
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  interface Shape { area(); };"
                 "  class Square implements Shape { area() { return 1; } };"
                 "  return map{ Shape: Shape, Square: Square, nested: map{ Shape: Shape } };"
@@ -2021,12 +2021,12 @@ spec("OOP runtime") {
 
         it("should call callable class and function values through map members") {
             toad_value_t result = eval_script(
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  class Counter {"
                 "    constructor(value) { this.value = value; }"
                 "    get() { return this.value; }"
                 "  };"
-                "  return map{ Counter: Counter, add_one: func(x) { return x + 1; } };"
+                "  return map{ Counter: Counter, add_one: function(x) { return x + 1; } };"
                 "};"
                 "bundle = make_bundle();"
                 "bundle.Counter(41).get() + bundle.add_one(0)");
@@ -2036,7 +2036,7 @@ spec("OOP runtime") {
 
         it("should preserve interface overload identity across returned class values") {
             toad_value_t result = eval_script(
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  interface Shape { area(); };"
                 "  class Square implements Shape { area() { return 1; } };"
                 "  class Picker {"
@@ -2057,7 +2057,7 @@ spec("OOP runtime") {
             toad_value_t result = eval_script(
                 "interface Shape { global_area(); };"
                 "class Other implements Shape { global_area() { return 1; } };"
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  interface Shape { local_area(); };"
                 "  class Square implements Shape { local_area() { return 1; } };"
                 "  class Picker {"
@@ -2077,7 +2077,7 @@ spec("OOP runtime") {
         it("should keep typed interface requirements scoped by identity") {
             toad_value_t result = eval_script(
                 "interface Shape { global_area(); };"
-                "func make_bundle() {"
+                "function make_bundle() {"
                 "  interface Shape { local_area(); };"
                 "  interface Handler { handle(x: Shape); };"
                 "  class Square implements Shape { local_area() { return 1; } };"
@@ -2101,13 +2101,13 @@ spec("OOP runtime") {
 
         it("should keep duplicate typed interface requirements by identity") {
             toad_value_t result = eval_script(
-                "func make_left() {"
+                "function make_left() {"
                 "  interface Shape { left(); };"
                 "  interface Handler { handle(x: Shape); };"
                 "  class LeftShape implements Shape { left() { return 1; } };"
                 "  return map{ Shape: Shape, Handler: Handler, LeftShape: LeftShape };"
                 "};"
-                "func make_right() {"
+                "function make_right() {"
                 "  interface Shape { right(); };"
                 "  interface Handler { handle(x: Shape); };"
                 "  class RightShape implements Shape { right() { return 1; } };"

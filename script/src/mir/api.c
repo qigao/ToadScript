@@ -136,6 +136,16 @@ static int ts_mir_lower_owned_module(MIR_context_t mir_ctx, MIR_module_t module,
   compiler.func = initializer;
   compiler.ctx_reg = MIR_reg(mir_ctx, "ctx_ptr", initializer->u.func);
   ts_prescan_variables(&compiler, ast);
+  if (policy->budgeted) {
+    /* Bind top-level definitions before initialization so budgeted calls can
+     * resolve forward references without falling back to an unbounded native
+     * function path. */
+    for (size_t i = 0; i < ast->data.block.count; ++i) {
+      toad_node_t *node = ast->data.block.statements[i];
+      if (node && node->type == TOAD_NODE_FUNCTION_DEFINITION)
+        ts_emit_script_definition(&compiler, node);
+    }
+  }
   ts_compile_stmt(&compiler, ast);
   ts_emit_var_prologue(&compiler);
   ts_emit_managed_slot_prologue(&compiler);
@@ -263,11 +273,11 @@ done:
 }
 
 int ts_mir_artifact_compile(toad_script_ctx_t *compile_ctx, toad_node_t *ast,
-                            const ts_host_export_table_t *exports,
+                            const ts_host_export_table_t *exports, int budgeted,
                             ts_mir_artifact_t **out_artifact) {
   ts_mir_artifact_t *artifact = NULL;
   size_t export_count;
-  const ts_mir_lowering_policy_t policy = {TS_MIR_HOST_SLOTS_FROZEN, compile_ctx};
+  const ts_mir_lowering_policy_t policy = {TS_MIR_HOST_SLOTS_FROZEN, compile_ctx, budgeted, 0};
   int success = 0;
   if (!compile_ctx || !ast || !exports || !out_artifact) return -1;
   *out_artifact = NULL;
@@ -589,7 +599,7 @@ static int ts_track_compiled_ast(toad_script_ctx_t *ctx, toad_node_t *ast) {
   return 1;
 }
 
-static int toad_script_compile_mir_backend(toad_script_ctx_t *ctx, const char *script,
+static int ts_compile_mir_locked(toad_script_ctx_t *ctx, const char *script,
                                             toad_node_t *provided_ast, int use_interp) {
   uint64_t start_time = 0;
   MIR_context_t mir_ctx = NULL;
@@ -651,7 +661,10 @@ static int toad_script_compile_mir_backend(toad_script_ctx_t *ctx, const char *s
 
   MIR_item_t shared_initializer = NULL;
   ts_mir_owned_string_block_t *owned_strings = NULL;
-  const ts_mir_lowering_policy_t policy = {TS_MIR_HOST_SLOTS_DISABLED, NULL};
+  /* Keep the standalone numeric fast path for ordinary calls, but route
+   * recursive MIR targets through the engine dispatcher so max_recursion is
+   * enforced without disabling HOF specialization for unrelated functions. */
+  const ts_mir_lowering_policy_t policy = {TS_MIR_HOST_SLOTS_DISABLED, NULL, 0, 1};
   int lower_status = ts_mir_lower_owned_module(
       mir_ctx, mod, ctx, ast, mod_name, &policy, NULL, &shared_initializer,
       NULL, NULL, NULL, &owned_strings);
@@ -685,6 +698,15 @@ static int toad_script_compile_mir_backend(toad_script_ctx_t *ctx, const char *s
     ctx->jit_stats.total_compile_time_us += ts_get_time_us() - start_time;
   }
   return 0;
+}
+
+static int toad_script_compile_mir_backend(toad_script_ctx_t *ctx, const char *script,
+                                           toad_node_t *ast, int use_interp) {
+  if (!ctx) return -1;
+  ts_env_lock(ctx);
+  int rc = ctx->waiting_for_async ? -1 : ts_compile_mir_locked(ctx, script, ast, use_interp);
+  ts_env_unlock(ctx);
+  return rc;
 }
 
 TOAD_SCRIPT_C_API int toad_script_compile_mir(toad_script_ctx_t *ctx, const char *script) {
@@ -740,19 +762,27 @@ static int ts_jit_exec_fn(toad_script_ctx_t *ctx, void *fn_ptr) {
 
 TOAD_SCRIPT_C_API int toad_script_exec_jit(toad_script_ctx_t *ctx) {
   if (!ctx) return -1;
+  ts_env_lock(ctx);
+  if (ctx->waiting_for_async) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
   ctx->error_code = TOAD_SCRIPT_ERROR_NONE;
   ctx->error_msg[0] = '\0';
   if (!ctx->mir_last_fn) {
     ctx->error_code = TOAD_SCRIPT_ERROR_STATE;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg), "JIT exec error: no compiled module");
+    ts_env_unlock(ctx);
     return -1;
   }
 
   /*  Direct call via cached pointer — no module list traversal */
-  return ts_jit_exec_fn(ctx, ctx->mir_last_fn);
+  int rc = ts_jit_exec_fn(ctx, ctx->mir_last_fn);
+  ts_env_unlock(ctx);
+  return rc;
 }
 
-TOAD_SCRIPT_C_API int toad_script_exec_mir_interp_result(toad_script_ctx_t *ctx,
+static int ts_exec_mir_interp_locked(toad_script_ctx_t *ctx,
                                                            double *result_out) {
   MIR_val_t args[1];
   MIR_val_t result;
@@ -774,11 +804,20 @@ TOAD_SCRIPT_C_API int toad_script_exec_mir_interp_result(toad_script_ctx_t *ctx,
   return ts_jit_finish_runtime_state(ctx);
 }
 
+TOAD_SCRIPT_C_API int toad_script_exec_mir_interp_result(toad_script_ctx_t *ctx,
+                                                       double *result_out) {
+  if (!ctx) return -1;
+  ts_env_lock(ctx);
+  int rc = ctx->waiting_for_async ? -1 : ts_exec_mir_interp_locked(ctx, result_out);
+  ts_env_unlock(ctx);
+  return rc;
+}
+
 TOAD_SCRIPT_C_API int toad_script_exec_mir_interp(toad_script_ctx_t *ctx) {
   return toad_script_exec_mir_interp_result(ctx, NULL);
 }
 
-TOAD_SCRIPT_C_API int toad_script_run_mir_interp(toad_script_ctx_t *ctx, const char *script) {
+static int ts_run_mir_interp_locked(toad_script_ctx_t *ctx, const char *script) {
   if (!ctx) return -1;
   ctx->error_code = TOAD_SCRIPT_ERROR_NONE;
   ctx->error_msg[0] = '\0';
@@ -793,6 +832,14 @@ TOAD_SCRIPT_C_API int toad_script_run_mir_interp(toad_script_ctx_t *ctx, const c
   }
   if (toad_script_compile_mir_interp(ctx, script) != 0) return -1;
   return toad_script_exec_mir_interp(ctx);
+}
+
+TOAD_SCRIPT_C_API int toad_script_run_mir_interp(toad_script_ctx_t *ctx, const char *script) {
+  if (!ctx) return -1;
+  ts_env_lock(ctx);
+  int rc = ctx->waiting_for_async ? -1 : ts_run_mir_interp_locked(ctx, script);
+  ts_env_unlock(ctx);
+  return rc;
 }
 
 /* =========================================================================
@@ -818,6 +865,10 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
   if (!ctx) return -1;
   if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   ts_env_lock(ctx);
+  if (ctx->waiting_for_async) {
+    ts_env_unlock(ctx);
+    return -1;
+  }
   if (ctx->memory_exhausted) {
     ctx->error_code = TOAD_SCRIPT_ERROR_STATE;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg),

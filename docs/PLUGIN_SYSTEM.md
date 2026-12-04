@@ -161,7 +161,7 @@ status = toad_script_context_register_plugin(ctx, &registry, plugin, result);
 It can now compile a closed module with `TOAD_SCRIPT_MODULE_EXPLICIT_CALLS`:
 
 ```javascript
-func calculate(x) { return my_double(x); };
+function calculate(x) { return my_double(x); };
 export("calculate");
 ```
 

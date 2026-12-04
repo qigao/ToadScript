@@ -15,7 +15,6 @@
     "TURBOSCRIPT_MSVC_SALTSCORE_ROOT",
     "TURBOSCRIPT_MSVC_CHTTP_ROOT",
     "TURBOSCRIPT_RE2C_ROOT",
-    "LEMON_ROOT",
     "LLVM_MINGW_ROOT",
     "VSDEVCMD_BAT",
     "ANDROID_NDK_TOOLCHAIN_DIR"
@@ -75,6 +74,14 @@
     "debug-tests": {
       "inherits": "debug",
       "tests": true
+    },
+    "asan-tests": {
+      "inherits": "debug-tests",
+      "config": "asan",
+      "options": {
+        "optimization": "speed",
+        "sanitizers": "address"
+      }
     },
     "tests-msvc": {
       "inherits": "release-msvc",

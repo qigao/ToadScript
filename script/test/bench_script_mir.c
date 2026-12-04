@@ -353,7 +353,7 @@ int main(int argc, char **argv) {
 
       /* Function calls */
       {.name = "Function Calls (10k iterations)",
-       .script = "func double(x) { return x * 2; } sum = 0; for (i = 0; i < 10000; i += 1) { "
+       .script = "function double(x) { return x * 2; } sum = 0; for (i = 0; i < 10000; i += 1) { "
                  "sum += double(i); }",
        .iterations = 100,
        .warmup = 10,

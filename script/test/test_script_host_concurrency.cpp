@@ -6,7 +6,7 @@
 #include <vector>
 
 static int run_context(unsigned iteration) {
-  const char source[] = "func echo(x){return x;};export(\"echo\");";
+  const char source[] = "function echo(x){return x;};export(\"echo\");";
   auto *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
   if (!ctx) return 1;
   toad_script_result_t *result = nullptr;

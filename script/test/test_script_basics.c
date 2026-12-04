@@ -287,11 +287,11 @@ spec("toad_script_basics") {
     it("should invalidate JIT cache when environment functions are redefined") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
-      check((toad_script_run_jit(ctx, "func f(x) { return x + 1; }")) == (0));
+      check((toad_script_run_jit(ctx, "function f(x) { return x + 1; }")) == (0));
       check((toad_script_run_jit(ctx, "ans = f(10);")) == (0));
       check((int)toad_script_get_num(ctx, "ans") == 11);
 
-      check((toad_script_run_jit(ctx, "func f(x) { return x * 10; }")) == (0));
+      check((toad_script_run_jit(ctx, "function f(x) { return x * 10; }")) == (0));
       check((toad_script_run_jit(ctx, "ans = f(10);")) == (0));
       check((int)toad_script_get_num(ctx, "ans") == 100);
       toad_script_free(ctx);
@@ -649,7 +649,7 @@ spec("toad_script_basics") {
       check((toad_script_run(
                  ctx,
                  "class Box { constructor(v) { this.v = v; } bump(d) { this.v += d; return this.v; } }"
-                 "func make_box(v) { return new Box(v); }")) == (0));
+                 "function make_box(v) { return new Box(v); }")) == (0));
       check((toad_script_run(ctx, "b = make_box(40); out = b.bump(2);")) == (0));
       check((int)toad_script_get_num(ctx, "out") == 42);
 
@@ -663,8 +663,8 @@ spec("toad_script_basics") {
 
       check((toad_script_run(
                  ctx,
-                 "func early(flag) { if (flag) { return; } return 9; }"
-                 "func read_opt(opts) { return opts.timeout + opts[\"extra-ms\"]; }"
+                 "function early(flag) { if (flag) { return; } return 9; }"
+                 "function read_opt(opts) { return opts.timeout + opts[\"extra-ms\"]; }"
                  "v = [1, 2, 3, 4] |> vec.sum();"
                  "s = 0; for (var x in [10, 20, 30]) { s += x; }"
                  "n = 0; for (;;) { n += 1; if (n == 3) { break; } }"
@@ -684,10 +684,10 @@ spec("toad_script_basics") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
-      check((toad_script_run(ctx, "func f(a = 1, a = 2) { return a; }")) == (-1));
+      check((toad_script_run(ctx, "function f(a = 1, a = 2) { return a; }")) == (-1));
       check_not_null(strstr(toad_script_get_error(ctx), "Duplicate parameter"));
 
-      check((toad_script_run(ctx, "func g(a, ...a) { return a; }")) == (-1));
+      check((toad_script_run(ctx, "function g(a, ...a) { return a; }")) == (-1));
       check_not_null(strstr(toad_script_get_error(ctx), "Duplicate parameter"));
 
       check((toad_script_run(ctx, "class C { m(x, x) { return x; } }")) == (-1));
@@ -699,7 +699,7 @@ spec("toad_script_basics") {
       check((toad_script_run(ctx, "continue;")) == (-1));
       check_not_null(strstr(toad_script_get_error(ctx), "continue"));
 
-      check((toad_script_run(ctx, "func bad() { return map{} + 1; }")) == (-1));
+      check((toad_script_run(ctx, "function bad() { return map{} + 1; }")) == (-1));
       check_not_null(strstr(toad_script_get_error(ctx), "Map"));
 
       check((toad_script_run(ctx, "var map{a: 1 + 2} = map{a: 1};")) == (-1));

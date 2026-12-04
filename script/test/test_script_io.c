@@ -61,7 +61,7 @@ spec("toad_script_io") {
       check_not_null(ctx);
 
       toad_script_run(ctx, ""
-                            "write_file(\"utils_dot.toad\", \"func square(x) { return x * x; };\");");
+                            "write_file(\"utils_dot.toad\", \"function square(x) { return x * x; };\");");
 
       const char *script = "import(\"utils_dot.toad\"); "
                            "res = square(7);";
@@ -1262,9 +1262,9 @@ spec("toad_script_io") {
       toad_script_free(ctx);
     }
 
-    it("should treat async functions as normal callable functions") {
+    it("should await a regular function through the host helper") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "async func add_one(x) { return x + 1; }"
+      const char *script = "function add_one(x) { return x + 1; }"
                            "var result = await add_one(41);";
       check_not_null(ctx);
 
@@ -1274,10 +1274,11 @@ spec("toad_script_io") {
       toad_script_free(ctx);
     }
 
-    it("should unwrap coroutine-style result maps") {
+    it("should preserve ordinary maps") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "var packet = map {status: \"suspended\", value: 42};"
-                           "var result = await packet;";
+                           "var awaited = await packet;"
+                           "var result = awaited.value;";
       check_not_null(ctx);
 
       check((toad_script_run(ctx, script)) == (0));

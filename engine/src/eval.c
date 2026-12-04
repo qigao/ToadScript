@@ -350,6 +350,105 @@ static int eval_loop_tick(toad_env_t *env) {
     return 1;
 }
 
+static int append_template_value(tstr *result, toad_value_t value) {
+    char buffer[64];
+    const char *text;
+    size_t length;
+    switch (value.type) {
+        case TOAD_VAL_NULL:   text = "null";     length = 4; break;
+        case TOAD_VAL_VECTOR: text = "[vector]"; length = 8; break;
+        case TOAD_VAL_MAP:    text = "[map]";    length = 5; break;
+        case TOAD_VAL_OBJECT: text = "[object]"; length = 8; break;
+        case TOAD_VAL_LIST:   text = "[list]";   length = 6; break;
+        case TOAD_VAL_INTEGER:
+        case TOAD_VAL_BOOL:
+        case TOAD_VAL_NUMBER:
+        case TOAD_VAL_STRING:
+        case TOAD_VAL_BYTES:
+        case TOAD_VAL_UUID:
+        case TOAD_VAL_DATE:
+        case TOAD_VAL_TIME:
+        case TOAD_VAL_DURATION:
+        case TOAD_VAL_DECIMAL:
+            if (!eval_value_text(value, buffer, sizeof(buffer), &text, &length)) return 1;
+            break;
+        default:
+            return 1;
+    }
+    tstr next = tstr_cat_len(*result, text, length);
+    if (!next) return 0;
+    *result = next;
+    return 1;
+}
+
+static int append_template_node(tstr *result, const toad_node_t *part, toad_env_t *env) {
+    toad_value_t value = part->type == TOAD_NODE_STRING ?
+        toad_val_str(part->data.string.value) : toad_eval(part, env);
+    int ok = env->flow == toad_FLOW_NORMAL && !env->aborted &&
+        append_template_value(result, value);
+    toad_value_destroy(&value);
+    return ok;
+}
+
+// A caller can still construct a template node directly with only the public raw fields.
+static int append_raw_template(tstr *result, const toad_node_t *node, toad_env_t *env) {
+    const char *text = node->data.template_string.template_str;
+    size_t length = node->data.template_string.len;
+    for (size_t i = 0; i < length;) {
+        if (text[i] != '$' || length - i < 2 || text[i + 1] != '{') {
+            tstr next = tstr_cat_len(*result, text + i++, 1);
+            if (!next) return 0;
+            *result = next;
+            continue;
+        }
+        i += 2;
+        size_t start = i;
+        size_t depth = 1;
+        while (i < length && depth) {
+            if (text[i] == '{') ++depth;
+            if (text[i] == '}') --depth;
+            ++i;
+        }
+        if (!depth && i - start > 1) {
+            size_t size = i - start - 1;
+            char *source = malloc(size + 1);
+            if (!source) return 0;
+            memcpy(source, text + start, size);
+            source[size] = '\0';
+            toad_node_t *expr = toad_parse(source, size);
+            free(source);
+            if (expr) {
+                int ok = append_template_node(result, expr, env);
+                toad_free(expr);
+                if (!ok) return 0;
+            }
+        }
+    }
+    return 1;
+}
+
+static toad_value_t eval_template(const toad_node_t *node, toad_env_t *env) {
+    tstr result = tstr_new();
+    if (!result) return throw_error(env, node, "failed to allocate template string");
+
+    int ok = 1;
+    if (node->data.template_string.parts) {
+        for (size_t i = 0; i < node->data.template_string.part_count && ok; ++i) {
+            ok = append_template_node(&result, node->data.template_string.parts[i], env);
+        }
+    } else {
+        ok = append_raw_template(&result, node, env);
+    }
+    if (!ok) {
+        tstr_free(result);
+        if (env->flow != toad_FLOW_NORMAL || env->aborted) {
+            return (toad_value_t){.type = TOAD_VAL_NULL};
+        }
+        return throw_error(env, node, "failed to grow template string");
+    }
+    return eval_promote_string(result, node, env);
+}
+
 toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     if (!node || (env && env->aborted)) return zero;
@@ -380,106 +479,8 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             return toad_val_int(node->data.integer);
         case TOAD_NODE_STRING:
             return toad_val_str(node->data.string.value);
-        case TOAD_NODE_TEMPLATE_STRING: {
-            const char *str = node->data.template_string.template_str;
-            size_t len = node->data.template_string.len;
-            tstr result_buf = tstr_new();
-            size_t result_len = 0;
-            if (!result_buf)
-                return throw_error(env, node, "failed to allocate template string");
-
-#define APPEND_STR(s, slen) do { \
-    tstr next_buf = tstr_cat_len(result_buf, (s), (slen)); \
-    if (!next_buf) { \
-        tstr_free(result_buf); \
-        return throw_error(env, node, "failed to grow template string"); \
-    } \
-    result_buf = next_buf; \
-    result_len = tstr_len(result_buf); \
-} while(0)
-
-            size_t i = 0;
-            while (i < len) {
-                if (str[i] == '$' && i + 1 < len && str[i+1] == '{') {
-                    // Start of expression
-                    i += 2;
-                    size_t expr_start = i;
-                    int depth = 1;
-                    while (i < len && depth > 0) {
-                        if (str[i] == '{') depth++;
-                        else if (str[i] == '}') depth--;
-                        i++;
-                    }
-                    if (depth == 0) {
-                        size_t expr_len = i - 1 - expr_start;
-                        if (expr_len > 0) {
-                            char *expr_str = (char*)malloc(expr_len + 1);
-                            memcpy(expr_str, str + expr_start, expr_len);
-                            expr_str[expr_len] = '\0';
-
-                            // Parse and evaluate the inner expression
-                            toad_node_t *expr_node = toad_parse(expr_str, expr_len);
-                            if (expr_node) {
-                                toad_value_t expr_val = toad_eval(expr_node, env);
-                                if (expr_val.type == TOAD_VAL_INTEGER) {
-                                    char num_buf[64];
-                                    snprintf(num_buf, sizeof(num_buf), "%lld", (long long)expr_val.data.integer);
-                                    APPEND_STR(num_buf, strlen(num_buf));
-                                } else if (expr_val.type == TOAD_VAL_BOOL) {
-                                    if (expr_val.data.boolean) APPEND_STR("true", 4);
-                                    else APPEND_STR("false", 5);
-                                } else if (expr_val.type == TOAD_VAL_NUMBER) {
-                                    char num_buf[64];
-                                    snprintf(num_buf, sizeof(num_buf), "%g", expr_val.data.number);
-                                    APPEND_STR(num_buf, strlen(num_buf));
-                                } else if (expr_val.type == TOAD_VAL_STRING) {
-                                    APPEND_STR(expr_val.data.string.data, expr_val.data.string.len);
-                                } else if (expr_val.type == TOAD_VAL_BYTES) {
-                                    char bytes_buf[64];
-                                    int bytes_len = snprintf(bytes_buf, sizeof(bytes_buf), "bytes(%zu)", expr_val.data.bytes.len);
-                                    if (bytes_len > 0) APPEND_STR(bytes_buf, (size_t)bytes_len);
-                                } else if (expr_val.type == TOAD_VAL_UUID) {
-                                    char uuid_buf[SALTS_UUID_STRING_SIZE];
-                                    if (uuid_format(expr_val.data.uuid, uuid_buf,
-                                                          sizeof(uuid_buf)) == SALTS_OK)
-                                        APPEND_STR(uuid_buf, strlen(uuid_buf));
-                                } else if (expr_val.type == TOAD_VAL_DATE ||
-                                           expr_val.type == TOAD_VAL_TIME ||
-                                           expr_val.type == TOAD_VAL_DURATION ||
-                                           expr_val.type == TOAD_VAL_DECIMAL) {
-                                    char value_buf[64];
-                                    const char *value_text = NULL;
-                                    size_t value_len = 0;
-                                    if (eval_value_text(expr_val, value_buf, sizeof(value_buf),
-                                                        &value_text, &value_len))
-                                        APPEND_STR(value_text, value_len);
-                                } else if (expr_val.type == TOAD_VAL_NULL) {
-                                    APPEND_STR("null", 4);
-                                } else if (expr_val.type == TOAD_VAL_VECTOR) {
-                                    APPEND_STR("[vector]", 8);
-                                } else if (expr_val.type == TOAD_VAL_MAP) {
-                                    APPEND_STR("[map]", 5);
-                                } else if (expr_val.type == TOAD_VAL_OBJECT) {
-                                    APPEND_STR("[object]", 8);
-                                } else if (expr_val.type == TOAD_VAL_LIST) {
-                                    APPEND_STR("[list]", 6);
-                                }
-                                toad_value_destroy(&expr_val);
-                                toad_free(expr_node);
-                            }
-                            free(expr_str);
-                        }
-                    }
-                } else {
-                    // Normal character
-                    APPEND_STR(&str[i], 1);
-                    i++;
-                }
-            }
-#undef APPEND_STR
-            (void)result_len;
-            return eval_promote_string(result_buf, node, env);
-        }
+        case TOAD_NODE_TEMPLATE_STRING:
+            return eval_template(node, env);
         case TOAD_NODE_VARIABLE: {
             const char *name = node->data.variable.name;
             return toad_env_get(env, name);
@@ -602,8 +603,16 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
                 if (env && env->flow != toad_FLOW_NORMAL) return zero;
             }
 
+            /* Nullish coalescing is null-only, value-preserving, and short-circuiting.
+             * Do not evaluate the right-hand side when the left value is non-null. */
+            if (node->data.binary.op == toad_TOKEN_NULLISH &&
+                l_val.type != TOAD_VAL_NULL) {
+                return l_val;
+            }
+
             toad_value_t r_val = toad_eval(node->data.binary.right, env);
             if (env && env->flow != toad_FLOW_NORMAL) return zero;
+            if (node->data.binary.op == toad_TOKEN_NULLISH) return r_val;
 
             // INTEGER + INTEGER → INTEGER
             if (l_val.type == TOAD_VAL_INTEGER && r_val.type == TOAD_VAL_INTEGER) {

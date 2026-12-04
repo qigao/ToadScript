@@ -11,6 +11,17 @@ static ts_compiled_func_t *ts_find_hof_specialized_call(ts_mir_compiler_t *c,
                                                         int numeric_arg_indices[16],
                                                         size_t *numeric_arg_count);
 
+int ts_mir_function_body_is_async(const toad_node_t *body) {
+  if (!body || body->type != TOAD_NODE_BLOCK || body->data.block.count != 1)
+    return 0;
+  const toad_node_t *ret = body->data.block.statements[0];
+  if (!ret || ret->type != TOAD_NODE_FLOW || ret->data.flow.type != toad_TOKEN_RETURN)
+    return 0;
+  const toad_node_t *call = ret->data.flow.value;
+  return call && call->type == TOAD_NODE_FUNCTION_CALL && call->data.function.name &&
+         strcmp(call->data.function.name, TOAD_ASYNC_SUBMIT_NAME) == 0;
+}
+
 MIR_reg_t ts_emit_compiled_func_call(ts_mir_compiler_t *c, ts_compiled_func_t *cf, size_t argc,
                                      const MIR_reg_t *arg_regs) {
   MIR_reg_t res = 0;
@@ -18,6 +29,7 @@ MIR_reg_t ts_emit_compiled_func_call(ts_mir_compiler_t *c, ts_compiled_func_t *c
   MIR_op_t ops[21];
 
   if (!c || !cf || cf->arg_count != argc) return 0;
+  if (c->lowering_policy.guard_recursive && cf->recursive) return 0;
   if (cf->has_closure_env && !c->ctx_reg) return 0;
 
   if (cf->has_closure_env) ts_emit_sync_to_env(c);
@@ -45,6 +57,7 @@ MIR_reg_t ts_emit_compiled_func_call(ts_mir_compiler_t *c, ts_compiled_func_t *c
 }
 
 MIR_reg_t ts_try_emit_hof_specialized_call(ts_mir_compiler_t *c, toad_node_t *call_node) {
+  if (c->lowering_policy.budgeted) return 0;
   int numeric_arg_indices[16];
   size_t numeric_arg_count = 0;
   ts_compiled_func_t *cf =
@@ -260,6 +273,122 @@ static int ts_node_calls_param_function(toad_node_t *node, toad_node_t **params,
   }
 }
 
+/* Detect direct calls to a function while compiling its MIR body.  The
+ * runtime dispatcher is the only path that can account for an engine
+ * recursion frame, so a recursive target must not be lowered to a raw
+ * MIR-to-MIR edge in standalone numeric mode.  This walk is deliberately
+ * conservative: a call nested in a value/container expression also marks the
+ * function recursive, which preserves the safety invariant at the cost of a
+ * small amount of optimization for that function. */
+static int ts_node_calls_named_function(toad_node_t *node, const char *name) {
+  if (!node || !name) return 0;
+
+  switch (node->type) {
+  case TOAD_NODE_BLOCK:
+    for (size_t i = 0; i < node->data.block.count; ++i)
+      if (ts_node_calls_named_function(node->data.block.statements[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_FLOW:
+    return ts_node_calls_named_function(node->data.flow.value, name);
+  case TOAD_NODE_ASSIGNMENT:
+  case TOAD_NODE_CONSTANT_DECL:
+    return ts_node_calls_named_function(node->data.assignment.value, name);
+  case TOAD_NODE_BINARY_OP:
+    return ts_node_calls_named_function(node->data.binary.left, name) ||
+           ts_node_calls_named_function(node->data.binary.right, name);
+  case TOAD_NODE_IF:
+    return ts_node_calls_named_function(node->data.if_stmt.condition, name) ||
+           ts_node_calls_named_function(node->data.if_stmt.if_branch, name) ||
+           ts_node_calls_named_function(node->data.if_stmt.else_branch, name);
+  case TOAD_NODE_WHILE:
+    return ts_node_calls_named_function(node->data.while_loop.condition, name) ||
+           ts_node_calls_named_function(node->data.while_loop.body, name);
+  case TOAD_NODE_FOR:
+    return ts_node_calls_named_function(node->data.for_loop.init, name) ||
+           ts_node_calls_named_function(node->data.for_loop.condition, name) ||
+           ts_node_calls_named_function(node->data.for_loop.post, name) ||
+           ts_node_calls_named_function(node->data.for_loop.body, name);
+  case TOAD_NODE_DO_WHILE:
+    return ts_node_calls_named_function(node->data.do_while.body, name) ||
+           ts_node_calls_named_function(node->data.do_while.condition, name);
+  case TOAD_NODE_FOR_IN:
+    return ts_node_calls_named_function(node->data.for_in.collection, name) ||
+           ts_node_calls_named_function(node->data.for_in.body, name);
+  case TOAD_NODE_FUNCTION_CALL:
+    if (node->data.function.name && strcmp(node->data.function.name, name) == 0) return 1;
+    for (size_t i = 0; i < node->data.function.arg_count; ++i)
+      if (ts_node_calls_named_function(node->data.function.args[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_MEMBER_CALL:
+    if (ts_node_calls_named_function(node->data.member_call.object, name)) return 1;
+    for (size_t i = 0; i < node->data.member_call.arg_count; ++i)
+      if (ts_node_calls_named_function(node->data.member_call.args[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_MEMBER_ACCESS:
+    return ts_node_calls_named_function(node->data.member_access.object, name);
+  case TOAD_NODE_MEMBER_SET:
+    return ts_node_calls_named_function(node->data.member_set.object, name) ||
+           ts_node_calls_named_function(node->data.member_set.value, name);
+  case TOAD_NODE_VECTOR:
+    for (size_t i = 0; i < node->data.vector.count; ++i)
+      if (ts_node_calls_named_function(node->data.vector.elements[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_MAP_LITERAL:
+    for (size_t i = 0; i < node->data.map_literal.count; ++i)
+      if (ts_node_calls_named_function(node->data.map_literal.values[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_INDEX:
+    return ts_node_calls_named_function(node->data.index_access.array, name) ||
+           ts_node_calls_named_function(node->data.index_access.index, name);
+  case TOAD_NODE_SLICE:
+    return ts_node_calls_named_function(node->data.slice.array, name) ||
+           ts_node_calls_named_function(node->data.slice.start, name) ||
+           ts_node_calls_named_function(node->data.slice.end, name);
+  case TOAD_NODE_TEMPLATE_STRING:
+    for (size_t i = 0; i < node->data.template_string.part_count; ++i)
+      if (ts_node_calls_named_function(node->data.template_string.parts[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
+    return ts_node_calls_named_function(node->data.destructuring.targets, name) ||
+           ts_node_calls_named_function(node->data.destructuring.value, name);
+  case TOAD_NODE_TRY_CATCH:
+    return ts_node_calls_named_function(node->data.try_catch.try_body, name) ||
+           ts_node_calls_named_function(node->data.try_catch.catch_body, name);
+  case TOAD_NODE_THROW:
+    return ts_node_calls_named_function(node->data.throw_stmt.value, name);
+  case TOAD_NODE_FUNCTION_EXPRESSION:
+    return ts_node_calls_named_function(node->data.func_def.body, name);
+  case TOAD_NODE_GENERATOR_FUNCTION:
+    return ts_node_calls_named_function(node->data.generator_def.body, name);
+  case TOAD_NODE_CLASS_DEF:
+    if (ts_node_calls_named_function(node->data.class_def.constructor, name)) return 1;
+    for (size_t i = 0; i < node->data.class_def.method_count; ++i)
+      if (ts_node_calls_named_function(node->data.class_def.methods[i], name)) return 1;
+    for (size_t i = 0; i < node->data.class_def.static_method_count; ++i)
+      if (ts_node_calls_named_function(node->data.class_def.static_methods[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_METHOD:
+    return ts_node_calls_named_function(node->data.method.body, name);
+  case TOAD_NODE_FIELD_DECL:
+    return ts_node_calls_named_function(node->data.field_decl.initializer, name);
+  case TOAD_NODE_NEW:
+    for (size_t i = 0; i < node->data.new_expr.arg_count; ++i)
+      if (ts_node_calls_named_function(node->data.new_expr.args[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_SUPER:
+    for (size_t i = 0; i < node->data.super_expr.arg_count; ++i)
+      if (ts_node_calls_named_function(node->data.super_expr.args[i], name)) return 1;
+    return 0;
+  case TOAD_NODE_INSTANCEOF:
+    return ts_node_calls_named_function(node->data.instanceof_expr.object, name) ||
+           ts_node_calls_named_function(node->data.instanceof_expr.class_expr, name);
+  case TOAD_NODE_SPREAD:
+    return ts_node_calls_named_function(node->data.spread.child, name);
+  default:
+    return 0;
+  }
+}
+
 static int ts_node_uses_name_as_value(toad_node_t *node, const char *name) {
   if (!node || !name) return 0;
 
@@ -460,7 +589,7 @@ static void ts_compile_script_func_with_aliases(ts_mir_compiler_t *c, const char
                                                 toad_node_t **arg_params, size_t arg_count,
                                                 toad_node_t *body, ts_mir_func_alias_t *aliases,
                                                 size_t alias_count) {
-  if (ts_find_compiled_func(c, name)) return;
+  if (ts_mir_function_body_is_async(body) || ts_find_compiled_func(c, name)) return;
   if (arg_count > 16) return; /* sanity limit */
   if (alias_count == 0 && ts_node_calls_param_function(body, arg_params, arg_count)) return;
   for (size_t i = 0; i < alias_count; ++i) {
@@ -555,6 +684,7 @@ static void ts_compile_script_func_with_aliases(ts_mir_compiler_t *c, const char
   c->compiled_funcs[idx].proto = proto;
   c->compiled_funcs[idx].arg_count = numeric_arg_count;
   c->compiled_funcs[idx].has_closure_env = needs_closure_env;
+  c->compiled_funcs[idx].recursive = ts_node_calls_named_function(body, name);
 
   /* 如果有闭包环境，获取 ctx 和 closure_env 寄存器 */
   if (needs_closure_env) {
@@ -678,6 +808,13 @@ static toad_node_t *ts_find_script_func_node(ts_mir_compiler_t *c, const char *n
   return c ? ts_find_function_def_node(c->ast_root, name) : NULL;
 }
 
+int ts_mir_is_async_function(ts_mir_compiler_t *c, const char *name) {
+  toad_node_t *node = ts_find_script_func_node(c, name);
+  if (node) return ts_mir_function_body_is_async(node->data.func_def.body);
+  toad_func_t *fn = ts_find_script_func_in_env(c, name);
+  return fn && ts_mir_function_body_is_async(fn->data.script.body);
+}
+
 static void ts_sanitize_name_part(const char *src, char *dst, size_t dst_size) {
   size_t out = 0;
   if (!dst || dst_size == 0) return;
@@ -701,6 +838,7 @@ static int ts_function_expr_can_compile_for_hof(ts_mir_compiler_t *c, toad_node_
   int ok = 0;
 
   if (!c || !node || node->type != TOAD_NODE_FUNCTION_EXPRESSION ||
+      ts_mir_function_body_is_async(node->data.func_def.body) ||
       node->data.func_def.arg_count > 16 || !node->data.func_def.body) {
     return 0;
   }

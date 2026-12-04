@@ -59,7 +59,7 @@ interpreter and JIT. This is a regression test, not a data-race sanitizer proof.
 The frontend is implemented by `engine`:
 
 - `parser/lexer.re`: re2c lexer.
-- `parser/grammar.y`: Lemon grammar.
+- `src/grammar/recursive_parser.c` implements recursive descent and Pratt expression parsing.
 - `include/toad/types.h`: AST nodes and runtime value shapes.
 - `src/validate.c`: validation and semantic checks.
 

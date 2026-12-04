@@ -162,9 +162,9 @@ spec("toad_script_mir_core") {
 
     it("matches interpreter assignment capture only when an outer binding exists") {
       static const char *const local_script =
-          "func next(){x=x+1;return x;};first=next();second=next();";
+          "function next(){x=x+1;return x;};first=next();second=next();";
       static const char *const outer_script =
-          "x=0;func next(){x=x+1;return x;};first=next();second=next();";
+          "x=0;function next(){x=x+1;return x;};first=next();second=next();";
       for (int with_outer = 0; with_outer <= 1; ++with_outer) {
         const char *script = with_outer ? outer_script : local_script;
         toad_script_ctx_t *tree = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
@@ -1014,7 +1014,7 @@ spec("toad_script_mir_core") {
       const char *script = "rows = list(map{id:1, group:\"a\", value:10}, "
                            "map{id:2, group:\"a\", value:20}, map{id:3, group:\"b\", value:5}); "
                            "right = list(map{id:1, name:\"one\"}, map{id:3, name:\"three\"}); "
-                           "func keep_big(row) { return row.value > 9; } "
+                           "function keep_big(row) { return row.value > 9; } "
                            "sel = table.select(rows, \"id\", \"value\"); "
                            "flt = table.filter(rows, \"keep_big\"); "
                            "grp = table.groupby(rows, \"group\", \"value\", \"mean\"); "
@@ -1053,6 +1053,35 @@ spec("toad_script_mir_core") {
       check((toad_script_run_jit(ctx_jit, script)) == (0));
       check(strcmp((toad_script_get_str(ctx_jit, "x")), (toad_script_get_str(ctx_interp, "x"))) == 0);
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
+      toad_script_free(ctx_interp);
+      toad_script_free(ctx_jit);
+    }
+
+    it("evaluates nested template interpolation with braces inside strings") {
+      toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script = "name = \"Ada\"; x = `${`Hi ${name}`} ${\"}\"} \\${label}`;";
+      check((toad_script_run(ctx_interp, script)) == (0));
+      check((toad_script_run_jit(ctx_jit, script)) == (0));
+      check_equal(toad_script_get_str(ctx_interp, "x"), "Hi Ada } \\${label}");
+      check_equal(toad_script_get_str(ctx_jit, "x"), "Hi Ada } \\${label}");
+      toad_script_free(ctx_interp);
+      toad_script_free(ctx_jit);
+    }
+
+    it("allows an ordinary map variable and preserves the built-in map namespace") {
+      toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      const char *script =
+          "namespace_size = map.size(map{item: 1});"
+          "var map = map{a: 1, b: 2};"
+          "value_size = map.size();";
+      check((toad_script_run(ctx_interp, script)) == (0));
+      check((toad_script_run_jit(ctx_jit, script)) == (0));
+      check((toad_script_get_num(ctx_interp, "namespace_size")) == (1.0));
+      check((toad_script_get_num(ctx_jit, "namespace_size")) == (1.0));
+      check((toad_script_get_num(ctx_interp, "value_size")) == (2.0));
+      check((toad_script_get_num(ctx_jit, "value_size")) == (2.0));
       toad_script_free(ctx_interp);
       toad_script_free(ctx_jit);
     }
@@ -1122,7 +1151,7 @@ spec("toad_script_mir_core") {
     it("should match interpreter for arrow functions as first-class values") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func apply(f, x) { return f(x); }"
+      const char *script = "function apply(f, x) { return f(x); }"
                            "block = (x) => { y = x * x; return y + 1; };"
                            "result = apply(x => x * 3, 7) + block(5);";
       check((toad_script_run(ctx_interp, script)) == (0));
@@ -1136,7 +1165,7 @@ spec("toad_script_mir_core") {
     it("should match interpreter for function calls with value arguments") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func add([a, b]) { a + b }; result = add([20, 22]);";
+      const char *script = "function add([a, b]) { a + b }; result = add([20, 22]);";
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
@@ -1148,7 +1177,7 @@ spec("toad_script_mir_core") {
     it("should match interpreter for destructured function parameters") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func score(prefix, [a, b, ...rest], map {bonus: extra}) {"
+      const char *script = "function score(prefix, [a, b, ...rest], map {bonus: extra}) {"
                            "  return prefix + a + b + rest[0] + extra;"
                            "}"
                            "result = score(1, [10, 20, 9], map {bonus: 2});";
@@ -1176,7 +1205,7 @@ spec("toad_script_mir_core") {
     it("should match interpreter for spread call arguments") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      const char *script = "func sum(a, b, c) { a + b + c }; args = [10, 20, 12]; result = sum(...args);";
+      const char *script = "function sum(a, b, c) { a + b + c }; args = [10, 20, 12]; result = sum(...args);";
       check((toad_script_run(ctx_interp, script)) == (0));
       check((toad_script_run_jit(ctx_jit, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));

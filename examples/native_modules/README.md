@@ -67,7 +67,7 @@ Each export ID is its script function name. The example compiles with
 `TOAD_SCRIPT_MODULE_EXPLICIT_CALLS`:
 
 ```javascript
-func calculate(raw) {
+function calculate(raw) {
     value = plant_normalize(raw, 2.0);
     return plant_cost(value, 10.0) + plant_limit();
 };

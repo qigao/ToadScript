@@ -166,9 +166,15 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
   case TOAD_NODE_STRING:
     return ts_host_charge(&usage->string_bytes, node->data.string.value.len,
                           options->max_string_bytes);
-  case TOAD_NODE_TEMPLATE_STRING:
-    return ts_host_charge(&usage->string_bytes, node->data.template_string.len,
+  case TOAD_NODE_TEMPLATE_STRING: {
+    size_t start = usage->string_bytes;
+    for (size_t i = 0; i < node->data.template_string.part_count; ++i)
+      if (!ts_host_ast_usage(node->data.template_string.parts[i], usage, options)) return 0;
+    size_t charged = usage->string_bytes - start;
+    return charged >= node->data.template_string.len ||
+           ts_host_charge(&usage->string_bytes, node->data.template_string.len - charged,
                           options->max_string_bytes);
+  }
   case TOAD_NODE_FUNCTION_EXPRESSION:
   case TOAD_NODE_FUNCTION_DEFINITION:
     for (size_t i = 0; i < node->data.func_def.arg_count; ++i)
@@ -299,7 +305,9 @@ static toad_script_status_t ts_host_module_fail(
     uint32_t line, uint32_t column) {
   toad_script_error_info_t error = {
       .struct_size = sizeof(error), .status = status,
-      .phase = TOAD_SCRIPT_ERROR_PHASE_COMPILE, .line = line,
+      .phase = status == TOAD_SCRIPT_STATUS_INTERRUPTED ? TOAD_SCRIPT_ERROR_PHASE_INTERRUPT
+                                                       : TOAD_SCRIPT_ERROR_PHASE_COMPILE,
+      .line = line,
       .column = column, .length = 1, .module_name = module_name,
       .message = {message, strlen(message)}};
   (void)ts_host_result_set_error(result, &error, TS_HOST_MODULE_STRING_LIMIT);
@@ -409,7 +417,8 @@ static int ts_host_options_valid(const toad_script_module_options_t *options) {
 static toad_script_status_t ts_host_module_compile_impl(
     toad_script_ctx_t *ctx, toad_script_string_view_t source,
     const toad_script_module_options_t *options, toad_script_result_t *result,
-    toad_script_module_t **out_module, int force_parse_oom) {
+    toad_script_module_t **out_module, int force_parse_oom, toad_node_t **worker_ast,
+    int worker_budgeted, toad_script_interrupt_fn interrupt, void *interrupt_data) {
   toad_script_module_t *module = NULL;
   toad_node_t *bad_node = NULL;
   ts_host_ast_usage_t usage = {0};
@@ -420,6 +429,7 @@ static toad_script_status_t ts_host_module_compile_impl(
   uint32_t failure_column = 0;
   toad_script_status_t status;
   if (!ctx) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  (void)worker_budgeted;
   status = ts_host_check_owner_thread(ctx);
   if (status != TOAD_SCRIPT_STATUS_OK) return status;
   status = ts_host_result_check_context(result, ctx);
@@ -438,6 +448,9 @@ static toad_script_status_t ts_host_module_compile_impl(
     return ts_host_module_fail(result, TOAD_SCRIPT_STATUS_INVALID_ARGUMENT,
                                (toad_script_string_view_t){0},
                                "invalid module compile arguments", 0, 0);
+  if (interrupt && interrupt(interrupt_data))
+    return ts_host_module_fail(result, TOAD_SCRIPT_STATUS_INTERRUPTED,
+                               options->module_name, "module compilation interrupted", 0, 0);
   if (source.size > options->max_source_bytes)
     return ts_host_module_fail(result, TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED,
                                options->module_name, "source byte limit exceeded", 0, 0);
@@ -465,16 +478,24 @@ static toad_script_status_t ts_host_module_compile_impl(
   module->module_name = tstr_dup_len(options->module_name.data ? options->module_name.data : "",
                                      options->module_name.size);
   if (!module->source || !module->module_name) { status = TOAD_SCRIPT_STATUS_OUT_OF_MEMORY; goto fail; }
-  module->parse_count++;
-  if (force_parse_oom) {
+  if (worker_ast) {
+    module->ast = *worker_ast;
+    *worker_ast = NULL;
+  } else if (force_parse_oom) {
+    module->parse_count++;
     module->ast = toad_script_parse_with_error_test_oom(ctx, module->source);
   } else {
+    module->parse_count++;
     module->ast = toad_script_parse_with_error(ctx, module->source);
   }
   if (!module->ast) {
     status = ctx->error_code == TOAD_SCRIPT_ERROR_OOM
                  ? TOAD_SCRIPT_STATUS_OUT_OF_MEMORY
                  : TOAD_SCRIPT_STATUS_PARSE_ERROR;
+    goto fail;
+  }
+  if (interrupt && interrupt(interrupt_data)) {
+    status = TOAD_SCRIPT_STATUS_INTERRUPTED;
     goto fail;
   }
   usage.string_bytes = options->module_name.size;
@@ -504,12 +525,23 @@ static toad_script_status_t ts_host_module_compile_impl(
   }
   toad_env_free(&validation_env);
   validation_env_ready = 0;
+  if (interrupt && interrupt(interrupt_data)) {
+    status = TOAD_SCRIPT_STATUS_INTERRUPTED;
+    goto fail;
+  }
   module->lower_count++;
-  if (ts_mir_artifact_compile(ctx, module->ast, &module->exports,
+  /* Host calls always attach a budget at execution time. Compile their
+   * function calls in budgeted mode so recursive MIR functions are routed
+   * through the runtime dispatcher and cannot bypass call/stack safe points. */
+  if (ts_mir_artifact_compile(ctx, module->ast, &module->exports, 1,
                               &module->artifact) != 0) {
     status = ctx->error_code == TOAD_SCRIPT_ERROR_OOM
                  ? TOAD_SCRIPT_STATUS_OUT_OF_MEMORY
                  : TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC;
+    goto fail;
+  }
+  if (interrupt && interrupt(interrupt_data)) {
+    status = TOAD_SCRIPT_STATUS_INTERRUPTED;
     goto fail;
   }
   ts_context_retain(ctx);
@@ -534,12 +566,11 @@ fail:
     tstr_freep(&module->module_name);
     free(module);
   }
-  return ts_host_module_fail(result, status, options->module_name,
-                             status == TOAD_SCRIPT_STATUS_PARSE_ERROR
-                                 ? "module parse failed"
-                                 : status == TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED
-                                       ? "module compile limit exceeded"
-                                       : "module validation or lowering failed",
+  const char *message = "module validation or lowering failed";
+  if (status == TOAD_SCRIPT_STATUS_PARSE_ERROR) message = "module parse failed";
+  if (status == TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED) message = "module compile limit exceeded";
+  if (status == TOAD_SCRIPT_STATUS_INTERRUPTED) message = "module compilation interrupted";
+  return ts_host_module_fail(result, status, options->module_name, message,
                              failure_line, failure_column);
 }
 
@@ -547,14 +578,28 @@ toad_script_status_t toad_script_module_compile(
     toad_script_ctx_t *ctx, toad_script_string_view_t source,
     const toad_script_module_options_t *options, toad_script_result_t *result,
     toad_script_module_t **out_module) {
-  return ts_host_module_compile_impl(ctx, source, options, result, out_module, 0);
+  return ts_host_module_compile_impl(ctx, source, options, result, out_module, 0, NULL, 0,
+                                    NULL, NULL);
+}
+
+toad_script_status_t ts_host_module_compile_worker(
+    toad_script_ctx_t *ctx, toad_script_string_view_t source, toad_node_t **ast,
+    const toad_script_module_options_t *options, toad_script_interrupt_fn interrupt,
+    void *interrupt_data, toad_script_result_t *result, toad_script_module_t **out_module) {
+  static const char ast_source[] = "<worker function>";
+  if ((ast && !*ast) || !options || options->flags != TOAD_SCRIPT_MODULE_EXPLICIT_CALLS)
+    return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  if (ast) source = (toad_script_string_view_t){ast_source, sizeof(ast_source) - 1};
+  return ts_host_module_compile_impl(ctx, source, options, result, out_module, 0, ast, 1,
+                                    interrupt, interrupt_data);
 }
 
 toad_script_status_t ts_host_module_compile_test_parse_oom(
     toad_script_ctx_t *ctx, toad_script_string_view_t source,
     const toad_script_module_options_t *options, toad_script_result_t *result,
     toad_script_module_t **out_module) {
-  return ts_host_module_compile_impl(ctx, source, options, result, out_module, 1);
+  return ts_host_module_compile_impl(ctx, source, options, result, out_module, 1, NULL, 0,
+                                    NULL, NULL);
 }
 
 toad_script_status_t toad_script_module_destroy(toad_script_module_t *module,

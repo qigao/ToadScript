@@ -176,6 +176,7 @@ static char *plugin_strdup(const char *text) {
 static char *plugin_join_path(const char *directory, const char *leaf) {
   size_t directory_len;
   size_t leaf_len;
+  size_t total;
   char separator =
 #if defined(_WIN32)
       '\\';
@@ -187,8 +188,11 @@ static char *plugin_join_path(const char *directory, const char *leaf) {
   if (!directory || !leaf) return NULL;
   directory_len = strlen(directory);
   leaf_len = strlen(leaf);
-  if (directory_len > SIZE_MAX - leaf_len - 2u) return NULL;
-  path = (char *)malloc(directory_len + leaf_len + 2u);
+  if (leaf_len > SIZE_MAX - 2u) return NULL;
+  total = leaf_len + 2u;
+  if (directory_len > SIZE_MAX - total) return NULL;
+  total += directory_len;
+  path = (char *)malloc(total);
   if (!path) return NULL;
   memcpy(path, directory, directory_len);
   path[directory_len] = separator;

@@ -259,7 +259,6 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
         case TOAD_NODE_NUMBER:
         case TOAD_NODE_INTEGER:
         case TOAD_NODE_STRING:
-        case TOAD_NODE_TEMPLATE_STRING:
         case TOAD_NODE_NULL:
         case TOAD_NODE_THIS:
         case TOAD_NODE_REST_PARAMETER:
@@ -494,6 +493,12 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
 
         case TOAD_NODE_SPREAD:
             validate_node(ctx, node->data.spread.child);
+            break;
+
+        case TOAD_NODE_TEMPLATE_STRING:
+            for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+                validate_node(ctx, node->data.template_string.parts[i]);
+            }
             break;
 
         case TOAD_NODE_VECTOR:

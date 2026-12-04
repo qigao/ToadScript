@@ -1,7 +1,7 @@
 
 # Engine / Toad Language Grammar Reference
 
-A TypeScript/JavaScript-like scripting language built on a custom Lemon/re2c parser.
+A TypeScript/JavaScript-like scripting language with a re2c lexer and a recursive-descent frontend that uses Pratt parsing for expressions.
 Used as the language frontend for **Toad** (`toad_script_ctx_t`), a high-performance embeddable scripting engine that lowers scripts to MIR and supports both MIR interpreter and MIR JIT execution from the same IR.
 
 Toad is intentionally smaller than TypeScript/JavaScript. It focuses on host embedding, data binding, text processing, math/matrix computation, time-series analysis, technical indicators, and finance-oriented scripting.
@@ -33,7 +33,7 @@ Toad uses a unified registry for function dispatch. Functions can be:
 1.  **Global Built-ins**: (e.g., `sin`, `cos`, `avg`, `sum`).
 2.  **Environment Registered**: Native C functions registered via `toad_env_register_func`.
 3.  **Module-based**: Functions grouped into modules (e.g., `json.query`, `csv.col`).
-4.  **User Functions**: Defined in the script using the `func` keyword.
+4.  **User Functions**: Defined in the script using the `function` keyword.
 
 Lookup priority:
 `Local Scope` → `Environment Functions` → `Module-based Functions` → `Global Registry`.
@@ -48,6 +48,14 @@ Lookup priority:
   - `/* Multi-line comment */`
 - **Case Sensitivity**: Identifiers are case-sensitive.
 - **Blocks**: Grouped by curly braces `{ ... }`.
+
+`map` and `async` can be used as identifiers outside their contextual grammar
+positions. `map{...}` introduces a map literal. The removed spellings
+`struct{...}`, `nil`, `elif`, `<>`, and `func` produce syntax errors.
+
+Template strings accept expressions inside `${...}`, including nested templates.
+Interpolation syntax errors report the line and column in the original script.
+A backslash before an interpolation marker keeps it as literal text, including the backslash.
 
 ---
 
@@ -68,7 +76,7 @@ Lookup priority:
 13. **Object**: Host/parser plain record object with field access.
 14. **List**: Heterogeneous array of any values (e.g., `list("hello", 42, [1,2])`).
 15. **RegExp Object**: Regular expression object created with `RegExp("...")` or `/.../flags`.
-16. **Null**: Absence of a value (`null` or `nil`).
+16. **Null**: Absence of a value (`null`).
 
 ### Regular Expression Literals
 
@@ -98,7 +106,7 @@ continue to parse as arithmetic division.
 | `nan` | NaN | Not a Number |
 | `true` | true | Boolean true |
 | `false` | false | Boolean false |
-| `null` / `nil` | null | Null value |
+| `null` | null | Null value |
 
 ### Type Introspection
 
@@ -149,13 +157,14 @@ datetime("Sat, 04 Mar 2006 13:27:54 GMT").year // → 2006
 | Type | Operators |
 |------|-----------|
 | Arithmetic | `+`, `-`, `*`, `/`, `%` (mod), `^` (power) |
-| Comparison | `==`, `!=`, `<>`, `<`, `<=`, `>`, `>=` |
+| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
 | Logic | `and`, `or`, `not`, `&&`, `||`, `!` |
 | Assignment | `=`, `+=`, `-=`, `*=`, `/=` |
 | Vector | `[]` (indexing), `[a..b]` (slicing) |
 | Range | `..` (start..end) |
 | Member | `.` (namespace or method access) |
 | Optional Chaining | `?.` (safe member access, returns null if LHS is null) |
+| Nullish Coalescing | `??` (use RHS only when LHS is `null`; preserves the selected value) |
 | Pipe | `\|>` (pipe LHS as first argument to RHS function) |
 | Spread | `...` (spread elements) |
 | Ternary | `? :` (conditional expression) |
@@ -209,13 +218,43 @@ area(w, h) = w * h;       // multiple parameters
 
 ---
 
+## Async functions and await
+
+`async function` supports named declarations and anonymous
+function expressions in scheduler-enabled Script contexts. A call binds its
+arguments using ordinary function rules, submits the body to the context's
+Task executor, and returns an `AsyncHandle`. The body runs cooperatively on
+the executor shard.
+
+```javascript
+async function calculate(x) {
+    task.sleep(5);
+    return x * 2;
+}
+
+work = calculate(21);
+answer = await work;  // 42
+```
+
+At the script entry point, `await` waits while allowing the executor to run.
+Inside a task, `await` suspends the current coroutine when necessary. Awaiting
+an `AsyncHandle` consumes it and delivers its result or throws the task's
+exception in the waiting scope. Use `task.cancel(handle)` to request
+cancellation and `task.release(handle)` to discard a completed result.
+Each unconsumed handle occupies a Task registry slot. Admission fails when
+the registry or executor queue reaches capacity.
+
+`await` also accepts a [WorkerHandle](advanced/workers.md). Ordinary values,
+including maps, pass through by value. Legacy maps with `status` and `value`
+fields can be read explicitly with `packet.value`.
+
 ## Control Flow
 
 ### If / Else
 ```js
 if (a > b) {
     print("a is greater");
-} elif (a == b) {
+} else if (a == b) {
     print("equals");
 } else {
     print("b is greater");
@@ -267,10 +306,10 @@ try {
 ## Functions & Modules
 
 ### User Defined Functions
-Functions are defined using the `func` keyword. They support recursion and local scoping.
+Functions are defined using the `function` keyword. They support recursion and local scoping.
 
 ```js
-func fib(n) {
+function fib(n) {
     if (n <= 1) return n;
     return fib(n-1) + fib(n-2);
 }
@@ -282,7 +321,7 @@ Toad supports modern anonymous functions and arrow expressions, which are essent
 
 ```js
 // Anonymous function (lambda)
-var square = func(x) { return x * x; };
+var square = function(x) { return x * x; };
 
 // Arrow functions (lambdas)
 var log_prefix = (msg) => "[INFO] " + msg;
@@ -299,7 +338,7 @@ emit(100);
 Parameters can have default values using `=`. Defaults are evaluated when the argument is omitted.
 
 ```js
-func greet(name = "world") {
+function greet(name = "world") {
     return "hello " + name;
 }
 greet()         // → "hello world"
@@ -510,10 +549,10 @@ x = 20; // Re-assignment without keyword
 
 ### Semicolons
 
-Semicolons are used as statement separators. However, they are **optional** after any block-expression (like `if`, `while`, `func`).
+Semicolons are used as statement separators. However, they are **optional** after any block-expression (like `if`, `while`, `function`).
 
 ```js
-func f(x) {
+function f(x) {
     return x * 2;
 } // No semicolon needed here
 

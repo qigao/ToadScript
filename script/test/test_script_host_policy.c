@@ -59,30 +59,30 @@ static toad_script_status_t compile_closed(const char *text) {
 
 suite("Explicit Host call capabilities") {
   it("accepts named helpers records lists and explicitly registered callbacks") {
-    check_equal(compile_closed("func helper(x){return host_pure(x);};func calculate(x){return map "
+    check_equal(compile_closed("function helper(x){return host_pure(x);};function calculate(x){return map "
                                "{items:list(helper(x))};};export(\"calculate\");"),
                 TOAD_SCRIPT_STATUS_OK);
   }
   it("rejects ambient I/O imports eval and dynamic dispatch before lowering") {
     const char *const sources[] = {
-        "func calculate(x){return file_exists(x);};export(\"calculate\");",
-        "func calculate(x){return import(x);};export(\"calculate\");",
-        "func calculate(x){return eval(x);};export(\"calculate\");",
-        "func calculate(x){return x.call();};export(\"calculate\");",
-        "func calculate(x){return unknown(x);};export(\"calculate\");",
-        "func calculate(x){return `probe ${file_exists(x)}`;};export(\"calculate\");"};
+        "function calculate(x){return file_exists(x);};export(\"calculate\");",
+        "function calculate(x){return import(x);};export(\"calculate\");",
+        "function calculate(x){return eval(x);};export(\"calculate\");",
+        "function calculate(x){return x.call();};export(\"calculate\");",
+        "function calculate(x){return unknown(x);};export(\"calculate\");",
+        "function calculate(x){return `probe ${file_exists(x)}`;};export(\"calculate\");"};
     for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i)
       check_equal(compile_closed(sources[i]), TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
   }
   it("rejects callable shadowing in assignments parameters loops and catch variables") {
     const char *const sources[] = {
-        "func helper(x){return x;};helper=file_exists;func calculate(x){return "
+        "function helper(x){return x;};helper=file_exists;function calculate(x){return "
         "helper(x);};export(\"calculate\");",
-        "func helper(x){return x;};func calculate(helper){return "
+        "function helper(x){return x;};function calculate(helper){return "
         "helper(1);};export(\"calculate\");",
-        "func helper(x){return x;};func calculate(x){for(helper in list(x)){helper(x);};return "
+        "function helper(x){return x;};function calculate(x){for(helper in list(x)){helper(x);};return "
         "x;};export(\"calculate\");",
-        "func helper(x){return x;};func calculate(x){try{throw x;}catch(helper){helper(x);};return "
+        "function helper(x){return x;};function calculate(x){try{throw x;}catch(helper){helper(x);};return "
         "x;};export(\"calculate\");"};
     for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); ++i)
       check_equal(compile_closed(sources[i]), TOAD_SCRIPT_STATUS_VALIDATION_ERROR);

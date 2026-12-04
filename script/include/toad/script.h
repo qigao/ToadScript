@@ -220,8 +220,8 @@ TOAD_SCRIPT_C_API int toad_script_run(toad_script_ctx_t *ctx, const char *script
  * toad_script_run_jit() lowers the same script to MIR and asks MIR to generate native code.
  *
  * Supported coverage includes numeric expressions, control flow, user functions,
- * strings/templates, maps/vectors/lists, destructuring, try/catch/throw, async/await
- * syntax helpers, parser/data bindings, matrix/statistics helpers, and the current OOP
+ * strings/templates, maps/vectors/lists, destructuring, try/catch/throw,
+ * Task-backed async functions and await, parser/data bindings, matrix/statistics helpers, and OOP
  * model through MIR runtime helpers and OOP callsite caches.
  *
  * Unsupported syntax or runtime forms must fail with a compile/runtime error from

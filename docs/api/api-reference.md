@@ -383,7 +383,7 @@ var data = map{
     name: "Ada",
     user: map{city: "Paris"},
     items: list(map{name: "one"}, map{name: "two"}),
-    wrap: func(raw) { return "[" + raw + ":" + "{{name}}" + "]"; }
+    wrap: function(raw) { return "[" + raw + ":" + "{{name}}" + "]"; }
 };
 
 var partials = map{item: "{{name}};"};
@@ -848,7 +848,7 @@ Unsupported values fail fast instead of being coerced or silently omitted.
 var os = os_name();
 if (os == "windows") {
     print("Running on Windows");
-} elif (os == "linux") {
+} else if (os == "linux") {
     print("Running on Linux");
 }
 
@@ -868,7 +868,7 @@ print("Process " + process_id + " has been running for " + uptime + "ms");
 
 **Example:**
 ```javascript
-func f(x) {
+function f(x) {
     return x * x;
 }
 

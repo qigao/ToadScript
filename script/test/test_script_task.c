@@ -3,7 +3,10 @@
 #include <threads/threads.h>
 
 static void wait_for_tasks(toad_script_ctx_t *ctx) {
-  for (int i = 0; i < 200 && toad_script_task_active_count(ctx); ++i)
+  /* ASan/UBSan builds can spend several seconds in the deliberately
+   * allocation-heavy quota case; keep the wait bounded without making the
+   * normal scheduler timing part of the assertion. */
+  for (int i = 0; i < 2000 && toad_script_task_active_count(ctx); ++i)
     sleep_ms(5);
 }
 
@@ -88,6 +91,23 @@ suite("Toad Executor tasks") {
     wait_for_tasks(ctx);
     check_equal(toad_script_task_active_count(ctx), (size_t)0);
     check_equal(toad_script_task_failed_count(ctx), (size_t)1);
+    toad_script_free(ctx);
+  }
+
+  it("rejects a double value at the uint64 exclusive limit") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(toad_script_run(
+                    ctx,
+                    "id = task.spawn(() => {"
+                    "  task.sleep(18446744073709551616.0);"
+                    "  return 1;"
+                    "});"),
+                0);
+    wait_for_tasks(ctx);
+    check_equal(toad_script_task_active_count(ctx), (size_t)0);
+    check_true(toad_script_task_failed_count(ctx) >= (size_t)1);
     toad_script_free(ctx);
   }
 }

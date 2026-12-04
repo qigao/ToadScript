@@ -1,5 +1,103 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-04 语言级 async
+
+Pratt 前端把 `async func` 的函数体保留为 Task 回调。首次验证发现，
+匿名异步函数的闭包快照缺少上下文函数注册表，表现为调用时找不到
+`@async.submit`。异步函数快照现在通过根环境访问提交入口。
+回调及其派生闭包和类方法的语法由对应闭包 arena 持有，便于任务槽
+在 `await` 消费后立即回收。顶层等待以 executor finalizer 为完成边界。
+
+验证使用 `slate test --preset tests --build-dir build/review-alias-removal`，
+64 个正式目标通过。`asan-tests` 的 `test_script_mir` 使用
+`build/review-async-asan`，366 项、2758 个断言通过。Windows 运行时使用
+LLVM-MinGW 的 `bin` 目录和 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+旧的 `test_engine_optimizations` 可复现两条打印的失败提示，进程仍退出 0，
+这两项仅靠 Slate 的目标通过状态无法判定正确性。
+
+## 2026-12-04 Worker 阶段四：异步资源边界与递归防护
+
+Host/Worker 的 MIR 降低路径使用预算化安全点；独立 MIR 保留普通数值调用和
+高阶函数特化，但递归目标改走受保护的运行时分发。量化套件新增直接递归、
+高阶函数递归及互递归回归，Worker 初始化沿用 32 层递归上限。Worker dispatch
+在批量分片未完成时重新取得池锁，修复关闭期间继续循环导致的
+`platform_mutex_unlock` 快速失败；文件源读取在 `size + 1` 前检查 `SIZE_MAX`。
+
+Worker AST/传输边界现在拒绝空字符串数据、空列表项、空 map key 及空输入输出
+指针，并新增 malformed AST 回归，避免在深拷贝前解引用不完整结构。Worker 模块
+路径解析语义保持不变。
+
+递归下降解析器的字符串、参数、接口和 switch/容器计数在 `SIZE_MAX` 边界提前
+失败；运行时 spread 参数数组在加法、扩容和元素乘法处同样 fail fast，避免极端
+原生值把容量计算绕回小整数。Engine 普通与 ASan 各为 148/1473，Syntax 各为
+16/116。
+
+随后又收紧 Engine 公共运行时的计数扩容边界：释放去重集合、模块注册表、
+数值参数和成员调用参数、闭包自由变量收集、typed-array/vector 转换现在统一
+检查加法/乘法溢出；注册原生函数和向量分配在 OOM 时不再解引用空指针。正常
+输入的行为不变，极端宿主计数改为失败返回或保留原状态。
+
+异步数值入口现在严格要求 `double < 2^64`，不再用会舍入到 `2^64` 的
+`(double)UINT64_MAX` 作上界；Task/Timer ID 在 `INT64_MAX` 处先归零再递增，
+避免有符号溢出。插件路径拼接、DataBind token key 和 workspace 预算也在加法/
+乘法前检查边界。
+
+验证证据：LLVM-MinGW Release `slate test --preset tests --build-dir
+out/worker-host-runtimecall-llvm` 的 64 个正式目标全部通过；Worker 为 29/322，
+量化为 37/168。ASan 在将 LLVM-MinGW `bin` 加入 PATH、设置
+`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1` 后，64 个正式目标全部通过；Worker
+29/322、量化 37/168，未报告 ASan 越界或 UAF。未将首次缺少运行库 PATH 的
+`0xC0000135` 运行器失败误记为测试失败。Parser/Engine 容量边界和上述公共
+运行时扩容改动完成后，Engine 普通/ASan 仍为 148/1473，Syntax 为 16/116；
+随后普通与 ASan 正式矩阵均重新执行，均为 64/64 目标通过。
+新增的 Task 回归为 5/27、Timer 为 6/104；插件加载器正式布局测试随矩阵通过。
+
+## 2026-12-04 Worker 阶段三
+
+同一个 Host 模块允许在所属 Worker 线程内创建多个独立实例。缓存查找同时比较内容哈希
+和完整源码或 AST 键，源代码改动及运算符变更会触发重新编译。批量结果由最后一个分片
+移交。解除最后一个分片的读权限前，不能释放输入向量快照和函数 AST。
+
+Windows LLVM-MinGW Release CLI 验算 600 个输入 `0..599`，每项调用同一个
+JIT 函数 `twice(x) = x * 2`，三个方案都输出 `359400`。各预热一次后交错采样
+七次，墙钟中位数为阶段二逐项提交 1112.93 ms、阶段三逐项提交 143.23 ms、
+阶段三 `worker.map` 66.25 ms。计时包含 CLI 启动和结果求和。对照目录分别为
+`out/frontend-pratt-stage` 和 `out/worker-phase3-sdk`。
+
+## 2026-12-04 Worker 阶段二
+
+Task 身份保存在 shard 线程的 TLS 中。协程挂起前清空当前 Task 指针，
+恢复时用原 Task 恢复 TLS，再重新获取环境锁。Worker 等待复用 Task 的取消登记。
+Worker 完成与 Task 取消可能同时尝试唤醒同一个 Executor await，结果由第一个完成
+信号决定，Worker 槽位的消费或解绑由恢复后的 Task 负责。
+
+计时器回调使用共享根环境。需要等待 Worker 时，将 join 交给 Task，以便等待期间
+根环境保持可供其他调用使用。
+
+LLVM-MinGW 和 MSVC 的正式测试各通过 64 项，Worker 套件各重复运行 30 次。
+Release SDK 安装后运行脚本用法中的命名函数示例，输出 `42`。
+
+## 2026-12-04 Worker 阶段一
+
+内部 Worker 通过同步 Host 模块和实例接口运行。Host 编译结果的解析失败消息
+只包含通用描述，详细的 Pratt 诊断位于同一线程的上下文错误缓冲。发布 Worker
+结果时在模块清理前复制结构化状态及详细消息。测试覆盖出错行列和缺失操作数。
+
+LLVM-MinGW 与 MSVC 的正式测试各通过 64 项。两套构建中的 Worker 套件各重复
+运行 40 次。Release SDK 安装成功。
+
+## 2026-12-04 递归下降与 Pratt 前端切换
+
+移除 Lemon 生成目标后，若 `test_engine` 链接时报 `toadParseAlloc`、
+`toadParse` 或 `toadParseFree` 未定义，检查测试是否仍在驱动旧 parser。
+块内语法错误改由正式入口 `toad_parse_ext` 验证，检查首个错误的位置和
+缺少的语法成分。
+
+旧 SDK 的 `<toad/grammar.h>` 仍包含 `toad/detail/grammar_gen.h`。84 个
+token 数字随源码头文件安装。使用新的 `--build-dir` 运行测试和安装，
+避免旧构建目录里的生成头掩盖 SDK 安装问题。LLVM-MinGW 和 MSVC 正式测试
+各通过 63 项，Release 安装后的 token 头与源码文件摘要一致。
+
 ## 2026-12-04 直接导入上游 Slate SDK
 
 Slate 0.1.26 从 CHttp 0.2.3 及其配套 SDK 导入发布的 `pkg.json`。源码构建通过 `third_party/module.json` 加载 CNet 和 CHttp，源码与安装包共用 `third_party/sdk-dependencies.json` 中的 SaltsBase、CMeta 和 SaltsUtils 依赖声明。

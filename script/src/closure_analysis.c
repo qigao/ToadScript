@@ -141,6 +141,7 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       break;
 
     case TOAD_NODE_ASSIGNMENT:
+    case TOAD_NODE_CONSTANT_DECL:
       ts_analyze_assignment(node, ctx);
       break;
 
@@ -174,6 +175,11 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       ts_analyze_node(node->data.while_loop.body, ctx, 0);
       break;
 
+    case TOAD_NODE_DO_WHILE:
+      ts_analyze_node(node->data.do_while.body, ctx, 0);
+      ts_analyze_node(node->data.do_while.condition, ctx, 0);
+      break;
+
     case TOAD_NODE_FOR:
       ts_analyze_node(node->data.for_loop.init, ctx, 0);
       ts_analyze_node(node->data.for_loop.condition, ctx, 0);
@@ -202,6 +208,37 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       ts_analyze_node(node->data.index_access.index, ctx, 0);
       break;
 
+    case TOAD_NODE_SLICE:
+      ts_analyze_node(node->data.slice.array, ctx, 0);
+      ts_analyze_node(node->data.slice.start, ctx, 0);
+      ts_analyze_node(node->data.slice.end, ctx, 0);
+      break;
+
+    case TOAD_NODE_MAP_LITERAL:
+      for (size_t i = 0; i < node->data.map_literal.count; ++i)
+        ts_analyze_node(node->data.map_literal.values[i], ctx, 0);
+      break;
+
+    case TOAD_NODE_MEMBER_SET:
+      ts_analyze_node(node->data.member_set.object, ctx, 0);
+      ts_analyze_node(node->data.member_set.value, ctx, 0);
+      break;
+
+    case TOAD_NODE_SPREAD:
+      ts_analyze_node(node->data.spread.child, ctx, 0);
+      break;
+
+    case TOAD_NODE_THROW:
+      ts_analyze_node(node->data.throw_stmt.value, ctx, 0);
+      break;
+
+    case TOAD_NODE_TRY_CATCH:
+      ts_analyze_node(node->data.try_catch.try_body, ctx, 0);
+      if (node->data.try_catch.catch_var)
+        ts_var_set_add(&ctx->defined, node->data.try_catch.catch_var);
+      ts_analyze_node(node->data.try_catch.catch_body, ctx, 0);
+      break;
+
     case TOAD_NODE_MEMBER_CALL:
       ts_analyze_node(node->data.member_call.object, ctx, 0);
       for (size_t i = 0; i < node->data.member_call.arg_count; i++) {
@@ -211,6 +248,12 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
 
     case TOAD_NODE_MEMBER_ACCESS:
       ts_analyze_node(node->data.member_access.object, ctx, 0);
+      break;
+
+    case TOAD_NODE_TEMPLATE_STRING:
+      for (size_t i = 0; i < node->data.template_string.part_count; ++i) {
+        ts_analyze_node(node->data.template_string.parts[i], ctx, 0);
+      }
       break;
 
     case TOAD_NODE_FOR_IN:
