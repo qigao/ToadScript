@@ -10,8 +10,6 @@
 #include "task.h"
 #include "worker_mod.h"
 #include "host/internal.h"
-#include <mir-gen.h>
-#include <mir.h>
 
 #include <ctype.h>
 #include <math.h>
@@ -167,7 +165,7 @@ int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resol
   return fs_path_join(resolved, resolved_size, ctx->current_script_dir, name);
 }
 
-static int ts_prepare_expr(toad_script_ctx_t *ctx, const char *script) {
+int ts_script_prepare_expr(toad_script_ctx_t *ctx, const char *script) {
   if (!ctx || !script) return -1;
 
   if (ctx->expr && ctx->expr_source && strcmp(ctx->expr_source, script) == 0) {
@@ -215,21 +213,6 @@ static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
   for (int i = 0; i < TS_JIT_CACHE_SIZE; ++i) {
     free(ctx->jit_cache[i].script);
   }
-
-  /* MIR code stores pointers into compiled AST nodes. Finish MIR contexts before
-   * tearing down AST arenas that those contexts may reference. */
-  if (ctx->mir_ctx) {
-    if (ctx->mir_gen_initialized) MIR_gen_finish(ctx->mir_ctx);
-    MIR_finish(ctx->mir_ctx);
-  }
-  if (ctx->mir_interp_ctx) {
-    MIR_finish(ctx->mir_interp_ctx);
-  }
-  if (ctx->script_mir_ctx) {
-    MIR_finish(ctx->script_mir_ctx);
-  }
-  ts_mir_owned_string_blocks_destroy(ctx->mir_owned_string_blocks);
-  ctx->mir_owned_string_blocks = NULL;
 
   /* expr is freed by compiled_asts[] loop below if expr_in_compiled_asts == 1;
    * otherwise free it directly here. */
@@ -920,7 +903,7 @@ static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filenam
   ast = NULL;
 
   if (exec_env == &ctx->env) {
-    rc = toad_script_run_mir_interp(ctx, script);
+    rc = toad_script_run_ast(ctx, script);
   } else {
     toad_env_t *saved_import_env = ctx->current_import_env;
     toad_env_t *saved_parent = exec_env->parent;
@@ -934,7 +917,7 @@ static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filenam
     ctx->env.parent = exec_env;
     ctx->current_import_env = &ctx->env;
 
-    rc = toad_script_run_mir_interp(ctx, script);
+    rc = toad_script_run_ast(ctx, script);
 
     // Rebind internal functions in the module environment (currently in ctx->env)
     // so their closure scopes point to the stable exec_env instead of the temporary &ctx->env.
@@ -1244,6 +1227,11 @@ static toad_script_ctx_t *ts_script_init_context(
     return NULL;
   }
   toad_env_init(&ctx->env);
+  /* The native AST runtime keeps the script context's default budgets
+   * unbounded; host instances and call budgets install explicit limits. */
+  ctx->env.max_loop_iterations = UINT32_MAX;
+  ctx->env.max_nodes = UINT32_MAX;
+  ts_ast_install_fast_expr_hook(&ctx->env, ctx);
   ctx->env.max_external_value_bytes = ctx->memory_policy.max_external_value_bytes;
   mem_init(&ctx->scratch_arena, 4096);
 
@@ -1277,7 +1265,6 @@ static toad_script_ctx_t *ts_script_init_context(
   }
 
   toad_script_register_modules();
-  toad_script_register_mir(ctx);
 
   // 检查环境变量启用 JIT 统计
   const char *stats_env = getenv("TS_JIT_STATS");
@@ -1349,17 +1336,17 @@ int toad_script_run(toad_script_ctx_t *ctx, const char *script) {
   }
   clear_error(ctx);
 
-  if (ts_prepare_expr(ctx, script) != 0) {
+  if (ts_script_prepare_expr(ctx, script) != 0) {
     ts_env_unlock(ctx);
     return -1;
   }
-  result = ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, script));
+  result = ts_memory_finish_run(ctx, toad_script_run_ast(ctx, script));
   ts_env_unlock(ctx);
   return result;
 }
 
 int toad_run(toad_script_ctx_t *ctx, const char *script) {
-  double mir_result = 0.0;
+  toad_value_t result_value = toad_val_num(0.0);
   int ret;
   if (!ctx) return -1;
   if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
@@ -1388,22 +1375,21 @@ int toad_run(toad_script_ctx_t *ctx, const char *script) {
   ctx->env.curr_loop_iterations = 0;
   ctx->env.curr_recursion = 0;
 
-  if (ts_prepare_expr(ctx, script) != 0) {
+  if (ts_script_prepare_expr(ctx, script) != 0) {
     ts_env_unlock(ctx);
     return -1;
   }
 
-  ret = toad_script_compile_mir_interp_ast(ctx, ctx->expr, script);
-  if (ret == 0) ret = toad_script_exec_mir_interp_result(ctx, &mir_result);
+  ret = ts_ast_run_script_value(ctx, script, &result_value);
   if (!ctx->env.aborted && ctx->expr) {
     int is_block = ctx->expr->type == TOAD_NODE_BLOCK;
     int empty_block = is_block && ctx->expr->data.block.count == 0;
     if (!empty_block) {
-      toad_value_t res = toad_val_num(mir_result);
-      ts_print_value(&res, 1);
+      ts_print_value(&result_value, 1);
       printf("\n");
     }
   }
+  toad_value_destroy(&result_value);
 
   ret = ts_memory_finish_run(ctx, ret);
   ts_env_unlock(ctx);
@@ -1468,7 +1454,7 @@ int toad_script_exec(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled) {
     ts_env_unlock(ctx);
     return -1;
   }
-  result = ts_memory_finish_run(ctx, toad_script_run_mir_interp(ctx, compiled->source));
+  result = ts_memory_finish_run(ctx, toad_script_run_ast(ctx, compiled->source));
   ts_env_unlock(ctx);
   return result;
 }

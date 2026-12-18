@@ -159,7 +159,7 @@ spec("Toad CFlow stream runtime") {
       check_not_null(jit);
       check_equal(toad_script_load_plugin(interp, "loader_function"), 0);
       check_equal(toad_script_load_plugin(jit, "loader_function"), 0);
-      check_equal(toad_script_run_mir_interp(interp, source), 0);
+      check_equal(toad_script_run_ast(interp, source), 0);
       check_equal(toad_script_run_jit(jit, source), 0);
 
       interp_result = toad_env_get(&interp->env, "mapped");
@@ -231,7 +231,7 @@ spec("Toad CFlow stream runtime") {
 
       check_not_null(interp);
       check_not_null(jit);
-      check_equal(toad_script_run_mir_interp(interp, source), 0);
+      check_equal(toad_script_run_ast(interp, source), 0);
       check_equal(toad_script_run_jit(jit, source), 0);
 
       interp_stream = toad_env_get(&interp->env, "s");
@@ -277,7 +277,7 @@ spec("Toad CFlow stream runtime") {
 
       check_not_null(interp);
       check_not_null(jit);
-      check_equal(toad_script_run_mir_interp(interp, source), 0);
+      check_equal(toad_script_run_ast(interp, source), 0);
       check_equal(toad_script_run_jit(jit, source), 0);
 
       interp_t = toad_env_get(&interp->env, "t");
@@ -319,7 +319,7 @@ spec("Toad CFlow stream runtime") {
       ctx->env.max_nodes = 1u;
 
       check_equal(
-          toad_script_run_mir_interp(
+          toad_script_run_ast(
               ctx,
               "result=stream.of([-2,0,3])"
               ".filter(x => x > 0)"
@@ -342,7 +342,7 @@ spec("Toad CFlow stream runtime") {
       ctx->env.max_nodes = 1u;
 
       check(
-          toad_script_run_mir_interp(
+          toad_script_run_ast(
               ctx,
               "result=stream.of([-2,0,3])"
               ".filter(x => x > threshold)"

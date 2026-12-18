@@ -132,11 +132,11 @@ No execution mode should silently switch to another backend. The host may choose
 
 Use focused tests first:
 
-- `test_script_mir`: MIR lowering, MIR interpreter, MIR JIT, and parity between both modes.
+- `test_script_ast`: MIR lowering, MIR interpreter, MIR JIT, and parity between both modes.
 - `test_script`: public host API behavior.
 - module-specific tests under `modules/*/test`.
 
-For performance-sensitive changes, run `bench_script_mir` and compare warm/JIT exec-only results.
+For performance-sensitive changes, run `bench_script_ast` and compare warm/JIT exec-only results.
 
 ## Split SDK migration (2026-11-12)
 

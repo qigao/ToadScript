@@ -134,10 +134,16 @@ jobs:
       - name: Install Linux build tools
         if: runner.os == 'Linux'
         shell: bash
+        env:
+          BUILD_BROWSER_WASM: ${{ matrix.profile == 'linux-clang-x64' }}
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang llvm ninja-build pkg-config
+          packages=(clang llvm ninja-build pkg-config)
+          if [[ "$BUILD_BROWSER_WASM" == true ]]; then
+            packages+=(lld)
+          fi
+          sudo apt-get install -y --no-install-recommends "${packages[@]}"
       - name: Install macOS build tools
         if: runner.os == 'macOS'
         shell: bash
@@ -239,6 +245,11 @@ jobs:
         run: |
           slate test --preset tests --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Run browser Wasm regressions
+        if: matrix.profile == 'linux-clang-x64'
+        run: |
+          slate test --preset wasm-tests --label wasm --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Build the complete release graph with Slate
         run: |
           slate build --preset release --platform $env:SLATE_PLATFORM --compiler $env:SLATE_COMPILER
@@ -261,6 +272,33 @@ jobs:
           Copy-Item -Path "$prefix/*" -Destination "stage/$env:RID" -Recurse
           slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-${{ matrix.profile }}.tar.gz" $env:RID
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build and archive browser Wasm with Slate
+        if: matrix.profile == 'linux-clang-x64'
+        env:
+          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $sdk = Join-Path $PWD "build/slate-$env:SLATE_PLATFORM/stage"
+          $env:LD_LIBRARY_PATH = "$sdk/lib"
+          $bundle = Join-Path $PWD 'stage/browser-wasm'
+          New-Item -ItemType Directory -Path $bundle | Out-Null
+          Copy-Item -LiteralPath examples/browser_numeric.toad, LICENSE, NOTICE, THIRD_PARTY_NOTICES.md -Destination $bundle
+
+          & "$sdk/bin/toad" --emit-c --file "$bundle/browser_numeric.toad" > "$bundle/browser_numeric.c"
+          slate exec wasm-cc -- "$bundle/browser_numeric.c" -o "$bundle/browser_numeric.wasm"
+
+          $clangVersion = @(& clang --version)[0]
+          @{
+            schema = 1
+            version = $env:SDK_VERSION
+            commit = $env:SOURCE_COMMIT
+            producer_run = $env:GITHUB_RUN_ID
+            target = 'wasm32'
+            module = 'browser_numeric.wasm'
+            tools = @{slate = $env:SLATE_VERSION; clang = $clangVersion; lld = (wasm-ld --version)}
+          } | ConvertTo-Json -Depth 3 | Set-Content "$bundle/toad-wasm-manifest.json" -Encoding utf8
+          slate fs pack -C stage "dist/toad-${env:SDK_VERSION}-browser-wasm.tar.gz" browser-wasm
       - name: Verify Android ELF load-segment alignment
         if: '!matrix.native'
         run: |
@@ -305,13 +343,14 @@ jobs:
           pattern: toad-sdk-*
           merge-multiple: true
           path: dist
-      - name: Verify and checksum qualified SDKs
+      - name: Verify and checksum qualified SDKs and browser Wasm
         env:
           SDK_VERSION: ${{ needs.metadata.outputs.version }}
+          SOURCE_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p package/sdk
+          mkdir -p package/sdk package/wasm
           for profile in windows-llvm-mingw-x64 linux-clang-x64 macos-clang-arm64 android-arm64; do
             tar -xzf "dist/toad-$SDK_VERSION-$profile.tar.gz" -C package/sdk
           done
@@ -324,6 +363,31 @@ jobs:
             test -f "package/sdk/$rid/share/Toad/sdk-dependencies.json"
             test -d "package/sdk/$rid/plugins"
           done
+          tar -xzf "dist/toad-$SDK_VERSION-browser-wasm.tar.gz" -C package/wasm
+          browser=package/wasm/browser-wasm
+          for file in browser_numeric.toad browser_numeric.c LICENSE NOTICE THIRD_PARTY_NOTICES.md; do
+            test -s "$browser/$file"
+          done
+          node --input-type=module - "$browser" <<'JS'
+          import assert from "node:assert/strict";
+          import { readFileSync } from "node:fs";
+          import { join } from "node:path";
+
+          const bundle = process.argv[2];
+          const manifest = JSON.parse(readFileSync(join(bundle, "toad-wasm-manifest.json"), "utf8"));
+          assert.equal(manifest.schema, 1);
+          assert.equal(manifest.version, process.env.SDK_VERSION);
+          assert.equal(manifest.commit, process.env.SOURCE_COMMIT);
+          assert.equal(manifest.producer_run, process.env.GITHUB_RUN_ID);
+          assert.equal(manifest.target, "wasm32");
+          assert.equal(manifest.module, "browser_numeric.wasm");
+          const bytes = readFileSync(join(bundle, manifest.module));
+          const { instance } = await WebAssembly.instantiate(bytes, {
+            toad_math: { pow: Math.pow, fmod: (x, y) => x % y },
+          });
+          assert.equal(instance.exports.square(2.5), 6.25);
+          assert.equal(instance.exports.sum_squares(4), 30);
+          JS
           (cd dist && sha256sum *.tar.gz > SHA256SUMS)
       - uses: actions/upload-artifact@v4
         with:
@@ -347,7 +411,7 @@ jobs:
           path: dist
       - name: Verify release asset checksums
         run: cd dist && sha256sum --check SHA256SUMS
-      - name: Publish GitHub Release with qualified SDKs
+      - name: Publish GitHub Release with qualified assets
         env:
           GH_TOKEN: ${{ github.token }}
           SDK_VERSION: ${{ needs.metadata.outputs.version }}

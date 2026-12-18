@@ -494,6 +494,10 @@ typedef int (*toad_exec_script_body_fn)(struct toad_func_s *func,
                                           struct toad_env_s *local_env,
                                           struct toad_env_s *caller_env,
                                           toad_value_t *out);
+/* Optional host-installed fast path for statement/expression nodes. The hook
+ * sets *handled to nonzero when it produced the node result. */
+typedef toad_value_t (*toad_try_fast_expr_fn)(const toad_node_t *node,
+                                              struct toad_env_s *env, int *handled);
 
 typedef enum toad_safe_point_kind_e {
   TOAD_SAFE_POINT_STEP = 1,
@@ -531,6 +535,8 @@ typedef struct toad_env_s {
   void *regex_ctx;
   toad_eval_node_fn eval_node;
   toad_exec_script_body_fn exec_script_body;
+  toad_try_fast_expr_fn try_fast_expr;
+  void *try_fast_expr_user_data;
 
   // Safety Limits
   uint32_t max_recursion;

@@ -1,5 +1,62 @@
 # 上游拆分 SDK 迁移记录
 
+## 原生 AST 运行时替换 MIR 后端
+
+- 脚本执行改为引擎 AST 解释器：`script/src/ast_exec.c` 实现
+  `toad_script_run_ast`、`toad_script_compile_ast(_node)`、
+  `toad_script_exec_ast(_result)`；`toad_script_run_jit` 作为兼容入口指向同一
+  AST 执行路径并保留 JIT 缓存统计字段。`script/src/mir.c`、`script/src/mir/`
+  与 `script/src/mir_mod.c` 已删除，`vcpkg.json`、`third_party/vcpkg.json`、
+  `vcpkg-configuration.json` 和模块清单不再依赖 `mir-jit`。
+- Host 模块/实例（`host/module.c`、`host/instance.c`）直接在 runtime 环境
+  求值模块 AST；初始化器先提升顶层函数定义以支持前向调用，并跳过顶层
+  `export(...)` 元数据调用。无绑定时按 owner 注册表为独立 runtime 绑定
+  host callback 适配器，导出调用直接使用绑定后的 `toad_func_t`，不依赖名称查找。
+- CFlow 内核改为 AST 执行：`graph/cflow_ast_kernel.c/.h` 取代
+  `cflow_mir_kernel.c/.h`；`cflow_text_kernel.c` 直接计算行长度/非空结果。
+  引擎新增 `try_fast_expr` 钩子，仅对显式 `stream.` 管线在节点预算计数前
+  尝试 CFlow，普通 `|>` 管线与向量字面量保持原有解释器语义；CFlow lambda
+  求值不继承 legacy `max_nodes` 限制以维持显式 CFlow 屏障测试。
+- 浏览器数值 AOT（`aot.c`、`aot_emit_c.c`）直接遍历已准入 AST 生成 C；保留
+  IEEE/NaN、`&&`/`||` 短路、循环标签与幂/fmod 导入语义，先写入临时流，失败
+  时不会留下半成品输出。`examples/browser_numeric.toad` 通过
+  `python script/app/test/verify_wasm.py <toad.exe> examples/browser_numeric.toad`
+  验证（含负向编译失败用例）。
+- 引擎侧修复：`&&`/`||` 短路；空向量字面量返回向量；一元 `!`/`+`/`-`；
+  `null` 在算术中按 0 处理且保留显式 `null == null` 语义；`for` 的
+  `continue` 正确执行 post；闭包快照可解析根环境注册的 native/script 函数；
+  具名函数作为值传入高阶函数可调用。脚本上下文默认不设置 legacy
+  `max_nodes`/`max_loop_iterations` 上限（Host 实例与调用预算仍显式安装）。
+- 验证：`slate test --preset tests` 全部 63 个目标通过；`slate build --preset release`
+  成功；上述 `verify_wasm.py` 通过。测试文件 `test_script_ast*` 与
+  `test_script_cflow_ast_kernel` 已按 AST 后端命名（原 MIR 内部目标与用例已移除）。
+
+## 浏览器数值 AOT
+
+生成 C 时，MIR 的 `MIR_LABEL` 指令报告 `nops == 0`，但标签编号放在
+`ops[0]`。按普通操作数个数校验会让含循环的函数在 C 输出前失败。
+标签分支与标签定义现在读取同一编号。浏览器调用可传入 NaN，有序比较
+的假分支须先求比较结果，再按结果跳转，避免把 `!(x <= y)` 降为
+`x > y` 后在 NaN 输入上继续循环。
+
+验证通过 `slate test --preset wasm-tests --label wasm`，覆盖循环、
+NaN、精度、数学导入和编译失败路径。Windows LLVM-MinGW 和 MSVC 各有
+64 个正式原生目标返回成功。使用无头 Chrome 从本地 HTTP 加载
+`browser_numeric.wasm`，`sum_squares(4)` 在页面上显示 `30`。
+
+发布流水线在 Linux 构建任务生成 `toad-<version>-browser-wasm.tar.gz`。
+`slate exec` 在项目根目录运行 host tool，从子目录打包时应传入生成 C
+和 Wasm 的绝对路径，否则 Clang 会从项目根查找相对输入。本机用安装后的
+Windows Release CLI 执行相同打包步骤，再执行解包、Node 导出检查和
+SHA-256 校验。将预期 commit 改为错误值时，归档检查返回非零。
+
+`v0.1.6` 的浏览器 Wasm 作为补充附件发布，使用原标签提交
+`40b1247` 加随包源码补丁构建。补丁应用后的 Git tree 为
+`3bc750319e0268434938acc552db9d4a470a4ae6`。从源码快照运行 Wasm
+回归和 Release 安装，再从归档执行 `sum_squares(4)`。发布后回下载
+`.tar.gz` 和独立 `.sha256`，通过 `sha256sum --check`。
+Windows 生成校验文件时使用 LF，否则校验器会把 CR 当成文件名的一部分。
+
 ## 2026-12-04 语言级 async
 
 Pratt 前端把 `async func` 的函数体保留为 Task 回调。首次验证发现，
@@ -9,11 +66,19 @@ Pratt 前端把 `async func` 的函数体保留为 Task 回调。首次验证发
 在 `await` 消费后立即回收。顶层等待以 executor finalizer 为完成边界。
 
 验证使用 `slate test --preset tests --build-dir build/review-alias-removal`，
-64 个正式目标通过。`asan-tests` 的 `test_script_mir` 使用
+64 个正式目标通过。`asan-tests` 的 `test_script_ast` 使用
 `build/review-async-asan`，366 项、2758 个断言通过。Windows 运行时使用
 LLVM-MinGW 的 `bin` 目录和 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
-旧的 `test_engine_optimizations` 可复现两条打印的失败提示，进程仍退出 0，
-这两项仅靠 Slate 的目标通过状态无法判定正确性。
+旧的 `test_engine_optimizations` 遇到错误只打印提示，`main` 固定退出 0。
+用 `slate test --preset debug-tests --filter test_engine_optimizations` 复现，
+在 LLDB 中观察两条失败条件。用例 7 已捕获异常，`result` 为
+`TOAD_VAL_INTEGER(42)`，控制流恢复到 `NORMAL`。用例 8 的 `z` 为
+`TOAD_VAL_INTEGER(50)`，向量索引结果为 `TOAD_VAL_NUMBER(2.0)`。
+两个旧检查都把整数结果当成浮点结果。`test_simple_opt` 也把整数
+42 的联合体内容当作 double 读取。两套测试现按值类型读取对应成员，
+并由 TinyTest 把断言失败传到进程退出码。Windows LLVM-MinGW 和 MSVC
+的正式测试各通过 64 个目标。用 LLDB 在 Debug 测试进程内把 `42`
+改成 `41` 后，TinyTest 报告断言失败，进程退出码为 `1`。
 
 ## 2026-12-04 Worker 阶段四：异步资源边界与递归防护
 

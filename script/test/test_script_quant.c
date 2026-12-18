@@ -727,7 +727,7 @@ spec("toad_script_quant") {
             view.entry->value.function.desc->effects));
       }
 
-      check_equal(toad_script_run_mir_interp(interp, source), 0);
+      check_equal(toad_script_run_ast(interp, source), 0);
       check_equal(toad_script_run_jit(jit, source), 0);
       check(fabs(toad_script_get_num(interp, "k") - 0.3) <= 1e-9);
       check(fabs(toad_script_get_num(jit, "k") - 0.3) <= 1e-9);

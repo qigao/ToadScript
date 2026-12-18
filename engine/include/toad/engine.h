@@ -242,6 +242,9 @@ TOAD_C_API toad_value_t toad_oop_call_bound_method(toad_value_t bound_method, si
                                                       toad_value_t *args, toad_env_t *env);
 TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, size_t argc,
                                                     toad_value_t *args, toad_env_t *env);
+/* Invoke one script function entry directly in the caller's environment. */
+TOAD_C_API toad_value_t toad_call_script_function(toad_func_t *func, size_t argc,
+                                                  toad_value_t *args, toad_env_t *env);
 TOAD_C_API toad_value_t toad_oop_get_member(const char *object_name, const char *member_name,
                                                toad_env_t *env);
 TOAD_C_API toad_value_t toad_oop_get_member_checked(

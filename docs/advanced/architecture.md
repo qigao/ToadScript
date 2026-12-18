@@ -125,7 +125,7 @@ Returning a default numeric value to hide an unsupported form is not acceptable.
 Preferred validation order:
 
 1. Closest unit test for the changed lowering/helper path.
-2. `test_script_mir` for MIR interpreter and MIR JIT parity.
+2. `test_script_ast` for MIR interpreter and MIR JIT parity.
 3. `test_script` for host API regression.
 4. Module-specific tests when parser, data binding, math, string, file, datetime, `ts`, `ta`, or `fin` behavior changes.
-5. `bench_script_mir` for performance-sensitive changes.
+5. `bench_script_ast` for performance-sensitive changes.

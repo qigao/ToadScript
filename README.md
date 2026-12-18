@@ -1,8 +1,8 @@
 # Toad
 
 Toad is an embeddable scripting engine for C/C++ applications. It uses
-a TypeScript/JavaScript-like syntax and a shared MIR lowering pipeline for
-interpreted and native-code execution.
+a TypeScript/JavaScript-like syntax, a native AST interpreter for script
+execution, and a direct numeric AST-to-C emitter for browser WebAssembly builds.
 
 The current practical focus is host-driven automation and data processing:
 
@@ -78,9 +78,9 @@ The restore tool records the resolved `SALTS_BASE_ROOT`, `CMETA_ROOT`,
 `SALTS_UTILS_ROOT`, `SALTSCORE_ROOT`, `CHTTP_ROOT`,
 `VCPKG_INSTALLED_DIR` and `TURBOSCRIPT_RE2C_ROOT`.
 
-Third-party dependencies use the selected preinstalled vcpkg-cache triplet,
-including MIR. Slate resolves these dependencies from the restored prefix and
-fails when a required package is missing.
+Third-party dependencies use the selected preinstalled vcpkg-cache triplet.
+Slate resolves these dependencies from the restored prefix and fails when a
+required package is missing.
 The shared NuGet feed is read-only; the local binary cache is writable.
 Supply `GITHUB_TOKEN` in the parent environment for dependency restoration
 or use the active `gh` login. Rebuild SDK consumers and native plugins when
@@ -128,8 +128,8 @@ Run `slate exec --list` to see all declared host tools, including `sync-deps`
 `slates/ExternalDeps.json` and optionally `--check-installed`), `test-sync-deps`
 and `test-tools` (unit tests).
 
-The [Slate project](slate.json) includes the Toad engine, CLI, MIR JIT,
-native modules, examples and tests. Example and test-only targets are marked
+The [Slate project](slate.json) includes the Toad engine, CLI, native AST
+runtime, native modules, examples and tests. Example and test-only targets are marked
 `testOnly` so `slate install --preset release` exports a clean native SDK
 layout (`bin/`, `plugins/`, `lib/`, `include/`, `share/Toad/`). Use the Slate
 VS Code tree to select `release`, `debug`, or `tests`. For MSVC use
@@ -139,6 +139,46 @@ roots in your `.env`, and run MSVC benchmarks with
 [The environment example](.env.example) lists the fields. MSVC debug presets
 emit symbols with optimization disabled and use the release CRT to match the
 published SDKs.
+
+### Compile numeric Toad functions for browsers
+
+Toad can compile a file of standalone numeric functions directly from its AST
+and emit C. Build the native CLI with Slate, then use Clang with the
+WebAssembly target and `wasm-ld` on `PATH`.
+
+```bash
+slate build --preset release --target toad --build-dir build/browser
+build/browser/bin/toad --emit-c --file examples/browser_numeric.toad > build/browser/numeric.c
+slate exec wasm-cc -- build/browser/numeric.c -o build/browser/numeric.wasm
+```
+
+On Windows, use `toad.exe` and redirect its output from PowerShell 7.4 or later
+or Command Prompt. Serve `numeric.wasm` over HTTP and load it from JavaScript
+on the same origin.
+
+```js
+const response = await fetch("./numeric.wasm");
+if (!response.ok) throw new Error(`Wasm download failed (${response.status})`);
+const { instance } = await WebAssembly.instantiate(await response.arrayBuffer(), {
+  toad_math: { pow: Math.pow, fmod: (x, y) => x % y },
+});
+console.log(instance.exports.sum_squares(4)); // 30
+```
+
+Each top-level named function becomes a Wasm export with up to 16 `f64`
+parameters and an `f64` result. The compiler accepts numeric arithmetic,
+comparisons, conditionals, loops, assignments, and calls to functions defined
+earlier in the file. Initialize new local variables in the outer function body.
+Integer literals use double precision in this target. The runtime math imports
+are used for nonconstant `^` and `%` expressions. Files that require managed
+values, closures, async, plugins, or top-level execution report compile errors
+with a source location.
+
+Run the CLI-to-Wasm regression with Node.js on `PATH`.
+
+```sh
+slate test --preset wasm-tests --label wasm
+```
 
 ### Consume an installed SDK with Slate
 
@@ -182,6 +222,14 @@ test the complete graph; Android jobs cross-build, install and check ELF
 load-segment alignment. SDK archives (`.tar.gz`, packed via
 `slate fs pack`) record their producer commit and dependency versions. The Toad
 release series starts at [0.1.0](docs/releases/0.1.0.md).
+
+The release workflow also produces `toad-<version>-browser-wasm.tar.gz`
+from the installed Linux release CLI. The archive contains the compiled
+`browser_numeric.wasm` example, its Toad and generated C source, license
+notices, and a provenance manifest. The Linux job runs the Wasm regressions.
+The pack job executes the archived module before adding it to `SHA256SUMS`.
+Use the [browser loading example](#compile-numeric-toad-functions-for-browsers)
+with `browser_numeric.wasm`.
 
 Base owns native file/process/thread/time/UUID APIs, parsers and coroutine
 execution. CMeta owns reflection, CFlow, CSTL and the plugin ABI. DataBind remains in

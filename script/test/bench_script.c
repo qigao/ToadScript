@@ -131,7 +131,7 @@ spec("Toad Benchmark") {
       before_each() {
         ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
         check_not_null(ctx);
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -145,7 +145,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -159,7 +159,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -174,7 +174,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 100, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -193,7 +193,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -208,7 +208,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -228,7 +228,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -243,7 +243,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -266,7 +266,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -281,7 +281,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -300,7 +300,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -315,7 +315,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -335,7 +335,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 100000000;
         toad_script_run(ctx, "function square(x) { return x * x; }");
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -351,7 +351,7 @@ spec("Toad Benchmark") {
 
         benchmark("MIR JIT (bridge)", 100, 1.0) {
           bench_reset_runtime(ctx);
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -371,7 +371,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -386,7 +386,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -410,7 +410,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -425,7 +425,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -443,7 +443,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -458,7 +458,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -478,7 +478,7 @@ spec("Toad Benchmark") {
         check_not_null(ctx);
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -493,7 +493,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -518,7 +518,7 @@ spec("Toad Benchmark") {
           vec_data[i] = (double)i;
         toad_script_bind_vec(ctx, "v", vec_data, 10000);
         toad_script_bind_num(ctx, "n", 10000);
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -535,7 +535,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -565,7 +565,7 @@ spec("Toad Benchmark") {
         }
         toad_script_bind_vec(ctx, "a", a_data, 1000);
         toad_script_bind_vec(ctx, "b", b_data, 1000);
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -584,7 +584,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -603,7 +603,7 @@ spec("Toad Benchmark") {
         ctx->env.max_loop_iterations = 1000000;
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, "cfg = map {x: 1.5, y: 2.7, z: 0.3};");
-        toad_script_compile_mir(ctx, script);
+        toad_script_compile_ast(ctx, script);
       }
 
       after_each() {
@@ -618,7 +618,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("MIR JIT", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -679,7 +679,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, setup);
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, test_script);
+        toad_script_compile_ast(ctx, test_script);
       }
 
       after_each() {
@@ -694,7 +694,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("JIT (closure)", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -715,7 +715,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, setup);
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, test_script);
+        toad_script_compile_ast(ctx, test_script);
       }
 
       after_each() {
@@ -730,7 +730,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("JIT (closure)", 1000, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -755,7 +755,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, setup);
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, test_script);
+        toad_script_compile_ast(ctx, test_script);
       }
 
       after_each() {
@@ -770,7 +770,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("JIT (closure)", 100, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -795,7 +795,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, setup);
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, test_script);
+        toad_script_compile_ast(ctx, test_script);
       }
 
       after_each() {
@@ -810,7 +810,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("JIT (closure)", 100, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }
@@ -835,7 +835,7 @@ spec("Toad Benchmark") {
         ctx->env.max_nodes = 10000000;
         toad_script_run(ctx, setup);
         bench_reset_runtime(ctx);
-        toad_script_compile_mir(ctx, test_script);
+        toad_script_compile_ast(ctx, test_script);
       }
 
       after_each() {
@@ -850,7 +850,7 @@ spec("Toad Benchmark") {
         }
 
         benchmark("JIT (no closure)", 100, 1.0) {
-          toad_script_exec_jit(ctx);
+          toad_script_exec_ast(ctx);
         }
       }
     }

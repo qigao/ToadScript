@@ -393,9 +393,12 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
     toad_value_t *normalized_args = normalize_numeric_args(args, argc, stack_args, 8, &normalized_needs_free);
     toad_value_t *builtin_args = builtin_needs_raw_args(name) ? args : normalized_args;
 
-    /* 1. Check native/script functions in environment */
+    /* 1. Check native/script functions in environment. Closure snapshots
+     * capture variables only; their root environment remains the owner of
+     * registered native and script functions. */
     if (env) {
         toad_env_t *curr_env_iter = env;
+        int followed_root = 0;
         while (curr_env_iter) {
             toad_func_t *f = curr_env_iter->funcs;
             while (f) {
@@ -421,7 +424,15 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
                 }
                 f = f->next;
             }
-            curr_env_iter = curr_env_iter->parent;
+            if (curr_env_iter->parent) {
+                curr_env_iter = curr_env_iter->parent;
+            } else if (!followed_root && curr_env_iter->closure_root &&
+                       curr_env_iter->closure_root != curr_env_iter) {
+                followed_root = 1;
+                curr_env_iter = curr_env_iter->closure_root;
+            } else {
+                curr_env_iter = NULL;
+            }
         }
     }
 

@@ -1,6 +1,5 @@
 #include "internal.h"
 
-#include "../mir/internal.h"
 #include "../internal.h"
 #include <toad/engine.h>
 #include "core/vstr.h"
@@ -336,8 +335,7 @@ ts_host_instance_runtime_create(toad_script_module_t *module,
   runtime->memory_policy.max_task_bytes = options->max_stack_bytes;
   runtime->memory_policy.max_external_value_bytes = options->max_result_bytes;
   toad_env_init(&runtime->env);
-  runtime->env.eval_node = toad_script_mir_eval_node;
-  runtime->env.exec_script_body = toad_script_mir_exec_script_body;
+  ts_ast_install_fast_expr_hook(&runtime->env, runtime);
   runtime->env.max_recursion = options->max_recursion;
   runtime->env.max_nodes =
       options->max_value_nodes > UINT32_MAX ? UINT32_MAX : (uint32_t)options->max_value_nodes;
@@ -769,12 +767,8 @@ toad_script_status_t toad_script_instance_call(toad_script_instance_t *instance,
     goto finish;
   }
   budget_attached = 1;
-  backend_status =
-      instance->mode == TOAD_SCRIPT_EXEC_JIT
-          ? ts_mir_artifact_call_jit(instance->module->artifact, instance->runtime_ctx, slot,
-                                     call_args, arg_count, &output)
-          : ts_mir_artifact_call_interp(instance->module->artifact, instance->runtime_ctx, slot,
-                                        call_args, arg_count, &output);
+  backend_status = ts_host_module_call_export(instance->module, instance->runtime_ctx, slot,
+                                              call_args, arg_count, &output);
   if (backend_status != 0) {
     if (ts_host_call_budget_status(&budget) != TOAD_SCRIPT_STATUS_OK) {
       status = ts_host_call_budget_status(&budget);

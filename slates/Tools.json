@@ -20,6 +20,11 @@
       "program": "gh",
       "description": "Run GitHub CLI"
     },
+    "wasm-cc": {
+      "program": "clang",
+      "args": ["--target=wasm32", "-O2", "-ffp-contract=off", "-nostdlib", "-Wl,--no-entry,--export-memory=toad.memory"],
+      "description": "Compile Toad's freestanding numeric C to browser WebAssembly"
+    },
     "re2c": {
       "program": "${envPath:TURBOSCRIPT_RE2C_ROOT}/bin/re2c${host:exe}",
       "description": "Generate lexer C sources with re2c"

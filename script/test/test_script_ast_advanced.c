@@ -7,34 +7,7 @@
 
 #define EPS 1e-9
 
-static int count_last_module_functions_containing(toad_script_ctx_t *ctx, const char *needle) {
-  int count = 0;
-  DLIST(MIR_module_t) *modules = NULL;
-  MIR_module_t last_mod = NULL;
-
-  if (!ctx || !ctx->mir_ctx || !needle)
-    return 0;
-
-  modules = MIR_get_module_list(ctx->mir_ctx);
-  if (!modules)
-    return 0;
-
-  last_mod = DLIST_TAIL(MIR_module_t, *modules);
-  if (!last_mod)
-    return 0;
-
-  for (MIR_item_t it = DLIST_HEAD(MIR_item_t, last_mod->items); it != NULL;
-       it = DLIST_NEXT(MIR_item_t, it)) {
-    if (it->item_type == MIR_func_item && strstr(it->u.func->name, needle)) {
-      count++;
-    }
-  }
-
-  return count;
-}
-
-
-spec("toad_script_mir_advanced") {
+spec("toad_script_ast_advanced") {
   describe("constant declaration") {
 
     it("should compile and run const declaration") {
@@ -647,9 +620,9 @@ spec("toad_script_mir_advanced") {
 
     it("should exec cached fn pointer repeatedly") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
+      check((toad_script_compile_ast(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
       for (int n = 0; n < 500; n++) {
-        check((toad_script_exec_jit(ctx)) == (0));
+        check((toad_script_exec_ast(ctx)) == (0));
       }
       check(fabs((double)(toad_script_get_num(ctx, "sum")) - (double)(4950.0)) <= (double)(EPS));
       toad_script_free(ctx);
@@ -657,18 +630,18 @@ spec("toad_script_mir_advanced") {
 
     it("should recompile and update cached fn") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 10;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 10;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "x")) - (double)(10.0)) <= (double)(EPS));
-      check((toad_script_compile_mir(ctx, "x = 99;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 99;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "x")) - (double)(99.0)) <= (double)(EPS));
       toad_script_free(ctx);
     }
 
     it("should return -1 when no module compiled") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_exec_jit(ctx)) == (-1));
+      check((toad_script_exec_ast(ctx)) == (-1));
       toad_script_free(ctx);
     }
   }

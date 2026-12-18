@@ -2,7 +2,7 @@
 #define TOAD_SCRIPT_CFLOW_LOWER_H
 
 #include <toad/types.h>
-#include "cflow_mir_kernel.h"
+#include "cflow_ast_kernel.h"
 #include <cflow/graph.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -15,7 +15,7 @@ typedef struct ts_cflow_lowered_pipeline {
   cflow_graph graph;
   const toad_node_t *source_expr;
   const toad_node_t *reduce_seed_expr;
-  ts_cflow_mir_kernel_binding_t *kernel_bindings;
+  ts_cflow_ast_kernel_binding_t *kernel_bindings;
   size_t kernel_binding_count;
   size_t kernel_binding_capacity;
   bool has_reduce_seed;

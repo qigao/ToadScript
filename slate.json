@@ -49,6 +49,10 @@
       "inherits": "release",
       "tests": true
     },
+    "wasm-tests": {
+      "inherits": "tests",
+      "config": "wasm"
+    },
     "debug-mingw": {
       "inherits": "debug",
       "targetPlatform": "windows-x64",

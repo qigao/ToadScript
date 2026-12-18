@@ -23,7 +23,7 @@ echo ""
 
 # Run benchmark
 echo "Running performance benchmarks..."
-BENCH_OUTPUT=$(slate run --root "$REPO_ROOT" --preset benchmarks --target bench_script_mir 2>&1) || {
+BENCH_OUTPUT=$(slate run --root "$REPO_ROOT" --preset benchmarks --target bench_script_ast 2>&1) || {
     BENCH_EXIT_CODE=$?
     echo "$BENCH_OUTPUT" >&2
     exit "$BENCH_EXIT_CODE"
@@ -127,14 +127,14 @@ else
     echo -e "${RED}✗ Performance regression detected!${NC}"
     echo ""
     echo "Possible causes:"
-    echo "  1. Unsupported nodes or helper paths in hot code (check test_script_mir)"
+    echo "  1. Unsupported nodes or helper paths in hot code (check test_script_ast)"
     echo "  2. Compilation overhead increased"
     echo "  3. MIR backend regression"
     echo "  4. System load (try running again)"
     echo ""
     echo "Debugging steps:"
-    echo "  1. Run: slate test --preset tests --filter test_script_mir"
+    echo "  1. Run: slate test --preset tests --filter test_script_ast"
     echo "  2. Check: git diff HEAD~1 script/src/mir.c"
-    echo "  3. Profile: perf record -g ./bench_script_mir"
+    echo "  3. Profile: perf record -g ./bench_script_ast"
     exit 1
 fi

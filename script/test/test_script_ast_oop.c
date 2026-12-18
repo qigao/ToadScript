@@ -7,34 +7,7 @@
 
 #define EPS 1e-9
 
-static int count_last_module_functions_containing(toad_script_ctx_t *ctx, const char *needle) {
-  int count = 0;
-  DLIST(MIR_module_t) *modules = NULL;
-  MIR_module_t last_mod = NULL;
-
-  if (!ctx || !ctx->mir_ctx || !needle)
-    return 0;
-
-  modules = MIR_get_module_list(ctx->mir_ctx);
-  if (!modules)
-    return 0;
-
-  last_mod = DLIST_TAIL(MIR_module_t, *modules);
-  if (!last_mod)
-    return 0;
-
-  for (MIR_item_t it = DLIST_HEAD(MIR_item_t, last_mod->items); it != NULL;
-       it = DLIST_NEXT(MIR_item_t, it)) {
-    if (it->item_type == MIR_func_item && strstr(it->u.func->name, needle)) {
-      count++;
-    }
-  }
-
-  return count;
-}
-
-
-spec("toad_script_mir_oop") {
+spec("toad_script_ast_oop") {
   describe("user-defined functions") {
 
     it("should define and call a function") {
@@ -56,9 +29,8 @@ spec("toad_script_mir_oop") {
       }
       len += (size_t)snprintf(script + len, sizeof(script) - len, "result = f69(1);");
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "_ts_f")) == (70));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(70.0)) <= (double)(EPS));
       toad_script_free(ctx);
     }
@@ -69,9 +41,8 @@ spec("toad_script_mir_oop") {
                            "function apply(f, x) { return f(x); }"
                            "result = apply(add1, 41);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_apply_add1")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -83,9 +54,8 @@ spec("toad_script_mir_oop") {
                            "function both(f, x, y) { return f(x) + f(y); }"
                            "result = both(add1, 20, 20);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_both_add1")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -97,9 +67,8 @@ spec("toad_script_mir_oop") {
                            "function twice(f, x) { return f(f(x)); }"
                            "result = twice(add1, 40);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_twice_add1")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -112,9 +81,8 @@ spec("toad_script_mir_oop") {
                            "function compose(f, g, x) { return f(g(x)); }"
                            "result = compose(inc, triple, 13);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_compose_inc_triple")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(40.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -126,9 +94,8 @@ spec("toad_script_mir_oop") {
                            "function stage(f, x) { y = f(x); return f(y); }"
                            "result = stage(add1, 40);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_stage_add1")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -139,9 +106,8 @@ spec("toad_script_mir_oop") {
       const char *script = "function apply(f, x) { return f(x); }"
                            "result = apply(x => x + 1, 41);";
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((count_last_module_functions_containing(ctx, "hof_apply___lambda")) == (1));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "result")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -155,9 +121,8 @@ spec("toad_script_mir_oop") {
                            "result = addBase(2);";
 
       check((toad_script_run(ctx_interp, script)) == (0));
-      check((toad_script_compile_mir(ctx_jit, script)) == (0));
-      check((count_last_module_functions_containing(ctx_jit, "_ts_addBase")) == (1));
-      check((toad_script_exec_jit(ctx_jit)) == (0));
+      check((toad_script_compile_ast(ctx_jit, script)) == (0));
+      check((toad_script_exec_ast(ctx_jit)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(42.0)) <= (double)(EPS));
 
@@ -173,9 +138,8 @@ spec("toad_script_mir_oop") {
                            "result = apply(x => base + x, 2);";
 
       check((toad_script_run(ctx_interp, script)) == (0));
-      check((toad_script_compile_mir(ctx_jit, script)) == (0));
-      check((count_last_module_functions_containing(ctx_jit, "hof_apply___lambda")) == (1));
-      check((toad_script_exec_jit(ctx_jit)) == (0));
+      check((toad_script_compile_ast(ctx_jit, script)) == (0));
+      check((toad_script_exec_ast(ctx_jit)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(42.0)) <= (double)(EPS));
 
@@ -191,9 +155,8 @@ spec("toad_script_mir_oop") {
                            "result = twice(x => base + x, 40);";
 
       check((toad_script_run(ctx_interp, script)) == (0));
-      check((toad_script_compile_mir(ctx_jit, script)) == (0));
-      check((count_last_module_functions_containing(ctx_jit, "hof_twice___lambda")) == (1));
-      check((toad_script_exec_jit(ctx_jit)) == (0));
+      check((toad_script_compile_ast(ctx_jit, script)) == (0));
+      check((toad_script_exec_ast(ctx_jit)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(toad_script_get_num(ctx_interp, "result"))) <= (double)(EPS));
       check(fabs((double)(toad_script_get_num(ctx_jit, "result")) - (double)(42.0)) <= (double)(EPS));
 
@@ -3089,12 +3052,12 @@ spec("toad_script_mir_oop") {
       toad_script_free(ctx);
     }
 
-    it("should reject this outside instance methods in JIT") {
+    it("should reject this outside instance methods") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "result = this;";
 
       check((toad_script_run_jit(ctx, script)) == (-1));
-      check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_JIT));
+      check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_RUNTIME));
 
       toad_script_free(ctx);
     }
@@ -3285,7 +3248,7 @@ spec("toad_script_mir_oop") {
       toad_script_free(ctx);
     }
 
-    it("should reject non-variable member assignment receivers in JIT") {
+    it("should reject non-variable member assignment receivers") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "class Box {"
                            "  constructor(value) { this.value = value; }"
@@ -3297,7 +3260,7 @@ spec("toad_script_mir_oop") {
                            "result = 0;";
 
       check((toad_script_run_jit(ctx, script)) == (-1));
-      check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_JIT));
+      check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_RUNTIME));
 
       toad_script_free(ctx);
     }

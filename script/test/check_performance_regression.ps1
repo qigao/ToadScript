@@ -11,7 +11,7 @@ $ErrorActionPreference = "Stop"
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $RepoRoot = [IO.Path]::GetFullPath((Join-Path $ScriptDir "../.."))
-$SlateArgs = @("run", "--root", $RepoRoot, "--preset", $Preset, "--target", "bench_script_mir")
+$SlateArgs = @("run", "--root", $RepoRoot, "--preset", $Preset, "--target", "bench_script_ast")
 if ($BuildDir) {
     $SlateArgs += @("--build-dir", [IO.Path]::GetFullPath([IO.Path]::Combine($ScriptDir, $BuildDir)))
 }
@@ -121,13 +121,13 @@ if (-not $Regression) {
     Write-ColorOutput "✗ Performance regression detected!" "Red"
     Write-Host ""
     Write-Host "Possible causes:"
-    Write-Host "  1. Unsupported nodes or helper paths in hot code (check test_script_mir)"
+    Write-Host "  1. Unsupported nodes or helper paths in hot code (check test_script_ast)"
     Write-Host "  2. Compilation overhead increased"
     Write-Host "  3. MIR backend regression"
     Write-Host "  4. System load (try running again)"
     Write-Host ""
     Write-Host "Debugging steps:"
-    Write-Host "  1. Run: slate test --preset $Preset --filter test_script_mir"
+    Write-Host "  1. Run: slate test --preset $Preset --filter test_script_ast"
     Write-Host "  2. Check: git diff HEAD~1 script/src/mir.c"
     Write-Host "  3. Profile: Use Visual Studio Profiler"
     exit 1

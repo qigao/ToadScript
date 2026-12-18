@@ -255,6 +255,21 @@ TOAD_SCRIPT_C_API int toad_script_run_and_print(toad_script_ctx_t *ctx, const ch
 TOAD_SCRIPT_C_API int toad_script_run_file(toad_script_ctx_t *ctx, const char *filename);
 
 /**
+ * Compile the standalone numeric functions in a Toad source file through MIR to C.
+ * Functions are exported under their script names when Clang targets WebAssembly.
+ * @param ctx Borrowed script context used for parsing and diagnostics.
+ * @param filename NUL-terminated path to a Toad source file.
+ * @param output Borrowed writable stream. The compiler flushes it and the caller closes it.
+ * @return 0 on success, or -1 with a context diagnostic on parse, lowering, or I/O failure.
+ *         A failed parse or lowering leaves the output stream untouched.
+ * @code
+ * int rc = toad_script_emit_c_file(ctx, "functions.toad", stdout);
+ * @endcode
+ */
+TOAD_SCRIPT_C_API int toad_script_emit_c_file(toad_script_ctx_t *ctx, const char *filename,
+                                            FILE *output);
+
+/**
  * @brief Compile a script into a reusable source-backed object for MIR interpreter execution.
  * @return Compiled object, or NULL on parse error.
  */

@@ -748,6 +748,8 @@ void toad_env_init_child(toad_env_t *env, toad_env_t *parent) {
     env->parent = parent;
     env->eval_node = parent->eval_node;
     env->exec_script_body = parent->exec_script_body;
+    env->try_fast_expr = parent->try_fast_expr;
+    env->try_fast_expr_user_data = parent->try_fast_expr_user_data;
     env->safe_point = parent->safe_point;
     env->safe_point_user_data = parent->safe_point_user_data;
     env->max_recursion = parent->max_recursion;
@@ -784,6 +786,8 @@ toad_env_t *toad_env_snapshot_names(toad_env_t *env, const char *const *names,
     new_env->max_external_value_bytes = env->max_external_value_bytes;
     new_env->eval_node = env->eval_node;
     new_env->exec_script_body = env->exec_script_body;
+    new_env->try_fast_expr = env->try_fast_expr;
+    new_env->try_fast_expr_user_data = env->try_fast_expr_user_data;
 
     /* Copy selected variables from env and its parents. When names == NULL the
      * whole environment is copied (class closures, module imports). Closure
@@ -1722,6 +1726,8 @@ toad_value_t eval_script_function(toad_func_t *func, size_t argc,
     local_env->eval_node = caller_env->eval_node ? caller_env->eval_node : parent_env->eval_node;
     local_env->exec_script_body =
         caller_env->exec_script_body ? caller_env->exec_script_body : parent_env->exec_script_body;
+    local_env->try_fast_expr = caller_env->try_fast_expr ? caller_env->try_fast_expr : parent_env->try_fast_expr;
+    local_env->try_fast_expr_user_data = caller_env->try_fast_expr ? caller_env->try_fast_expr_user_data : parent_env->try_fast_expr_user_data;
     local_env->safe_point = caller_env->safe_point;
     local_env->safe_point_user_data = caller_env->safe_point_user_data;
     toad_env_import_vars(local_env, func->closure_env);
@@ -2024,6 +2030,8 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass,
         toad_env_init_child(&ctor_env, env);
         ctor_env.eval_node = env->eval_node;
         ctor_env.exec_script_body = env->exec_script_body;
+        ctor_env.try_fast_expr = env->try_fast_expr;
+        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
         ctor_env.current_class = klass;
         ctor_env.current_method_is_static = 0;
         ctor_env.current_method_is_constructor = 1;
@@ -2080,6 +2088,8 @@ toad_value_t eval_instance_script_method(toad_instance_t *instance,
     toad_env_init_child(&method_env, env);
     method_env.eval_node = env->eval_node;
     method_env.exec_script_body = env->exec_script_body;
+    method_env.try_fast_expr = env->try_fast_expr;
+    method_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
     method_env.current_class = method->owner_class;
     method_env.current_method_is_static = 0;
     method_env.current_method_is_constructor = 0;
@@ -2352,6 +2362,8 @@ TOAD_C_API toad_value_t toad_oop_instantiate_numeric(const char *class_name, siz
         toad_env_init_child(&ctor_env, env);
         ctor_env.eval_node = env->eval_node;
         ctor_env.exec_script_body = env->exec_script_body;
+        ctor_env.try_fast_expr = env->try_fast_expr;
+        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
         ctor_env.current_class = klass;
         ctor_env.current_method_is_static = 0;
         ctor_env.current_method_is_constructor = 1;
@@ -2400,6 +2412,8 @@ TOAD_C_API toad_value_t toad_oop_instantiate_class_value(toad_value_t class_valu
         toad_env_init_child(&ctor_env, env);
         ctor_env.eval_node = env->eval_node;
         ctor_env.exec_script_body = env->exec_script_body;
+        ctor_env.try_fast_expr = env->try_fast_expr;
+        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
         ctor_env.current_class = klass;
         ctor_env.current_method_is_static = 0;
         ctor_env.current_method_is_constructor = 1;
@@ -2700,6 +2714,13 @@ TOAD_C_API toad_value_t toad_oop_call_bound_method(toad_value_t bound_method, si
     return eval_instance_script_method(bound_method.data.bound_method_val.instance,
                                        bound_method.data.bound_method_val.method,
                                        argc, args, env);
+}
+
+TOAD_C_API toad_value_t toad_call_script_function(toad_func_t *func, size_t argc,
+                                                   toad_value_t *args, toad_env_t *env) {
+    toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
+    if (!func || !func->is_script || !func->data.script.body || !env) return zero;
+    return eval_script_function(func, argc, args, env, env);
 }
 
 TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, size_t argc,

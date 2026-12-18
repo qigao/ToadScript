@@ -78,7 +78,7 @@
 
 - CI 从 `qigao/slates-build` 下载 Slate 并校验 SHA-256，再执行 `slate exec / doctor / test / build / install / fs pack`。
 - 常用入口：`slate exec sync-deps -- ...`（通过 [slates/Tools.json](slates/Tools.json) 与 [slates/ExternalDeps.json](slates/ExternalDeps.json) 同步/校验外部仓库、SDK、vcpkg 缓存和宿主工具；`slate exec --list` 查看全部工具）、`slate doctor --preset tests`、`slate build --preset release`、`slate test --preset tests`、`slate test --preset benchmarks --label benchmark`、`slate install --preset release --prefix build/slate-stage`（MSVC 使用对应 `*-msvc` preset）。
-- Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LEMON_ROOT`、`LLVM_MINGW_ROOT` 等）。
+- Slate 直接读取本地 `.env` 中的 SDK 与工具路径（`VCPKG_INSTALLED_DIR`、`SALTS_BASE_ROOT`、`CMETA_ROOT`、`SALTS_UTILS_ROOT`、`SALTSCORE_ROOT`、`CHTTP_ROOT`、`TURBOSCRIPT_RE2C_ROOT`、`LLVM_MINGW_ROOT` 等）。
 - 测试专用及示例 target 在 `module.json` 中标记 `"testOnly": true`，使 `slate install --preset release` 仅导出干净的 SDK / 运行时产物。
 - 使用 `tinytest` 编写或修改 C/C++ 测试、benchmark 和 Mock。现有脚本测试沿用所属模块的正式测试入口。准确的 preset、target、测试名及 helper 签名以当前 checkout 为准。
 - 禁止生成、新增或恢复 install/installer、consumer、installed-consumer、smoke 等独立验证工程；不得通过改名、换目录、放入 CI 或临时分支绕过。验证复用本项目的构建目标和正式测试入口。正常的 install/package 命令及发布流程不属于此禁令。

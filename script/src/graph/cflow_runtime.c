@@ -150,7 +150,7 @@ static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
   if (!ts_cflow_runtime_text_terminal_match(expr, &match))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
-  text_value = toad_script_mir_eval_node(match.text_expr, &ctx->env);
+  text_value = toad_eval(match.text_expr, &ctx->env);
   if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,
@@ -170,7 +170,7 @@ static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
 
   if (match.source_kind == TS_CFLOW_TEXT_SOURCE_SPLIT) {
     separator_value =
-        toad_script_mir_eval_node(match.separator_expr, &ctx->env);
+        toad_eval(match.separator_expr, &ctx->env);
     if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
       ts_cflow_runtime_error(
           error, error_size,
@@ -524,7 +524,7 @@ ts_cflow_runtime_try_text_length_map_terminal(
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
   binding_ready = true;
 
-  text_value = toad_script_mir_eval_node(match.text_expr, &ctx->env);
+  text_value = toad_eval(match.text_expr, &ctx->env);
   if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,
@@ -654,7 +654,7 @@ ts_cflow_runtime_try_text_nonempty_filter_terminal(
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
   binding_ready = true;
 
-  text_value = toad_script_mir_eval_node(match.text_expr, &ctx->env);
+  text_value = toad_eval(match.text_expr, &ctx->env);
   if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,

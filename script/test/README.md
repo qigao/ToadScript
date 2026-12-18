@@ -12,11 +12,11 @@
 | `test_script_quant.c` | 量化相关内置能力测试 | 集成测试 |
 | `test_script_scientific.c` | 科学计算、模板与 regex 测试 | 集成测试 |
 | `test_script_io.c` | IO 与插件相关测试 | 集成测试 |
-| `test_script_mir_core.c` | JIT 核心路径测试 | 单元测试 |
-| `test_script_mir_oop.c` | JIT OOP 路径测试 | 单元测试 |
-| `test_script_mir_advanced.c` | JIT 高级语义测试 | 单元测试 |
+| `test_script_ast_core.c` | JIT 核心路径测试 | 单元测试 |
+| `test_script_ast_oop.c` | JIT OOP 路径测试 | 单元测试 |
+| `test_script_ast_advanced.c` | JIT 高级语义测试 | 单元测试 |
 | `bench_script.c` | 解释器性能基准 | 性能测试 |
-| `bench_script_mir.c` | JIT 性能基准 | 性能测试 |
+| `bench_script_ast.c` | JIT 性能基准 | 性能测试 |
 
 ---
 
@@ -28,9 +28,9 @@
 ```sh
 slate test --preset tests
 slate test --preset tests --list
-slate test --preset tests --filter test_script_mir_
+slate test --preset tests --filter test_script_ast_
 slate test --preset tests --filter test_script_scientific
-slate build --preset tests --targets test_script_scientific test_script_mir_core
+slate build --preset tests --targets test_script_scientific test_script_ast_core
 ```
 
 MSVC 使用 `tests-msvc`。需要调试符号时使用 `debug-tests` 或
@@ -44,7 +44,7 @@ MSVC 使用 `tests-msvc`。需要调试符号时使用 `debug-tests` 或
 
 ```sh
 slate test --preset benchmarks --label benchmark
-slate test --preset benchmarks --label benchmark --filter bench_script_mir
+slate test --preset benchmarks --label benchmark --filter bench_script_ast
 ```
 
 MSVC 使用 `benchmarks-msvc`。输出分别列出解释器、缓存命中时的
@@ -78,8 +78,8 @@ Results:
 ### 使用 Valgrind（Linux）
 
 ```sh
-slate build --preset debug-tests --target test_script_mir_core --build-dir build/mir-debug
-valgrind --leak-check=full --show-leak-kinds=all build/mir-debug/bin/test_script_mir_core
+slate build --preset debug-tests --target test_script_ast_core --build-dir build/mir-debug
+valgrind --leak-check=full --show-leak-kinds=all build/mir-debug/bin/test_script_ast_core
 ```
 
 ### 使用 AddressSanitizer
@@ -105,22 +105,22 @@ slate test --preset asan-tests --filter test_script_worker_pool
 ### 使用 perf（Linux）
 
 ```sh
-slate build --preset benchmarks --target bench_script_mir --build-dir build/mir-benchmarks
-perf record -g build/mir-benchmarks/bin/bench_script_mir
+slate build --preset benchmarks --target bench_script_ast --build-dir build/mir-benchmarks
+perf record -g build/mir-benchmarks/bin/bench_script_ast
 perf report
 ```
 
 ### 使用 Instruments（macOS）
 
 ```sh
-slate build --preset benchmarks --target bench_script_mir --build-dir build/mir-benchmarks
-instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_mir
+slate build --preset benchmarks --target bench_script_ast --build-dir build/mir-benchmarks
+instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_ast
 ```
 
 ### 使用 Visual Studio Profiler（Windows）
 
-先运行 `slate build --preset benchmarks-msvc --target bench_script_mir --build-dir build/mir-benchmarks`。
-在 Visual Studio 性能分析器中选择 `build/mir-benchmarks/bin/bench_script_mir.exe`
+先运行 `slate build --preset benchmarks-msvc --target bench_script_ast --build-dir build/mir-benchmarks`。
+在 Visual Studio 性能分析器中选择 `build/mir-benchmarks/bin/bench_script_ast.exe`
 并启用 CPU 使用率采样。
 
 ---
@@ -136,11 +136,11 @@ instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_mir
 
 ### 测试失败
 
-**问题**: `test_script_mir_core` 失败
+**问题**: `test_script_ast_core` 失败
 **解决方案**:
-1. 用 `slate gen --preset tests --explain test_script_mir_core` 核对 MIR 依赖
+1. 用 `slate gen --preset tests --explain test_script_ast_core` 核对 MIR 依赖
 2. 检查平台支持：MIR 仅支持 x86_64/aarch64/ppc64le/s390x/riscv64
-3. 使用 `slate test --preset tests --filter test_script_mir_core` 查看失败用例
+3. 使用 `slate test --preset tests --filter test_script_ast_core` 查看失败用例
 
 **问题**: 性能基准显示 JIT 比解释器慢
 **解决方案**:
@@ -160,7 +160,7 @@ instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_mir
 
 ### 添加 JIT 测试
 
-1. 按范围编辑 `test_script_mir_core.c`、`test_script_mir_oop.c` 或 `test_script_mir_advanced.c`
+1. 按范围编辑 `test_script_ast_core.c`、`test_script_ast_oop.c` 或 `test_script_ast_advanced.c`
 2. 添加新的 `it()` 块：
    ```c
    it("should handle new feature") {
@@ -172,7 +172,7 @@ instruments -t "Time Profiler" build/mir-benchmarks/bin/bench_script_mir
 
 ### 添加性能基准
 
-1. 编辑 `bench_script_mir.c`
+1. 编辑 `bench_script_ast.c`
 2. 添加新的 `benchmark_t` 条目：
    ```c
    {.name = "New Benchmark",

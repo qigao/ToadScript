@@ -16,6 +16,7 @@ toad_script_run
 toad_script_run_jit
 toad_script_run_and_print
 toad_script_run_file
+toad_script_emit_c_file
 toad_script_compile
 toad_script_exec
 toad_script_compiled_free

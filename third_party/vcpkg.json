@@ -1,15 +1,12 @@
 {
   "targets": {
-    "mir_jit": {
-      "provider": {
-        "root": "$vcpkg",
-        "port": "mir-jit"
-      }
-    },
     "simde": {
       "kind": "header_only",
       "public": {
-        "requiredIncludeDirs": ["$vcpkg/include", "$vcpkg/include/simde"]
+        "requiredIncludeDirs": [
+          "$vcpkg/include",
+          "$vcpkg/include/simde"
+        ]
       }
     }
   }

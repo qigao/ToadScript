@@ -460,6 +460,14 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             env->last_column = node->column;
         }
 
+        if (env->try_fast_expr &&
+            (node->type == TOAD_NODE_ASSIGNMENT || node->type == TOAD_NODE_CONSTANT_DECL ||
+             node->type == TOAD_NODE_MEMBER_CALL || node->type == TOAD_NODE_FUNCTION_CALL)) {
+            int handled = 0;
+            toad_value_t fast = env->try_fast_expr(node, env, &handled);
+            if (handled) return fast;
+        }
+
         if (env->safe_point) {
             if (!eval_safe_point(env, TOAD_SAFE_POINT_STEP, 1)) return zero;
         } else {
@@ -483,7 +491,39 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             return eval_template(node, env);
         case TOAD_NODE_VARIABLE: {
             const char *name = node->data.variable.name;
-            return toad_env_get(env, name);
+            toad_value_t value = toad_env_get(env, name);
+            if (env && name && !toad_env_has(env, name)) {
+                toad_env_t *curr = env;
+                int followed_root = 0;
+                while (curr) {
+                    for (toad_func_t *f = curr->funcs; f; f = f->next) {
+                        if (f->is_script && f->name && strcmp(f->name, name) == 0 &&
+                            f->data.script.body) {
+                            toad_value_t fn = {0};
+                            fn.type = TOAD_VAL_FUNCTION;
+                            fn.data.function.arg_params = f->data.script.arg_params;
+                            fn.data.function.arg_count = f->data.script.arg_count;
+                            fn.data.function.body = f->data.script.body;
+                            fn.data.function.closure_env = f->closure_env;
+                            if (f->closure_env) toad_env_retain(f->closure_env);
+                            fn.data.function.owner_class = f->owner_class;
+                            fn.data.function.is_static_method = 0;
+                            fn.data.function.access_level = f->access_level;
+                            return fn;
+                        }
+                    }
+                    if (curr->parent) {
+                        curr = curr->parent;
+                    } else if (!followed_root && curr->closure_root &&
+                               curr->closure_root != curr) {
+                        followed_root = 1;
+                        curr = curr->closure_root;
+                    } else {
+                        curr = NULL;
+                    }
+                }
+            }
+            return value;
         }
         case TOAD_NODE_SPREAD:
             return toad_eval(node->data.spread.child, env);
@@ -557,6 +597,8 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
                     break;
                 }
                 if (env && env->flow == toad_FLOW_RETURN) break;
+                if (env && env->flow == toad_FLOW_CONTINUE) env->flow = toad_FLOW_NORMAL;
+                if (env && env->flow != toad_FLOW_NORMAL) break;
 
                 if (node->data.for_loop.post) {
                     toad_eval(node->data.for_loop.post, env);
@@ -597,6 +639,40 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             return zero;
         }
         case TOAD_NODE_BINARY_OP: {
+            if (node->data.binary.left == NULL) {
+                toad_value_t operand = toad_eval(node->data.binary.right, env);
+                if (env && (env->flow != toad_FLOW_NORMAL || env->aborted)) return zero;
+                if (node->data.binary.op == toad_TOKEN_NOT)
+                    return toad_val_num(eval_value_truthy(operand) ? 0.0 : 1.0);
+                if (node->data.binary.op == toad_TOKEN_MINUS) {
+                    if (operand.type == TOAD_VAL_INTEGER) {
+                        if (operand.data.integer == INT64_MIN)
+                            return toad_val_num(-(double)operand.data.integer);
+                        return toad_val_int(-operand.data.integer);
+                    }
+                    if (operand.type == TOAD_VAL_NUMBER || operand.type == TOAD_VAL_BOOL ||
+                        operand.type == TOAD_VAL_NULL) {
+                        double v = operand.type == TOAD_VAL_NUMBER
+                                       ? operand.data.number
+                                       : (operand.type == TOAD_VAL_BOOL
+                                              ? (operand.data.boolean ? 1.0 : 0.0)
+                                              : 0.0);
+                        return toad_val_num(-v);
+                    }
+                    return throw_error(env, node, "Type error: cannot apply unary '-' to %s",
+                                       type_name(operand.type));
+                }
+                if (node->data.binary.op == toad_TOKEN_PLUS) {
+                    if (operand.type == TOAD_VAL_NULL) return toad_val_num(0.0);
+                    if (operand.type == TOAD_VAL_BOOL)
+                        return toad_val_num(operand.data.boolean ? 1.0 : 0.0);
+                    if (operand.type == TOAD_VAL_INTEGER || operand.type == TOAD_VAL_NUMBER)
+                        return operand;
+                    return throw_error(env, node, "Type error: cannot apply unary '+' to %s",
+                                       type_name(operand.type));
+                }
+                return operand;
+            }
             toad_value_t l_val = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
             if (node->data.binary.left) {
                 l_val = toad_eval(node->data.binary.left, env);
@@ -610,9 +686,34 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
                 return l_val;
             }
 
+            if (node->data.binary.op == toad_TOKEN_AND) {
+                if (!eval_value_truthy(l_val)) return toad_val_num(0.0);
+                toad_value_t r_val = toad_eval(node->data.binary.right, env);
+                if (env && env->flow != toad_FLOW_NORMAL) return zero;
+                return toad_val_num(eval_value_truthy(r_val) ? 1.0 : 0.0);
+            }
+            if (node->data.binary.op == toad_TOKEN_OR) {
+                if (eval_value_truthy(l_val)) return toad_val_num(1.0);
+                toad_value_t r_val = toad_eval(node->data.binary.right, env);
+                if (env && env->flow != toad_FLOW_NORMAL) return zero;
+                return toad_val_num(eval_value_truthy(r_val) ? 1.0 : 0.0);
+            }
+
             toad_value_t r_val = toad_eval(node->data.binary.right, env);
             if (env && env->flow != toad_FLOW_NORMAL) return zero;
             if (node->data.binary.op == toad_TOKEN_NULLISH) return r_val;
+
+            /* Arithmetic and ordering coerce null to zero; equality keeps the
+             * explicit null type rules below, and string concatenation renders
+             * null through the text conversion path. */
+            if ((l_val.type == TOAD_VAL_NULL || r_val.type == TOAD_VAL_NULL) &&
+                node->data.binary.op != toad_TOKEN_EQ &&
+                node->data.binary.op != toad_TOKEN_NE &&
+                !(node->data.binary.op == toad_TOKEN_PLUS &&
+                  (l_val.type == TOAD_VAL_STRING || r_val.type == TOAD_VAL_STRING))) {
+                if (l_val.type == TOAD_VAL_NULL) l_val = toad_val_num(0.0);
+                if (r_val.type == TOAD_VAL_NULL) r_val = toad_val_num(0.0);
+            }
 
             // INTEGER + INTEGER → INTEGER
             if (l_val.type == TOAD_VAL_INTEGER && r_val.type == TOAD_VAL_INTEGER) {
@@ -1052,7 +1153,13 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             size_t actual_count = 0;
             toad_value_t *vals = eval_expand_args(node->data.vector.elements, node->data.vector.count, env, &actual_count);
             if (!vals && actual_count == 0) return zero;
-            if (actual_count == 0) { free(vals); return zero; }
+            if (actual_count == 0) {
+                toad_value_t empty = zero;
+                toad_value_t borrowed_empty = toad_val_vec(NULL, 0);
+                free(vals);
+                if (toad_value_copy_to_env(borrowed_empty, env, &empty) != 0) return zero;
+                return empty;
+            }
 
             vec_t vector_data = {0};
             if (vec_init_bytes(&vector_data, sizeof(double), _Alignof(double),
@@ -1580,6 +1687,8 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
                 toad_env_init_child(&catch_env, env);
                 catch_env.eval_node = env->eval_node;
                 catch_env.exec_script_body = env->exec_script_body;
+                catch_env.try_fast_expr = env->try_fast_expr;
+                catch_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
                 catch_env.max_recursion = env->max_recursion;
                 catch_env.curr_recursion = env->curr_recursion;
                 catch_env.max_loop_iterations = env->max_loop_iterations;

@@ -14,7 +14,7 @@ static void ts_cflow_destroy_kernel_bindings(
     ts_cflow_lowered_pipeline_t *out) {
   if (!out) return;
   for (size_t i = 0; i < out->kernel_binding_count; ++i)
-    ts_cflow_mir_kernel_binding_destroy(&out->kernel_bindings[i]);
+    ts_cflow_ast_kernel_binding_destroy(&out->kernel_bindings[i]);
   free(out->kernel_bindings);
   out->kernel_bindings = NULL;
   out->kernel_binding_count = 0u;
@@ -45,7 +45,7 @@ static bool ts_cflow_fail(ts_cflow_lowered_pipeline_t *out,
 static bool ts_cflow_reserve_kernel_binding(
     ts_cflow_lowered_pipeline_t *out, const char **error) {
   size_t capacity;
-  ts_cflow_mir_kernel_binding_t *grown;
+  ts_cflow_ast_kernel_binding_t *grown;
 
   if (!out) return false;
   if (out->kernel_binding_count < out->kernel_binding_capacity) return true;
@@ -53,7 +53,7 @@ static bool ts_cflow_reserve_kernel_binding(
   capacity = out->kernel_binding_capacity
                  ? out->kernel_binding_capacity * 2u
                  : 4u;
-  grown = (ts_cflow_mir_kernel_binding_t *)realloc(
+  grown = (ts_cflow_ast_kernel_binding_t *)realloc(
       out->kernel_bindings, capacity * sizeof(*grown));
   if (!grown) {
     if (error) *error = "out of memory retaining CFlow MIR kernels";
@@ -336,7 +336,7 @@ static bool ts_cflow_append_callable(
     ts_cmeta_lambda_role_t role, cflow_op op,
     const toad_node_t *reduce_seed_expr, const char **error) {
   ts_cmeta_lambda_contract_t contract;
-  ts_cflow_mir_kernel_binding_t binding = {0};
+  ts_cflow_ast_kernel_binding_t binding = {0};
   const char *analysis_error = NULL;
   const char *kernel_error = NULL;
   cmeta_callable callable;
@@ -377,7 +377,7 @@ static bool ts_cflow_append_callable(
       return false;
     }
     if (!ts_cflow_reserve_kernel_binding(out, error)) return false;
-    if (!ts_cflow_mir_kernel_bind(runtime_ctx, lambda, role, &binding,
+    if (!ts_cflow_ast_kernel_bind(runtime_ctx, lambda, role, &binding,
                                   &kernel_error)) {
       if (error) *error = kernel_error ? kernel_error
                                        : "MIR kernel binding failed";
@@ -389,7 +389,7 @@ static bool ts_cflow_append_callable(
   if ((executable_mode && role == TS_CMETA_LAMBDA_REDUCE)
           ? !cflow_graph_reduce_seeded(&out->graph, callable, &reduce_seed)
           : !cflow_graph_add(&out->graph, op, callable, NULL)) {
-    if (executable_mode) ts_cflow_mir_kernel_binding_destroy(&binding);
+    if (executable_mode) ts_cflow_ast_kernel_binding_destroy(&binding);
     if (error) *error = out->graph.error ? out->graph.error
                                          : "CFlow graph operator admission failed";
     return false;

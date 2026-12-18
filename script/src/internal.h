@@ -12,14 +12,12 @@
 #include "coro/coro_executor.h"
 #include "threads/threads.h"
 #include <toad/script.h>
-#include <mir.h>
 #include <cstl.h>
 #include <stdatomic.h>
 
 typedef struct ts_timer_scheduler_s ts_timer_scheduler_t;
 typedef struct ts_task_scheduler_s ts_task_scheduler_t;
 typedef struct ts_worker_pool_s ts_worker_pool_t;
-struct ts_mir_owned_string_block_s;
 #ifndef TS_HOST_CALL_BUDGET_T_DEFINED
 #define TS_HOST_CALL_BUDGET_T_DEFINED
 typedef struct ts_host_call_budget_s ts_host_call_budget_t;
@@ -116,11 +114,14 @@ struct toad_script_ctx_s {
   ts_task_scheduler_t *task_scheduler;
   ts_worker_pool_t *worker_pool;
 
-  /* JIT compiling tracking to prevent memory leak and data race */
-  int mir_mod_idx;
+  /* Compiled script ASTs owned by the context; runs retain them so script
+   * functions and closures stay callable across runs. */
   toad_node_t **compiled_asts;
   size_t compiled_ast_count;
   size_t compiled_ast_capacity;
+  /* Most recently compiled script AST, borrowed from ctx->expr or
+   * compiled_asts[]; executed by the native AST backend. */
+  toad_node_t *prepared_ast;
 
   /* Plugin handles */
   toad_script_plugin_authorizer_fn plugin_authorizer;
@@ -130,22 +131,6 @@ struct toad_script_ctx_s {
   size_t plugin_count;
   struct ts_host_plugin_registration_s *host_plugins[TS_MAX_PLUGINS];
   size_t host_plugin_count;
-
-  /* MIR JIT compiler context */
-  MIR_context_t mir_ctx;
-  void *mir_last_fn;       /* Phase 15: cached JIT function pointer */
-  int mir_gen_initialized; /* Phase 15: gen_init called once */
-  MIR_context_t mir_interp_ctx;
-  MIR_item_t mir_interp_last_func;
-  int mir_interp_externals_loaded;
-  /* Owns string addresses embedded in ordinary MIR/JIT modules. Blocks are
-   * released only after both context-owned MIR engines are finished. */
-  struct ts_mir_owned_string_block_s *mir_owned_string_blocks;
-
-  /* Isolated context for script-level mir.load/mir.call to prevent interface clash and duplicate
-   * linking */
-  MIR_context_t script_mir_ctx;
-  int script_mir_linked;
 
   struct {
     uint64_t hash;
@@ -166,6 +151,12 @@ struct toad_script_compiled_s {
 
 /* Private context for a worker OS thread. Its host module API is synchronous. */
 toad_script_ctx_t *ts_script_init_worker(void);
+int ts_script_prepare_expr(toad_script_ctx_t *ctx, const char *script);
+int ts_ast_run_script_value(toad_script_ctx_t *ctx, const char *script,
+                            toad_value_t *out_value);
+double ts_ast_numeric_value(toad_value_t value);
+void ts_ast_install_fast_expr_hook(toad_env_t *env, toad_script_ctx_t *ctx);
+
 int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
                            size_t resolved_size);
 
@@ -175,25 +166,19 @@ toad_node_t *toad_script_parse_with_error_test_oom(toad_script_ctx_t *ctx, const
 
 /* Built-in module accessors */
 void toad_script_register_modules(void);
-void toad_script_register_mir(struct toad_script_ctx_s *ctx);
-toad_value_t toad_script_mir_eval_node(const toad_node_t *node, toad_env_t *env);
-int toad_script_mir_exec_script_body(toad_func_t *func, toad_env_t *local_env,
-                                      toad_env_t *caller_env, toad_value_t *out);
 
-void ts_mir_owned_string_blocks_destroy(struct ts_mir_owned_string_block_s *block);
-
-/* Internal JIT API - for testing and advanced use */
-TOAD_SCRIPT_C_API int toad_script_compile_mir(toad_script_ctx_t *ctx, const char *script);
-TOAD_SCRIPT_C_API int toad_script_compile_mir_ast(toad_script_ctx_t *ctx, toad_node_t *ast,
+/* Internal compile/execution API used by the REPL and behavioral tests. */
+TOAD_SCRIPT_C_API int toad_script_compile_ast(toad_script_ctx_t *ctx, const char *script);
+TOAD_SCRIPT_C_API int toad_script_compile_ast_node(toad_script_ctx_t *ctx, toad_node_t *ast,
                                                     const char *script);
-TOAD_SCRIPT_C_API int toad_script_exec_jit(toad_script_ctx_t *ctx);
-TOAD_SCRIPT_C_API int toad_script_compile_mir_interp(toad_script_ctx_t *ctx, const char *script);
-TOAD_SCRIPT_C_API int toad_script_compile_mir_interp_ast(toad_script_ctx_t *ctx,
+TOAD_SCRIPT_C_API int toad_script_exec_ast(toad_script_ctx_t *ctx);
+TOAD_SCRIPT_C_API int toad_script_compile_ast(toad_script_ctx_t *ctx, const char *script);
+TOAD_SCRIPT_C_API int toad_script_compile_ast_node(toad_script_ctx_t *ctx,
                                                            toad_node_t *ast, const char *script);
-TOAD_SCRIPT_C_API int toad_script_exec_mir_interp(toad_script_ctx_t *ctx);
-TOAD_SCRIPT_C_API int toad_script_exec_mir_interp_result(toad_script_ctx_t *ctx,
+TOAD_SCRIPT_C_API int toad_script_exec_ast(toad_script_ctx_t *ctx);
+TOAD_SCRIPT_C_API int toad_script_exec_ast_result(toad_script_ctx_t *ctx,
                                                            double *result_out);
-TOAD_SCRIPT_C_API int toad_script_run_mir_interp(toad_script_ctx_t *ctx, const char *script);
+TOAD_SCRIPT_C_API int toad_script_run_ast(toad_script_ctx_t *ctx, const char *script);
 
 /* Internal REPL helper */
 int toad_run(toad_script_ctx_t *ctx, const char *script);

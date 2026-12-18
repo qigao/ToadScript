@@ -67,7 +67,7 @@ Run the CFlow cases with `slate test --preset tests --filter test_script_cflow`.
 The lifetime checks include:
 
 - `test_script_cflow_lower`;
-- `test_script_cflow_mir_kernel`;
+- `test_script_cflow_ast_kernel`;
 - `test_script_cflow_qualification`;
 - `test_script_cflow_runtime`.
 

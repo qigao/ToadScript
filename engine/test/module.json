@@ -118,7 +118,7 @@
         "files": ["test_optimizations.c"]
       },
       "private": {
-        "deps": ["toad_engine"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [
@@ -309,7 +309,7 @@
         "files": ["test_simple_opt.c"]
       },
       "private": {
-        "deps": ["toad_engine"],
+        "deps": ["toad_engine", "tinytest"],
         "includeDirs": ["include"]
       },
       "variants": [

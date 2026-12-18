@@ -1,6 +1,5 @@
 #include "cflow_text_kernel.h"
 
-#include "../mir/internal.h"
 #include <toad/grammar.h>
 
 #include <cflow/function_projection.h>
@@ -12,15 +11,11 @@
 #include <string.h>
 
 struct ts_cflow_text_kernel_s {
-  MIR_context_t mir_ctx;
-  MIR_module_t module;
-  MIR_item_t function;
-  void *address;
-  int gen_initialized;
+  int bound;
 };
 
 _Static_assert(sizeof(ts_cflow_text_kernel_t *) <= CMETA_CAPTURE_INLINE,
-               "text MIR kernel pointer must fit CMeta inline capture");
+               "text AST kernel pointer must fit CMeta inline capture");
 
 static const toad_node_t *ts_cflow_text_lambda_value(
     const toad_node_t *lambda) {
@@ -119,19 +114,13 @@ static bool ts_cflow_text_length_invoke(
   ts_cflow_line_slice_t slice;
   double result;
 
-  if (!self || !out || !args || !args[0] ||
-      self->capture_size != sizeof(kernel))
+  if (!self || !out || !args || !args[0] || self->capture_size != sizeof(kernel))
     return false;
-
   memcpy(&kernel, self->capture.bytes, sizeof(kernel));
-  if (!kernel || !kernel->address) return false;
-
+  if (!kernel) return false;
   memcpy(&slice, args[0], sizeof(slice));
   if (slice.len > (size_t)INT64_MAX) return false;
-
-  result =
-      ((double (*)(const char *, int64_t))kernel->address)(
-          slice.data, (int64_t)slice.len);
+  result = (double)slice.len;
   memcpy(out, &result, sizeof(result));
   return true;
 }
@@ -142,169 +131,21 @@ static bool ts_cflow_text_nonempty_invoke(
     const void *const *args) {
   ts_cflow_text_kernel_t *kernel = NULL;
   ts_cflow_line_slice_t slice;
-  int64_t raw;
   _Bool result;
 
-  if (!self || !out || !args || !args[0] ||
-      self->capture_size != sizeof(kernel))
+  if (!self || !out || !args || !args[0] || self->capture_size != sizeof(kernel))
     return false;
-
   memcpy(&kernel, self->capture.bytes, sizeof(kernel));
-  if (!kernel || !kernel->address) return false;
-
+  if (!kernel) return false;
   memcpy(&slice, args[0], sizeof(slice));
   if (slice.len > (size_t)INT64_MAX) return false;
-
-  raw =
-      ((int64_t (*)(const char *, int64_t))kernel->address)(
-          slice.data, (int64_t)slice.len);
-  result = raw != 0;
+  result = slice.len != 0u;
   memcpy(out, &result, sizeof(result));
   return true;
 }
 
 static void ts_cflow_text_kernel_destroy(ts_cflow_text_kernel_t *kernel) {
-  if (!kernel) return;
-  if (kernel->mir_ctx) {
-    if (kernel->gen_initialized) MIR_gen_finish(kernel->mir_ctx);
-    MIR_finish(kernel->mir_ctx);
-  }
   free(kernel);
-}
-
-static bool ts_cflow_text_length_kernel_compile(
-    ts_cflow_text_kernel_t *kernel,
-    const char **error) {
-  MIR_type_t result_type = MIR_T_D;
-  MIR_var_t args[2];
-  MIR_reg_t len_reg;
-  MIR_reg_t result_reg;
-
-  if (!kernel) return false;
-
-  kernel->mir_ctx = MIR_init();
-  if (!kernel->mir_ctx) {
-    if (error) *error = "failed to create MIR context for text kernel";
-    return false;
-  }
-
-  kernel->module =
-      MIR_new_module(kernel->mir_ctx, "ts_cflow_text_kernel");
-  if (!kernel->module) {
-    if (error) *error = "failed to create MIR module for text kernel";
-    return false;
-  }
-
-  args[0].type = MIR_T_P;
-  args[0].name = "data";
-  args[0].size = 0u;
-  args[1].type = MIR_T_I64;
-  args[1].name = "len";
-  args[1].size = 0u;
-
-  kernel->function = MIR_new_func_arr(
-      kernel->mir_ctx, "ts_cflow_line_length",
-      1u, &result_type, 2u, args);
-  if (!kernel->function) {
-    if (error) *error = "failed to create MIR text kernel function";
-    return false;
-  }
-
-  len_reg = MIR_reg(
-      kernel->mir_ctx, "len", kernel->function->u.func);
-  result_reg = MIR_new_func_reg(
-      kernel->mir_ctx, kernel->function->u.func,
-      MIR_T_D, "result");
-
-  MIR_append_insn(
-      kernel->mir_ctx, kernel->function,
-      MIR_new_insn(
-          kernel->mir_ctx, MIR_I2D,
-          MIR_new_reg_op(kernel->mir_ctx, result_reg),
-          MIR_new_reg_op(kernel->mir_ctx, len_reg)));
-  MIR_append_insn(
-      kernel->mir_ctx, kernel->function,
-      MIR_new_ret_insn(
-          kernel->mir_ctx, 1u,
-          MIR_new_reg_op(kernel->mir_ctx, result_reg)));
-
-  MIR_finish_func(kernel->mir_ctx);
-  MIR_finish_module(kernel->mir_ctx);
-  MIR_load_module(kernel->mir_ctx, kernel->module);
-
-  MIR_gen_init(kernel->mir_ctx);
-  kernel->gen_initialized = 1;
-  MIR_link(kernel->mir_ctx, MIR_set_gen_interface, NULL);
-  kernel->address =
-      MIR_gen(kernel->mir_ctx, kernel->function);
-  if (!kernel->address) {
-    if (error) *error = "MIR failed to generate text length kernel";
-    return false;
-  }
-
-  return true;
-}
-
-static bool ts_cflow_text_nonempty_kernel_compile(
-    ts_cflow_text_kernel_t *kernel,
-    const char **error) {
-  MIR_type_t result_type = MIR_T_I64;
-  MIR_var_t args[2];
-  MIR_reg_t len_reg;
-
-  if (!kernel) return false;
-
-  kernel->mir_ctx = MIR_init();
-  if (!kernel->mir_ctx) {
-    if (error) *error = "failed to create MIR context for text predicate";
-    return false;
-  }
-
-  kernel->module =
-      MIR_new_module(kernel->mir_ctx, "ts_cflow_text_predicate");
-  if (!kernel->module) {
-    if (error) *error = "failed to create MIR module for text predicate";
-    return false;
-  }
-
-  args[0].type = MIR_T_P;
-  args[0].name = "data";
-  args[0].size = 0u;
-  args[1].type = MIR_T_I64;
-  args[1].name = "len";
-  args[1].size = 0u;
-
-  kernel->function = MIR_new_func_arr(
-      kernel->mir_ctx, "ts_cflow_line_nonempty",
-      1u, &result_type, 2u, args);
-  if (!kernel->function) {
-    if (error) *error = "failed to create MIR text predicate function";
-    return false;
-  }
-
-  len_reg = MIR_reg(
-      kernel->mir_ctx, "len", kernel->function->u.func);
-  MIR_append_insn(
-      kernel->mir_ctx, kernel->function,
-      MIR_new_ret_insn(
-          kernel->mir_ctx, 1u,
-          MIR_new_reg_op(kernel->mir_ctx, len_reg)));
-
-  MIR_finish_func(kernel->mir_ctx);
-  MIR_finish_module(kernel->mir_ctx);
-  MIR_load_module(kernel->mir_ctx, kernel->module);
-
-  MIR_gen_init(kernel->mir_ctx);
-  kernel->gen_initialized = 1;
-  MIR_link(kernel->mir_ctx, MIR_set_gen_interface, NULL);
-  kernel->address =
-      MIR_gen(kernel->mir_ctx, kernel->function);
-  if (!kernel->address) {
-    if (error) *error = "MIR failed to generate text predicate kernel";
-    return false;
-  }
-
-  return true;
 }
 
 bool ts_cflow_text_length_map_bind(
@@ -329,12 +170,7 @@ bool ts_cflow_text_length_map_bind(
 
   kernel = (ts_cflow_text_kernel_t *)calloc(1u, sizeof(*kernel));
   if (!kernel) {
-    if (error) *error = "out of memory creating typed text MIR kernel";
-    return false;
-  }
-
-  if (!ts_cflow_text_length_kernel_compile(kernel, error)) {
-    ts_cflow_text_kernel_destroy(kernel);
+    if (error) *error = "out of memory creating typed text AST kernel";
     return false;
   }
 
@@ -464,11 +300,6 @@ bool ts_cflow_text_nonempty_filter_bind(
   kernel = (ts_cflow_text_kernel_t *)calloc(1u, sizeof(*kernel));
   if (!kernel) {
     if (error) *error = "out of memory creating typed text predicate";
-    return false;
-  }
-
-  if (!ts_cflow_text_nonempty_kernel_compile(kernel, error)) {
-    ts_cflow_text_kernel_destroy(kernel);
     return false;
   }
 

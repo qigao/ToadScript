@@ -86,7 +86,7 @@ toad_script_run(ctx, "x = 1 + 2;");
 
 ### 当前 Toad quick benchmark
 
-以下数据来自 `bench_script_mir --quick` 的 Release 构建，用于观察 Toad 自身 lowering 与 runtime helper 的实际效果。具体数值会随机器、编译器和脚本变化，结论应以本地 benchmark 为准。
+以下数据来自 `bench_script_ast --quick` 的 Release 构建，用于观察 Toad 自身 lowering 与 runtime helper 的实际效果。具体数值会随机器、编译器和脚本变化，结论应以本地 benchmark 为准。
 
 | 场景 | JIT warm 加速 | JIT exec-only 加速 | 说明 |
 |------|---------------|--------------------|------|
@@ -504,7 +504,7 @@ if (ret == -1 && toad_script_get_error_code(ctx) == TOAD_SCRIPT_ERROR_JIT) {
 
 **A**: 可能原因：
 1. 脚本太短，编译开销大于执行收益
-2. 热路径包含 JIT 不支持节点或 runtime helper 调用（检查 `test_script_mir`）
+2. 热路径包含 JIT 不支持节点或 runtime helper 调用（检查 `test_script_ast`）
 3. 首次执行包含编译时间（使用 `toad_script_compile()` 分离编译）
 
 **解决方案**：

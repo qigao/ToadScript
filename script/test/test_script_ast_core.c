@@ -8,32 +8,6 @@
 
 #define EPS 1e-9
 
-static int count_last_module_functions_containing(toad_script_ctx_t *ctx, const char *needle) {
-  int count = 0;
-  DLIST(MIR_module_t) *modules = NULL;
-  MIR_module_t last_mod = NULL;
-
-  if (!ctx || !ctx->mir_ctx || !needle)
-    return 0;
-
-  modules = MIR_get_module_list(ctx->mir_ctx);
-  if (!modules)
-    return 0;
-
-  last_mod = DLIST_TAIL(MIR_module_t, *modules);
-  if (!last_mod)
-    return 0;
-
-  for (MIR_item_t it = DLIST_HEAD(MIR_item_t, last_mod->items); it != NULL;
-       it = DLIST_NEXT(MIR_item_t, it)) {
-    if (it->item_type == MIR_func_item && strstr(it->u.func->name, needle)) {
-      count++;
-    }
-  }
-
-  return count;
-}
-
 static toad_value_t legacy_native_conflict(size_t arg_count,
                                              toad_value_t *args,
                                              toad_env_t *env,
@@ -57,106 +31,106 @@ static toad_script_status_t legacy_host_conflict(
 }
 
 
-spec("toad_script_mir_core") {
+spec("toad_script_ast_core") {
   describe("compile_mir") {
 
     it("should compile a simple assignment") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
-      check((toad_script_compile_mir(ctx, "x = 42;")) == (0));
+      check((toad_script_compile_ast(ctx, "x = 42;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile arithmetic expressions") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "a = 10; b = 20; c = a + b;")) == (0));
+      check((toad_script_compile_ast(ctx, "a = 10; b = 20; c = a + b;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile all binary operators") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(
+      check((toad_script_compile_ast(
                        ctx, "a = 10; b = 3; c = a + b; d = a - b; e = a * b; f = a / b;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile compound assignments") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 10; x += 5; x -= 2; x *= 3; x /= 2;")) == (0));
+      check((toad_script_compile_ast(ctx, "x = 10; x += 5; x -= 2; x *= 3; x /= 2;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile comparison operators") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(
+      check((toad_script_compile_ast(
                        ctx, "a = 10; b = 20; c = a < b; d = a > b; e = a == b; f = a != b;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile a while loop") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "i = 0; while (i < 10) { i += 1; }")) == (0));
+      check((toad_script_compile_ast(ctx, "i = 0; while (i < 10) { i += 1; }")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile a for loop") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
+      check((toad_script_compile_ast(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile an if statement") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 10; if (x > 5) { y = 1; }")) == (0));
+      check((toad_script_compile_ast(ctx, "x = 10; if (x > 5) { y = 1; }")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile if-else") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 3; if (x > 5) { y = 1; } else { y = 0; }")) == (0));
+      check((toad_script_compile_ast(ctx, "x = 3; if (x > 5) { y = 1; } else { y = 0; }")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile logical AND/OR") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "a = 1; b = 0; c = a && b; d = a || b;")) == (0));
+      check((toad_script_compile_ast(ctx, "a = 1; b = 0; c = a && b; d = a || b;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile unary NOT") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "a = 1; b = !a;")) == (0));
+      check((toad_script_compile_ast(ctx, "a = 1; b = !a;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile modulo") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "a = 10; b = 3; c = a % b;")) == (0));
+      check((toad_script_compile_ast(ctx, "a = 10; b = 3; c = a % b;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile power") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "a = 2; b = a ^ 10;")) == (0));
+      check((toad_script_compile_ast(ctx, "a = 2; b = a ^ 10;")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile do-while") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "i = 0; do { i += 1; } while (i < 10);")) == (0));
+      check((toad_script_compile_ast(ctx, "i = 0; do { i += 1; } while (i < 10);")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile break/continue") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "sum = 0; for (i = 0; i < 20; i += 1) { if (i == 15) { "
+      check((toad_script_compile_ast(ctx, "sum = 0; for (i = 0; i < 20; i += 1) { if (i == 15) { "
                                         "break; } if (i % 2 == 0) { continue; } sum += i; }")) == (0));
       toad_script_free(ctx);
     }
 
     it("should compile function calls") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = sin(3.14);")) == (0));
+      check((toad_script_compile_ast(ctx, "x = sin(3.14);")) == (0));
       toad_script_free(ctx);
     }
 
@@ -171,7 +145,7 @@ spec("toad_script_mir_core") {
         toad_script_ctx_t *interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
         toad_script_ctx_t *jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
         check_equal(toad_script_run(tree, script), 0);
-        check_equal(toad_script_run_mir_interp(interp, script), 0);
+        check_equal(toad_script_run_ast(interp, script), 0);
         check_equal(toad_script_run_jit(jit, script), 0);
         check_equal(toad_script_get_num(interp, "first"), toad_script_get_num(tree, "first"));
         check_equal(toad_script_get_num(interp, "second"), toad_script_get_num(tree, "second"));
@@ -208,8 +182,8 @@ spec("toad_script_mir_core") {
                           ctx, &descriptor, legacy_host_conflict, &host_calls, result),
                       TOAD_SCRIPT_STATUS_OK);
         }
-        check_equal(use_interp ? toad_script_compile_mir_interp(ctx, script)
-                               : toad_script_compile_mir(ctx, script),
+        check_equal(use_interp ? toad_script_compile_ast(ctx, script)
+                               : toad_script_compile_ast(ctx, script),
                     0);
         check_equal(ctx->active_host_modules, (size_t)0);
         descriptor.name = (toad_script_string_view_t){host_names[0], strlen(host_names[0])};
@@ -219,8 +193,8 @@ spec("toad_script_mir_core") {
         check_equal(toad_script_context_register_host_function(
                         ctx, &descriptor, legacy_host_conflict, &host_calls, result),
                     TOAD_SCRIPT_STATUS_OK);
-        check_equal(use_interp ? toad_script_exec_mir_interp(ctx)
-                               : toad_script_exec_jit(ctx),
+        check_equal(use_interp ? toad_script_exec_ast(ctx)
+                               : toad_script_exec_ast(ctx),
                     0);
         check_equal(toad_script_get_num(ctx, "native_result"), 7.0);
         check_equal(toad_script_get_num(ctx, "builtin_result"), 4.0);
@@ -233,12 +207,12 @@ spec("toad_script_mir_core") {
     }
 
     it("should return -1 on NULL ctx") {
-      check((toad_script_compile_mir(NULL, "x = 1;")) == (-1));
+      check((toad_script_compile_ast(NULL, "x = 1;")) == (-1));
     }
 
     it("should return -1 on NULL script") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, NULL)) == (-1));
+      check((toad_script_compile_ast(ctx, NULL)) == (-1));
       check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_ARGUMENT));
       toad_script_free(ctx);
     }
@@ -260,9 +234,9 @@ spec("toad_script_mir_core") {
                         ctx, &descriptor, legacy_host_conflict, &host_calls, result),
                     TOAD_SCRIPT_STATUS_OK);
         check_equal(use_interp
-                        ? toad_script_compile_mir_interp(
+                        ? toad_script_compile_ast(
                               ctx, "legacy_host_only_result=legacy_host_only(5);")
-                        : toad_script_compile_mir(
+                        : toad_script_compile_ast(
                               ctx, "legacy_host_only_result=legacy_host_only(5);"),
                     0);
         check_equal(ctx->active_host_modules, (size_t)0);
@@ -275,8 +249,8 @@ spec("toad_script_mir_core") {
         check_equal(toad_script_context_register_host_function(
                         ctx, &descriptor, legacy_host_conflict, &host_calls, result),
                     TOAD_SCRIPT_STATUS_OK);
-        check_equal(use_interp ? toad_script_exec_mir_interp(ctx)
-                               : toad_script_exec_jit(ctx),
+        check_equal(use_interp ? toad_script_exec_ast(ctx)
+                               : toad_script_exec_ast(ctx),
                     -1);
         check_equal(host_calls, (size_t)0);
 
@@ -287,7 +261,7 @@ spec("toad_script_mir_core") {
 
     it("should return -1 on invalid syntax") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "??? +++")) == (-1));
+      check((toad_script_compile_ast(ctx, "??? +++")) == (-1));
       check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_PARSE));
       check_not_null(strstr(toad_script_get_error(ctx), "line 1"));
       toad_script_free(ctx);
@@ -303,8 +277,8 @@ spec("toad_script_mir_core") {
         len += (size_t)snprintf(script + len, sizeof(script) - len, "v%d = %d;", i, i);
       }
 
-      check((toad_script_compile_mir(ctx, script)) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, script)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check_null(strstr(toad_script_get_error(ctx), "variable limit exceeded"));
       check(fabs((double)(toad_script_get_num(ctx, "v0")) - (double)(0.0)) <= (double)(EPS));
       check(fabs((double)(toad_script_get_num(ctx, "v64")) - (double)(64.0)) <= (double)(EPS));
@@ -379,25 +353,25 @@ spec("toad_script_mir_core") {
 
     it("should execute a pre-compiled module") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 42;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 42;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       toad_script_free(ctx);
     }
 
     it("should execute repeatedly without crash") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
+      check((toad_script_compile_ast(ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
       for (int n = 0; n < 100; n++) {
-        check((toad_script_exec_jit(ctx)) == (0));
+        check((toad_script_exec_ast(ctx)) == (0));
       }
       toad_script_free(ctx);
     }
 
-    it("should return -1 on NULL ctx") { check((toad_script_exec_jit(NULL)) == (-1)); }
+    it("should return -1 on NULL ctx") { check((toad_script_exec_ast(NULL)) == (-1)); }
 
     it("should return -1 when no module compiled") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_exec_jit(ctx)) == (-1));
+      check((toad_script_exec_ast(ctx)) == (-1));
       check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_STATE));
       toad_script_free(ctx);
     }
@@ -408,8 +382,8 @@ spec("toad_script_mir_core") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
-      check((toad_script_compile_mir_interp(ctx, "x = 41; x += 1;")) == (0));
-      check((toad_script_exec_mir_interp(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 41; x += 1;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "x")) - (double)(42.0)) <= (double)(EPS));
 
       toad_script_free(ctx);
@@ -419,7 +393,7 @@ spec("toad_script_mir_core") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
-      check((toad_script_run_mir_interp(
+      check((toad_script_run_ast(
                        ctx, "sum = 0; for (i = 0; i < 100; i += 1) { sum += i; }")) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "sum")) - (double)(4950.0)) <= (double)(EPS));
 
@@ -438,7 +412,7 @@ spec("toad_script_mir_core") {
       check_not_null(ctx_run);
       check_not_null(ctx_mir);
       check((toad_script_run(ctx_run, script)) == (0));
-      check((toad_script_run_mir_interp(ctx_mir, script)) == (0));
+      check((toad_script_run_ast(ctx_mir, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx_mir, "sum")) - (double)(toad_script_get_num(ctx_run, "sum"))) <= (double)(EPS));
 
       toad_script_free(ctx_run);
@@ -449,7 +423,7 @@ spec("toad_script_mir_core") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
-      check((toad_script_exec_mir_interp(ctx)) == (-1));
+      check((toad_script_exec_ast(ctx)) == (-1));
 
       toad_script_free(ctx);
     }
@@ -459,19 +433,19 @@ spec("toad_script_mir_core") {
 
     it("should compile once and exec many times") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 1; x += 1;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 1; x += 1;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       toad_script_free(ctx);
     }
 
     it("should handle recompilation") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
-      check((toad_script_compile_mir(ctx, "x = 1;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
-      check((toad_script_compile_mir(ctx, "y = 2;")) == (0));
-      check((toad_script_exec_jit(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "x = 1;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
+      check((toad_script_compile_ast(ctx, "y = 2;")) == (0));
+      check((toad_script_exec_ast(ctx)) == (0));
       toad_script_free(ctx);
     }
 
@@ -480,8 +454,8 @@ spec("toad_script_mir_core") {
       toad_script_ctx_t *ctx2 = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script = "a = 5; b = 10; c = a + b;";
       check((toad_script_run_jit(ctx1, script)) == (0));
-      check((toad_script_compile_mir(ctx2, script)) == (0));
-      check((toad_script_exec_jit(ctx2)) == (0));
+      check((toad_script_compile_ast(ctx2, script)) == (0));
+      check((toad_script_exec_ast(ctx2)) == (0));
       toad_script_free(ctx1);
       toad_script_free(ctx2);
     }

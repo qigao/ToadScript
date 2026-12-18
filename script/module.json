@@ -1,12 +1,15 @@
 {
-  "include": ["app/module.json", "test/module.json"],
+  "include": [
+    "app/module.json",
+    "test/module.json"
+  ],
   "targets": {
     "toad_script": {
       "kind": "shared",
       "sources": {
         "files": [
           "src/graph/cflow_lower.c",
-          "src/graph/cflow_mir_kernel.c",
+          "src/graph/cflow_ast_kernel.c",
           "src/graph/cflow_runtime.c",
           "src/graph/cflow_text.c",
           "src/graph/cflow_text_kernel.c",
@@ -17,7 +20,6 @@
           "src/host/registry.c",
           "src/host/plugin.c",
           "src/host/result.c",
-          "src/mir_mod.c",
           "src/script.c",
           "src/closure_analysis.c",
           "src/registry.c",
@@ -26,36 +28,34 @@
           "src/worker_pool.c",
           "src/worker_mod.c",
           "src/timer.c",
-          "src/mir.c",
-          "src/mir/api.c",
-          "src/mir/cache.c",
-          "src/mir/compiler.c",
-          "src/mir/constant.c",
-          "src/mir/data.c",
-          "src/mir/functions.c",
-          "src/mir/oop.c",
-          "src/mir/runtime.c",
-          "src/mir/value_emit.c",
-          "src/mir/value_runtime.c"
+          "src/ast_exec.c",
+          "src/aot.c",
+          "src/aot_emit_c.c"
         ]
       },
       "private": {
         "deps": [
           "toad_engine",
-          "mir_jit",
           "cmeta_cstl",
           "cmeta_cmeta",
           "cmeta_cflow",
           "toad_script_plugin_loader"
         ],
-        "includeDirs": ["src/host", "src/mir"],
+        "includeDirs": [
+          "src/host"
+        ],
         "defines": {
           "TOAD_SCRIPT_BUILD_SHARED": null
         }
       },
       "public": {
-        "deps": ["salts", "cmeta_plugin"],
-        "includeDirs": ["include"],
+        "deps": [
+          "salts",
+          "cmeta_plugin"
+        ],
+        "includeDirs": [
+          "include"
+        ],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -66,7 +66,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         },
         {
@@ -74,13 +76,18 @@
             "os": "macos"
           },
           "sources": {
-            "files": ["$builddir/script/toad_exports_revision.c"]
+            "files": [
+              "$builddir/script/toad_exports_revision.c"
+            ]
           },
           "preTasks": [
             {
               "name": "toad_exports",
               "tool": "python",
-              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/slates/scripts/generate_exports.py"],
+              "inputs": [
+                "$moduledir/exports/public-symbols.txt",
+                "$root/slates/scripts/generate_exports.py"
+              ],
               "outputs": [
                 "$builddir/script/toad-exported-symbols.txt",
                 "$builddir/script/toad_exports_revision.c"
@@ -99,7 +106,9 @@
             }
           ],
           "private": {
-            "linkFlags": ["-Wl,-exported_symbols_list,script/toad-exported-symbols.txt"]
+            "linkFlags": [
+              "-Wl,-exported_symbols_list,script/toad-exported-symbols.txt"
+            ]
           }
         },
         {
@@ -115,17 +124,28 @@
         },
         {
           "when": {
-            "os": ["linux", "android"]
+            "os": [
+              "linux",
+              "android"
+            ]
           },
           "sources": {
-            "files": ["$builddir/script/toad_exports_revision.c"]
+            "files": [
+              "$builddir/script/toad_exports_revision.c"
+            ]
           },
           "preTasks": [
             {
               "name": "toad_exports",
               "tool": "python",
-              "inputs": ["$moduledir/exports/public-symbols.txt", "$root/slates/scripts/generate_exports.py"],
-              "outputs": ["$builddir/script/toad-version-script.map", "$builddir/script/toad_exports_revision.c"],
+              "inputs": [
+                "$moduledir/exports/public-symbols.txt",
+                "$root/slates/scripts/generate_exports.py"
+              ],
+              "outputs": [
+                "$builddir/script/toad-version-script.map",
+                "$builddir/script/toad_exports_revision.c"
+              ],
               "args": [
                 "$root/slates/scripts/generate_exports.py",
                 "--symbols",
@@ -140,7 +160,9 @@
             }
           ],
           "private": {
-            "linkFlags": ["-Wl,--version-script=script/toad-version-script.map"]
+            "linkFlags": [
+              "-Wl,--version-script=script/toad-version-script.map"
+            ]
           }
         }
       ]
@@ -151,7 +173,7 @@
       "sources": {
         "files": [
           "src/graph/cflow_lower.c",
-          "src/graph/cflow_mir_kernel.c",
+          "src/graph/cflow_ast_kernel.c",
           "src/graph/cflow_runtime.c",
           "src/graph/cflow_text.c",
           "src/graph/cflow_text_kernel.c",
@@ -162,7 +184,6 @@
           "src/host/registry.c",
           "src/host/plugin.c",
           "src/host/result.c",
-          "src/mir_mod.c",
           "src/script.c",
           "src/closure_analysis.c",
           "src/registry.c",
@@ -171,33 +192,33 @@
           "src/worker_pool.c",
           "src/worker_mod.c",
           "src/timer.c",
-          "src/mir.c",
-          "src/mir/api.c",
-          "src/mir/cache.c",
-          "src/mir/compiler.c",
-          "src/mir/constant.c",
-          "src/mir/data.c",
-          "src/mir/functions.c",
-          "src/mir/oop.c",
-          "src/mir/runtime.c",
-          "src/mir/value_emit.c",
-          "src/mir/value_runtime.c"
+          "src/ast_exec.c",
+          "src/aot.c",
+          "src/aot_emit_c.c"
         ]
       },
       "private": {
         "deps": [
           "toad_engine",
-          "mir_jit",
           "cmeta_cstl",
           "cmeta_cmeta",
           "cmeta_cflow",
           "toad_script_plugin_loader"
         ],
-        "includeDirs": ["src/graph", "src/host", "src/mir"]
+        "includeDirs": [
+          "src/graph",
+          "src/host"
+        ]
       },
       "public": {
-        "deps": ["salts", "data_bind", "cmeta_plugin"],
-        "includeDirs": ["include"]
+        "deps": [
+          "salts",
+          "data_bind",
+          "cmeta_plugin"
+        ],
+        "includeDirs": [
+          "include"
+        ]
       },
       "variants": [
         {
@@ -205,15 +226,25 @@
             "driver": "msvc"
           },
           "private": {
-            "flags": ["/W4"]
+            "flags": [
+              "/W4"
+            ]
           }
         },
         {
           "when": {
-            "driver": ["llvm-mingw", "gcc", "clang"]
+            "driver": [
+              "llvm-mingw",
+              "gcc",
+              "clang"
+            ]
           },
           "private": {
-            "flags": ["-Wall", "-Wextra", "-Wpedantic"]
+            "flags": [
+              "-Wall",
+              "-Wextra",
+              "-Wpedantic"
+            ]
           }
         }
       ]
@@ -221,15 +252,29 @@
     "toad_script_plugin_loader": {
       "kind": "static",
       "sources": {
-        "files": ["src/host/plugin_loader.c", "src/host/plugin_function.c", "src/host/plugin_databind.c"]
+        "files": [
+          "src/host/plugin_loader.c",
+          "src/host/plugin_function.c",
+          "src/host/plugin_databind.c"
+        ]
       },
       "public": {
-        "deps": ["cmeta_plugin"],
-        "includeDirs": ["include"]
+        "deps": [
+          "cmeta_plugin"
+        ],
+        "includeDirs": [
+          "include"
+        ]
       },
       "private": {
-        "deps": ["toad_engine", "data_bind", "cserde"],
-        "includeDirs": ["../engine/include"],
+        "deps": [
+          "toad_engine",
+          "data_bind",
+          "cserde"
+        ],
+        "includeDirs": [
+          "../engine/include"
+        ],
         "defines": {
           "TOAD_EXECUTABLE_PLUGIN_DIR": "\"../plugins\""
         }

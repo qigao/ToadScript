@@ -7,7 +7,6 @@
 #include "core/tstr.h"
 #include <cstl.h>
 
-typedef struct ts_mir_artifact_s ts_mir_artifact_t;
 enum { TS_HOST_REGISTRY_CAPACITY = 256 };
 #ifndef TS_HOST_CALL_BUDGET_T_DEFINED
 #define TS_HOST_CALL_BUDGET_T_DEFINED
@@ -33,7 +32,6 @@ struct toad_script_module_s {
   tstr module_name;
   toad_node_t *ast;
   ts_host_export_table_t exports;
-  ts_mir_artifact_t *artifact;
   size_t parse_count;
   size_t lower_count;
   size_t ref_count;
@@ -261,6 +259,9 @@ toad_script_status_t ts_host_module_execute_numeric(toad_script_module_t *module
 toad_script_status_t ts_host_module_execute_numeric_with_runtime(
     toad_script_module_t *module, toad_script_ctx_t *runtime_ctx, size_t export_index,
     int use_jit, const double *args, size_t arg_count, double *out_result);
+int ts_host_module_call_export(toad_script_module_t *module, toad_script_ctx_t *runtime_ctx,
+                               size_t export_index, const toad_value_t *args,
+                               size_t arg_count, toad_value_t *out_value);
 toad_script_status_t ts_host_module_execute_initializer(toad_script_module_t *module,
                                                          int use_jit);
 toad_script_status_t

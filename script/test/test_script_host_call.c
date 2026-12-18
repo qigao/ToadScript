@@ -1,7 +1,6 @@
 #include "tinytest.h"
 
 #include "../src/host/internal.h"
-#include "../src/mir/internal.h"
 #include "../src/internal.h"
 #include "../src/host/api_internal.h"
 
@@ -374,15 +373,6 @@ spec("TurboScript generic Host export calls") {
   }
   it("releases literal results while preserving borrowed local results in the JIT") {
     run_owned_result_lifetimes(TOAD_SCRIPT_EXEC_JIT);
-  }
-  it("marks only type-stable number exports for native MIR calls") {
-    host_call_fixture_t fixture;
-    host_call_fixture_open(&fixture, TOAD_SCRIPT_EXEC_JIT);
-    check(ts_mir_artifact_export_is_native_numeric(fixture.module->artifact, 0));
-    check(!ts_mir_artifact_export_is_native_numeric(fixture.module->artifact, 1));
-    check(ts_mir_artifact_export_is_native_numeric(fixture.module->artifact, 2));
-    check(!ts_mir_artifact_export_is_native_numeric(fixture.module->artifact, 3));
-    host_call_fixture_close(&fixture);
   }
   it("uses the bounded call profile defaults") {
     toad_script_call_options_t options;

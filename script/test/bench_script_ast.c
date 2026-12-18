@@ -1,5 +1,5 @@
 /**
- * @file bench_script_mir.c
+ * @file bench_script_ast.c
  * @brief Performance benchmarks for Toad JIT vs Interpreter
  */
 
@@ -104,7 +104,7 @@ static double benchmark_exec_jit(toad_script_ctx_t *ctx, int iterations) {
   double start = get_time_ms();
   for (int i = 0; i < iterations; i++) {
     reset_runtime_limits(ctx);
-    if (toad_script_exec_jit(ctx) != 0) {
+    if (toad_script_exec_ast(ctx) != 0) {
       fprintf(stderr, "exec_jit failed: %s\n", error_or_empty(ctx));
       return -1.0;
     }
@@ -117,7 +117,7 @@ static double benchmark_compile_mir(toad_script_ctx_t *ctx, const char *script, 
   double start = get_time_ms();
   for (int i = 0; i < iterations; i++) {
     reset_runtime_limits(ctx);
-    if (toad_script_compile_mir(ctx, script) != 0) {
+    if (toad_script_compile_ast(ctx, script) != 0) {
       fprintf(stderr, "compile_mir failed: %s\n", error_or_empty(ctx));
       return -1.0;
     }
@@ -184,8 +184,8 @@ static void run_benchmark(const benchmark_t *bench) {
   }
 
   reset_runtime_limits(ctx_exec_jit);
-  if (toad_script_compile_mir(ctx_exec_jit, bench->script) != 0 ||
-      toad_script_exec_jit(ctx_exec_jit) != 0) {
+  if (toad_script_compile_ast(ctx_exec_jit, bench->script) != 0 ||
+      toad_script_exec_ast(ctx_exec_jit) != 0) {
     printf("  FAIL: compile_mir/exec_jit rejected script: %s\n", error_or_empty(ctx_exec_jit));
     toad_script_free(ctx_jit);
     toad_script_free(ctx_exec_jit);
@@ -206,7 +206,7 @@ static void run_benchmark(const benchmark_t *bench) {
     reset_runtime_limits(ctx_exec_jit);
     reset_runtime_limits(ctx_interp);
     if (toad_script_run_jit(ctx_jit, bench->script) != 0 ||
-        toad_script_exec_jit(ctx_exec_jit) != 0 ||
+        toad_script_exec_ast(ctx_exec_jit) != 0 ||
         toad_script_run(ctx_interp, bench->script) != 0) {
       printf("  FAIL: warmup failed\n");
       toad_script_free(ctx_jit);
@@ -478,8 +478,8 @@ int main(int argc, char **argv) {
 
   if (toad_script_run(ctx_interp, vec_script) != 0 ||
       toad_script_run_jit(ctx_jit, vec_script) != 0 ||
-      toad_script_compile_mir(ctx_exec_jit, vec_script) != 0 ||
-      toad_script_exec_jit(ctx_exec_jit) != 0) {
+      toad_script_compile_ast(ctx_exec_jit, vec_script) != 0 ||
+      toad_script_exec_ast(ctx_exec_jit) != 0) {
     printf("  FAIL: vector benchmark rejected script\n");
     free(vec_data);
     toad_script_free(ctx_jit);
@@ -505,7 +505,7 @@ int main(int argc, char **argv) {
     reset_runtime_limits(ctx_exec_jit);
     reset_runtime_limits(ctx_interp);
     toad_script_run_jit(ctx_jit, vec_script);
-    toad_script_exec_jit(ctx_exec_jit);
+    toad_script_exec_ast(ctx_exec_jit);
     toad_script_run(ctx_interp, vec_script);
   }
 

@@ -201,7 +201,7 @@ valgrind --leak-check=full ./your_program
 ### Q: JIT 比解释器慢？
 **A**: 可能原因：
 1. 脚本太短（编译开销 > 执行收益）
-2. 热路径包含 JIT 不支持节点或 helper 调用（检查 `test_script_mir`）
+2. 热路径包含 JIT 不支持节点或 helper 调用（检查 `test_script_ast`）
 3. 首次执行（包含编译时间）
 
 **解决方案**:
@@ -242,7 +242,7 @@ if (ret != 0 && toad_script_get_error_code(ctx) == TOAD_SCRIPT_ERROR_JIT) {
 ### 运行基准测试
 
 ```bash
-slate test --preset benchmarks --label benchmark --filter bench_script_mir
+slate test --preset benchmarks --label benchmark --filter bench_script_ast
 ```
 
 ### 性能回归检查

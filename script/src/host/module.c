@@ -1,6 +1,5 @@
 #include "internal.h"
 
-#include "../mir/internal.h"
 #include "../internal.h"
 #include <toad/engine.h>
 #include "core/vstr.h"
@@ -25,6 +24,7 @@ typedef struct ts_host_ast_usage_s {
   toad_script_ctx_t *ctx;
   toad_node_t *root;
   toad_node_t *policy_error;
+  toad_script_status_t failure_status;
   const char *functions[256];
   size_t function_count;
 } ts_host_ast_usage_t;
@@ -186,6 +186,20 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
          strcmp(node->data.function.name, "import_module") == 0) &&
         !ts_host_charge(&usage->imports, 1, options->max_imports))
       return 0;
+    if (usage->ctx && node->data.function.name) {
+      size_t slot = 0;
+      toad_script_string_view_t fn_name = {node->data.function.name,
+                                           strlen(node->data.function.name)};
+      const ts_host_function_entry_t *entry = NULL;
+      if (ts_host_registry_find_slot(usage->ctx, fn_name, &slot) == TOAD_SCRIPT_STATUS_OK &&
+          ts_host_registry_get_slot(usage->ctx, slot, &entry) == TOAD_SCRIPT_STATUS_OK && entry &&
+          (node->data.function.arg_count < entry->min_arity ||
+           node->data.function.arg_count > entry->max_arity)) {
+        usage->policy_error = node;
+        usage->failure_status = TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC;
+        return 0;
+      }
+    }
     for (size_t i = 0; i < node->data.function.arg_count; ++i)
       if (!ts_host_ast_usage(node->data.function.args[i], usage, options)) return 0;
     return 1;
@@ -501,11 +515,15 @@ static toad_script_status_t ts_host_module_compile_impl(
   usage.string_bytes = options->module_name.size;
   usage.ctx = ctx;
   usage.root = module->ast;
+  usage.failure_status = TOAD_SCRIPT_STATUS_OK;
   if (((options->flags & TOAD_SCRIPT_MODULE_EXPLICIT_CALLS) && !ts_host_closed_prepare(&usage, options)) ||
       !ts_host_ast_usage(module->ast, &usage, options)) {
     bad_node = usage.policy_error;
-    status = bad_node ? TOAD_SCRIPT_STATUS_VALIDATION_ERROR : TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
-    if (bad_node)
+    status = usage.failure_status != TOAD_SCRIPT_STATUS_OK
+                 ? usage.failure_status
+                 : (bad_node ? TOAD_SCRIPT_STATUS_VALIDATION_ERROR
+                             : TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED);
+    if (bad_node && status == TOAD_SCRIPT_STATUS_VALIDATION_ERROR)
       snprintf(ctx->error_msg, sizeof(ctx->error_msg), "Explicit-call module rejected ambient/dynamic callable access or rebinding");
     goto fail;
   }
@@ -530,16 +548,6 @@ static toad_script_status_t ts_host_module_compile_impl(
     goto fail;
   }
   module->lower_count++;
-  /* Host calls always attach a budget at execution time. Compile their
-   * function calls in budgeted mode so recursive MIR functions are routed
-   * through the runtime dispatcher and cannot bypass call/stack safe points. */
-  if (ts_mir_artifact_compile(ctx, module->ast, &module->exports, 1,
-                              &module->artifact) != 0) {
-    status = ctx->error_code == TOAD_SCRIPT_ERROR_OOM
-                 ? TOAD_SCRIPT_STATUS_OUT_OF_MEMORY
-                 : TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC;
-    goto fail;
-  }
   if (interrupt && interrupt(interrupt_data)) {
     status = TOAD_SCRIPT_STATUS_INTERRUPTED;
     goto fail;
@@ -559,7 +567,6 @@ fail:
   if (validation_env_ready) toad_env_free(&validation_env);
   if (registry_acquired) (void)ts_host_registry_release_module(ctx);
   if (module) {
-    ts_mir_artifact_destroy(module->artifact);
     if (module->ast) toad_free(module->ast);
     ts_host_export_table_destroy(&module->exports);
     tstr_freep(&module->source);
@@ -634,7 +641,6 @@ void ts_host_module_release(toad_script_module_t *module) {
   ctx = module->ctx;
   status = ts_host_registry_release_module(ctx);
   if (status != TOAD_SCRIPT_STATUS_OK) abort();
-  ts_mir_artifact_destroy(module->artifact);
   toad_free(module->ast);
   ts_host_export_table_destroy(&module->exports);
   tstr_freep(&module->source);
@@ -662,6 +668,138 @@ size_t ts_host_module_parse_count(const toad_script_module_t *module) { return m
 size_t ts_host_module_lower_count(const toad_script_module_t *module) { return module ? module->lower_count : 0; }
 const char *ts_host_module_source(const toad_script_module_t *module) { return module ? module->source : NULL; }
 const char *ts_host_module_name(const toad_script_module_t *module) { return module ? module->module_name : NULL; }
+
+static void ts_host_module_reset_runtime(toad_script_ctx_t *runtime_ctx) {
+  toad_env_t *env = &runtime_ctx->env;
+  env->aborted = 0;
+  env->flow = toad_FLOW_NORMAL;
+  env->curr_recursion = 0;
+  env->curr_nodes = 0;
+  env->curr_loop_iterations = 0;
+  env->last_line = 0;
+  env->last_column = 0;
+  env->error_line = 0;
+  env->error_column = 0;
+  env->error_msg[0] = '\0';
+  if (env->error_value.type != TOAD_VAL_NULL) {
+    toad_value_destroy(&env->error_value);
+    env->error_value.type = TOAD_VAL_NULL;
+  }
+  runtime_ctx->error_code = TOAD_SCRIPT_ERROR_NONE;
+  runtime_ctx->error_msg[0] = '\0';
+}
+
+/* Host callbacks stay bound to the frozen registry of the module's owner
+ * context. A distinct runtime environment receives the same adapters the
+ * engine would bind for an instance, once. */
+static toad_script_status_t ts_host_module_prepare_host_calls(toad_script_module_t *module,
+                                                              toad_script_ctx_t *runtime_ctx) {
+  toad_script_ctx_t *owner = module ? module->ctx : NULL;
+  size_t count;
+  if (!owner) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  count = vec_size(&owner->host_functions);
+  if (count == 0) return TOAD_SCRIPT_STATUS_OK;
+  for (size_t i = 0; i < count; ++i) {
+    const ts_host_function_entry_t *entry =
+        (const ts_host_function_entry_t *)vec_at_const(&owner->host_functions, i);
+    if (entry && toad_env_has_func(&runtime_ctx->env, entry->name))
+      return TOAD_SCRIPT_STATUS_OK;
+  }
+  return ts_host_registry_bind_runtime(owner, &runtime_ctx->env);
+}
+
+static toad_func_t *ts_host_module_find_export_function(toad_script_ctx_t *runtime_ctx,
+                                                        const char *name) {
+  if (!runtime_ctx || !name) return NULL;
+  for (toad_env_t *env = &runtime_ctx->env; env; env = env->parent) {
+    for (toad_func_t *f = env->funcs; f; f = f->next) {
+      if (f->is_script && f->name && strcmp(f->name, name) == 0 && f->data.script.body)
+        return f;
+    }
+  }
+  return NULL;
+}
+
+static int ts_host_module_invoke_export(toad_script_ctx_t *runtime_ctx, toad_func_t *func,
+                                        const toad_value_t *args, size_t arg_count,
+                                        toad_value_t *out_value) {
+  toad_value_t local_args[16];
+  toad_value_t result = {.type = TOAD_VAL_NULL};
+  if (!runtime_ctx || !func || !out_value || arg_count > 16 || (!args && arg_count)) return -1;
+  for (size_t i = 0; i < arg_count; ++i) local_args[i] = args[i];
+  result = toad_call_script_function(func, arg_count, arg_count ? local_args : NULL,
+                                     &runtime_ctx->env);
+  if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
+  *out_value = result;
+  return 0;
+}
+
+static toad_func_t *ts_host_module_resolve_export(toad_script_module_t *module,
+                                                  toad_script_ctx_t *runtime_ctx,
+                                                  size_t export_index, const char *name) {
+  toad_func_t *func = NULL;
+  if (runtime_ctx->host_export_functions && export_index < runtime_ctx->host_export_function_count)
+    func = runtime_ctx->host_export_functions[export_index];
+  if (!func) func = ts_host_module_find_export_function(runtime_ctx, name);
+  (void)module;
+  return func;
+}
+
+int ts_host_module_call_export(toad_script_module_t *module, toad_script_ctx_t *runtime_ctx,
+                               size_t export_index, const toad_value_t *args,
+                               size_t arg_count, toad_value_t *out_value) {
+  const ts_host_export_entry_t *entry;
+  toad_func_t *func;
+  if (out_value) {
+    memset(out_value, 0, sizeof(*out_value));
+    out_value->type = TOAD_VAL_NULL;
+  }
+  if (!module || !runtime_ctx || !out_value ||
+      export_index >= ts_host_module_export_count(module) || arg_count > 16 ||
+      (!args && arg_count))
+    return -1;
+  entry = ts_host_module_entry(module, export_index);
+  if (!entry || !entry->name || arg_count != entry->arity) return -1;
+  ts_host_module_reset_runtime(runtime_ctx);
+  if (ts_host_module_prepare_host_calls(module, runtime_ctx) != TOAD_SCRIPT_STATUS_OK) return -1;
+  func = ts_host_module_resolve_export(module, runtime_ctx, export_index, entry->name);
+  if (!func) return -1;
+  return ts_host_module_invoke_export(runtime_ctx, func, args, arg_count, out_value);
+}
+
+static int ts_host_module_eval_initializer(toad_script_module_t *module,
+                                           toad_script_ctx_t *runtime_ctx) {
+  toad_node_t *root = module ? module->ast : NULL;
+  if (!root) return -1;
+  if (root->type == TOAD_NODE_BLOCK) {
+    /* Hoist function definitions so top-level statements can call module
+     * functions defined later in the source, matching module prescan. */
+    for (size_t i = 0; i < root->data.block.count; ++i) {
+      toad_node_t *stmt = root->data.block.statements[i];
+      if (!stmt || stmt->type != TOAD_NODE_FUNCTION_DEFINITION) continue;
+      toad_value_t value = toad_eval(stmt, &runtime_ctx->env);
+      toad_value_destroy(&value);
+      if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
+    }
+    for (size_t i = 0; i < root->data.block.count; ++i) {
+      toad_node_t *stmt = root->data.block.statements[i];
+      if (!stmt || stmt->type == TOAD_NODE_FUNCTION_DEFINITION) continue;
+      if (stmt->type == TOAD_NODE_FUNCTION_CALL && stmt->data.function.name &&
+          strcmp(stmt->data.function.name, "export") == 0)
+        continue;
+      toad_value_t value = toad_eval(stmt, &runtime_ctx->env);
+      toad_value_destroy(&value);
+      if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
+    }
+    return 0;
+  }
+  {
+    toad_value_t value = toad_eval(root, &runtime_ctx->env);
+    toad_value_destroy(&value);
+  }
+  return runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW ? -1 : 0;
+}
+
 toad_script_status_t ts_host_module_execute_numeric(
     toad_script_module_t *module, size_t export_index, int use_jit,
     const double *args, size_t arg_count, double *out_result) {
@@ -674,17 +812,34 @@ toad_script_status_t ts_host_module_execute_numeric_with_runtime(
     toad_script_module_t *module, toad_script_ctx_t *runtime_ctx,
     size_t export_index, int use_jit, const double *args, size_t arg_count,
     double *out_result) {
+  const ts_host_export_entry_t *entry;
+  toad_func_t *func;
+  toad_value_t values[16];
+  toad_value_t result = {.type = TOAD_VAL_NULL};
+  (void)use_jit;
   if (!module || !runtime_ctx || (!args && arg_count) || !out_result)
     return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
   if (ts_host_check_owner_thread(module->ctx) != TOAD_SCRIPT_STATUS_OK)
     return TOAD_SCRIPT_STATUS_WRONG_THREAD;
-  const ts_host_export_entry_t *entry = ts_host_module_entry(module, export_index);
-  if (!entry || arg_count > 16 || arg_count != entry->arity)
+  entry = ts_host_module_entry(module, export_index);
+  if (!entry || !entry->name || arg_count > 16 || arg_count != entry->arity)
     return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
-  return ts_mir_artifact_execute_numeric(module->artifact, runtime_ctx, export_index,
-                                         use_jit, args, arg_count, out_result) == 0
-             ? TOAD_SCRIPT_STATUS_OK
-             : TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+  ts_host_module_reset_runtime(runtime_ctx);
+  if (ts_host_module_prepare_host_calls(module, runtime_ctx) != TOAD_SCRIPT_STATUS_OK)
+    return TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+  func = ts_host_module_resolve_export(module, runtime_ctx, export_index, entry->name);
+  if (!func) {
+    if (ts_host_module_eval_initializer(module, runtime_ctx) != 0)
+      return TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+    func = ts_host_module_resolve_export(module, runtime_ctx, export_index, entry->name);
+    if (!func) return TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+  }
+  for (size_t i = 0; i < arg_count; ++i) values[i] = toad_val_num(args[i]);
+  if (ts_host_module_invoke_export(runtime_ctx, func, values, arg_count, &result) != 0)
+    return TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+  *out_result = ts_ast_numeric_value(result);
+  toad_value_destroy(&result);
+  return TOAD_SCRIPT_STATUS_OK;
 }
 
 toad_script_status_t ts_host_module_execute_initializer(
@@ -696,11 +851,14 @@ toad_script_status_t ts_host_module_execute_initializer(
 toad_script_status_t ts_host_module_execute_initializer_with_runtime(
     toad_script_module_t *module, toad_script_ctx_t *runtime_ctx,
     int use_jit) {
+  (void)use_jit;
   if (!module || !runtime_ctx) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
   if (ts_host_check_owner_thread(module->ctx) != TOAD_SCRIPT_STATUS_OK)
     return TOAD_SCRIPT_STATUS_WRONG_THREAD;
-  return ts_mir_artifact_execute_initializer(module->artifact, runtime_ctx,
-                                             use_jit) == 0
+  ts_host_module_reset_runtime(runtime_ctx);
+  if (ts_host_module_prepare_host_calls(module, runtime_ctx) != TOAD_SCRIPT_STATUS_OK)
+    return TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+  return ts_host_module_eval_initializer(module, runtime_ctx) == 0
              ? TOAD_SCRIPT_STATUS_OK
              : TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
 }

@@ -20,13 +20,23 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "private": {
-        "includeDirs": ["$builddir/script/test/toad_databind_error_fixture.idl"],
-        "deps": ["toad_databind_error_fixture_codegen", "data_bind", "cmeta_cmeta", "cserde", "salts"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_error_fixture.idl"
+        ],
+        "deps": [
+          "toad_databind_error_fixture_codegen",
+          "data_bind",
+          "cmeta_cmeta",
+          "cserde",
+          "salts"
+        ]
       }
     },
     "Image.ImageProcessor": {
@@ -49,13 +59,23 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "private": {
-        "includeDirs": ["$builddir/script/test/toad_databind_service_fixture.idl"],
-        "deps": ["toad_databind_service_fixture_codegen", "data_bind", "cmeta_cmeta", "cserde", "salts"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_service_fixture.idl"
+        ],
+        "deps": [
+          "toad_databind_service_fixture_codegen",
+          "data_bind",
+          "cmeta_cmeta",
+          "cserde",
+          "salts"
+        ]
       }
     },
     "bench_script": {
@@ -63,13 +83,23 @@
       "testOnly": true,
       "when": {
         "native": true,
-        "config": ["benchmark", "benchmark-msvc"]
+        "config": [
+          "benchmark",
+          "benchmark-msvc"
+        ]
       },
       "sources": {
-        "files": ["bench_script.c"]
+        "files": [
+          "bench_script.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cstl",
+          "toad_engine"
+        ]
       },
       "variants": [
         {
@@ -77,13 +107,17 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "test": {
         "name": "bench_script",
-        "labels": ["benchmark"]
+        "labels": [
+          "benchmark"
+        ]
       }
     },
     "bench_script_cflow": {
@@ -91,14 +125,26 @@
       "testOnly": true,
       "when": {
         "native": true,
-        "config": ["benchmark", "benchmark-msvc"]
+        "config": [
+          "benchmark",
+          "benchmark-msvc"
+        ]
       },
       "sources": {
-        "files": ["bench_script_cflow.c"]
+        "files": [
+          "bench_script_cflow.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
-        "includeDirs": ["../src/graph", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "cmeta_cmeta",
+          "cmeta_cflow",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
       "variants": [
         {
@@ -106,27 +152,39 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "test": {
         "name": "bench_script_cflow",
-        "labels": ["benchmark"]
+        "labels": [
+          "benchmark"
+        ]
       }
     },
-    "bench_script_mir": {
+    "bench_script_ast": {
       "kind": "executable",
       "testOnly": true,
       "when": {
         "native": true,
-        "config": ["benchmark", "benchmark-msvc"]
+        "config": [
+          "benchmark",
+          "benchmark-msvc"
+        ]
       },
       "sources": {
-        "files": ["bench_script_mir.c"]
+        "files": [
+          "bench_script_ast.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "toad_engine", "mir_jit"]
+        "deps": [
+          "toad_script_lib",
+          "toad_engine"
+        ]
       },
       "variants": [
         {
@@ -134,13 +192,17 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "test": {
-        "name": "bench_script_mir",
-        "labels": ["benchmark"]
+        "name": "bench_script_ast",
+        "labels": [
+          "benchmark"
+        ]
       }
     },
     "loader_bad_abi": {
@@ -151,11 +213,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_ABI_VERSION": "999",
           "FIXTURE_PLUGIN_NAME": "\"loader_bad_abi\""
@@ -167,7 +235,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -180,11 +250,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_PLUGIN_NAME": "\"loader_cwd_only\""
         }
@@ -195,7 +271,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -208,11 +286,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "variants": [
         {
@@ -220,7 +304,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -233,11 +319,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_FUNCTION_ONLY": null,
           "FIXTURE_PLUGIN_NAME": "\"loader_function\""
@@ -249,7 +341,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -262,11 +356,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_INIT_FAILURE": null,
           "FIXTURE_PLUGIN_NAME": "\"loader_init_failure\""
@@ -278,7 +378,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -291,11 +393,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_PLUGIN_NAME": "\"loader_legacy\""
         }
@@ -306,7 +414,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -319,11 +429,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_missing_entry.c"]
+        "files": [
+          "plugin_loader_missing_entry.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "variants": [
         {
@@ -331,7 +447,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -344,11 +462,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "variants": [
         {
@@ -356,7 +480,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -369,11 +495,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_FUNCTION_ONLY": null,
           "FIXTURE_PLUGIN_NAME": "\"loader_unknown_result\"",
@@ -386,7 +518,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -399,11 +533,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_PLUGIN_NAME": "\"different_name\""
         }
@@ -414,7 +554,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -427,11 +569,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["host_plugin_scalars.c"]
+        "files": [
+          "host_plugin_scalars.c"
+        ]
       },
       "private": {
-        "deps": ["toad_plugin_abi"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "toad_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "variants": [
         {
@@ -439,7 +587,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -452,11 +602,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["host_plugin_unknown_result.c"]
+        "files": [
+          "host_plugin_unknown_result.c"
+        ]
       },
       "private": {
-        "deps": ["toad_plugin_abi"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "toad_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "variants": [
         {
@@ -464,7 +620,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -476,7 +634,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_basics.c"]
+        "files": [
+          "test_script_basics.c"
+        ]
       },
       "private": {
         "deps": [
@@ -485,18 +645,27 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net", "loader_fixture", "toad_loader_fixture", "loader_function"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net",
+        "loader_fixture",
+        "toad_loader_fixture",
+        "loader_function"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -511,11 +680,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_cflow_lower.c"]
+        "files": [
+          "test_script_cflow_lower.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "toad_engine"],
-        "includeDirs": ["../src/graph"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cmeta",
+          "cmeta_cflow",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
       "variants": [
         {
@@ -523,7 +702,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -531,18 +712,28 @@
         "name": "test_script_cflow_lower"
       }
     },
-    "test_script_cflow_mir_kernel": {
+    "test_script_cflow_ast_kernel": {
       "kind": "executable",
       "testOnly": true,
       "when": {
         "native": true
       },
       "sources": {
-        "files": ["test_script_cflow_mir_kernel.c"]
+        "files": [
+          "test_script_cflow_ast_kernel.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
-        "includeDirs": ["../src/graph", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cmeta",
+          "cmeta_cflow",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
       "variants": [
         {
@@ -550,12 +741,14 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "test": {
-        "name": "test_script_cflow_mir_kernel"
+        "name": "test_script_cflow_ast_kernel"
       }
     },
     "test_script_cflow_qualification": {
@@ -565,11 +758,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_cflow_qualification.c"]
+        "files": [
+          "test_script_cflow_qualification.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
-        "includeDirs": ["../src/graph", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cmeta",
+          "cmeta_cflow",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
       "variants": [
         {
@@ -577,7 +780,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -592,20 +797,34 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_cflow_runtime.c"]
+        "files": [
+          "test_script_cflow_runtime.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "cmeta_cflow", "mir_jit", "toad_engine"],
-        "includeDirs": ["../src/graph", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cmeta",
+          "cmeta_cflow",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
-      "runtimeDeps": ["loader_function"],
+      "runtimeDeps": [
+        "loader_function"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -620,11 +839,20 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_cmeta_bridge.c"]
+        "files": [
+          "test_script_cmeta_bridge.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cmeta", "toad_engine"],
-        "includeDirs": ["../src/graph"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cmeta",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../src/graph"
+        ]
       },
       "variants": [
         {
@@ -632,7 +860,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -647,7 +877,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_databind_plugin.c"]
+        "files": [
+          "test_script_databind_plugin.c"
+        ]
       },
       "private": {
         "deps": [
@@ -656,18 +888,26 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net", "Image.ImageProcessor", "ErrorPlugin.StorePlugin"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net",
+        "Image.ImageProcessor",
+        "ErrorPlugin.StorePlugin"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -682,11 +922,20 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_call.c"]
+        "files": [
+          "test_script_host_call.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -694,7 +943,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -709,10 +960,16 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_concurrency.cpp"]
+        "files": [
+          "test_script_host_concurrency.cpp"
+        ]
       },
       "private": {
-        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
+        "deps": [
+          "toad_script",
+          "tinytest",
+          "cmeta_plugin"
+        ],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -720,10 +977,15 @@
       "variants": [
         {
           "when": {
-            "os": ["linux", "android"]
+            "os": [
+              "linux",
+              "android"
+            ]
           },
           "private": {
-            "linkFlags": ["-pthread"]
+            "linkFlags": [
+              "-pthread"
+            ]
           }
         },
         {
@@ -731,7 +993,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -746,11 +1010,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_instance.c"]
+        "files": [
+          "test_script_host_instance.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cstl",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -758,7 +1032,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -773,11 +1049,20 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_limits.c"]
+        "files": [
+          "test_script_host_limits.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -785,7 +1070,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -800,11 +1087,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_module.c"]
+        "files": [
+          "test_script_host_module.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cstl",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -812,7 +1109,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -827,10 +1126,16 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_plugin.cpp"]
+        "files": [
+          "test_script_host_plugin.cpp"
+        ]
       },
       "private": {
-        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
+        "deps": [
+          "toad_script",
+          "tinytest",
+          "cmeta_plugin"
+        ],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -838,10 +1143,15 @@
       "variants": [
         {
           "when": {
-            "os": ["linux", "android"]
+            "os": [
+              "linux",
+              "android"
+            ]
           },
           "private": {
-            "linkFlags": ["-pthread"],
+            "linkFlags": [
+              "-pthread"
+            ],
             "defines": {
               "CALIBRATION_PATH": "\"$builddir/plugins/example_calibration.so\"",
               "INTERFACE_PATH": "\"$builddir/plugins/loader_fixture.so\"",
@@ -884,7 +1194,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -897,7 +1209,9 @@
       ],
       "test": {
         "name": "test_script_host_plugin",
-        "labels": ["plugins"]
+        "labels": [
+          "plugins"
+        ]
       }
     },
     "test_script_host_policy": {
@@ -907,10 +1221,16 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_policy.c"]
+        "files": [
+          "test_script_host_policy.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script", "tinytest", "cmeta_plugin"],
+        "deps": [
+          "toad_script",
+          "tinytest",
+          "cmeta_plugin"
+        ],
         "defines": {
           "TOAD_SCRIPT_USE_SHARED": null
         }
@@ -921,7 +1241,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -936,11 +1258,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_registry.c"]
+        "files": [
+          "test_script_host_registry.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cstl",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -948,7 +1280,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -963,11 +1297,21 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_result.c"]
+        "files": [
+          "test_script_host_result.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "cmeta_cstl",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -975,7 +1319,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -990,11 +1336,20 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_host_state.c"]
+        "files": [
+          "test_script_host_state.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "toad_engine", "fin_core", "mir_jit"],
-        "includeDirs": ["../src/host", "../src/mir"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "toad_engine",
+          "fin_core"
+        ],
+        "includeDirs": [
+          "../src/host"
+        ]
       },
       "variants": [
         {
@@ -1002,7 +1357,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1017,7 +1374,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_io.c"]
+        "files": [
+          "test_script_io.c"
+        ]
       },
       "private": {
         "deps": [
@@ -1026,50 +1385,29 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
       "test": {
         "name": "test_script_io"
-      }
-    },
-    "test_script_mir_managed_slot_state": {
-      "kind": "executable",
-      "testOnly": true,
-      "when": {
-        "native": true
-      },
-      "sources": {
-        "files": ["test_mir_managed_slot_state.c"]
-      },
-      "private": {
-        "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"],
-        "includeDirs": ["../src/mir"]
-      },
-      "variants": [
-        {
-          "when": {
-            "os": "android"
-          },
-          "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
-          }
-        }
-      ],
-      "test": {
-        "name": "test_script_mir_managed_slot_state"
       }
     },
     "test_script_quant": {
@@ -1079,7 +1417,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_quant.c"]
+        "files": [
+          "test_script_quant.c"
+        ]
       },
       "private": {
         "deps": [
@@ -1088,18 +1428,24 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1114,7 +1460,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_scientific.c"]
+        "files": [
+          "test_script_scientific.c"
+        ]
       },
       "private": {
         "deps": [
@@ -1123,18 +1471,24 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1149,7 +1503,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_task.c"]
+        "files": [
+          "test_script_task.c"
+        ]
       },
       "private": {
         "deps": [
@@ -1158,18 +1514,24 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1184,10 +1546,17 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_worker_pool.c"]
+        "files": [
+          "test_script_worker_pool.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_lib", "tinytest", "salts", "toad_engine", "mir_jit"]
+        "deps": [
+          "toad_script_lib",
+          "tinytest",
+          "salts",
+          "toad_engine"
+        ]
       },
       "test": {
         "name": "test_script_worker_pool"
@@ -1200,7 +1569,9 @@
         "native": true
       },
       "sources": {
-        "files": ["test_script_timer.c"]
+        "files": [
+          "test_script_timer.c"
+        ]
       },
       "private": {
         "deps": [
@@ -1209,18 +1580,24 @@
           "cmeta_cstl",
           "salts",
           "toad_engine",
-          "fin_core",
-          "mir_jit"
+          "fin_core"
         ]
       },
-      "runtimeDeps": ["fin", "ta", "ts", "net"],
+      "runtimeDeps": [
+        "fin",
+        "ta",
+        "ts",
+        "net"
+      ],
       "variants": [
         {
           "when": {
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1235,11 +1612,19 @@
         "native": true
       },
       "sources": {
-        "files": ["test_ts_plugin_loader.c"]
+        "files": [
+          "test_ts_plugin_loader.c"
+        ]
       },
       "private": {
-        "deps": ["toad_script_plugin_loader", "tinytest", "toad_engine"],
-        "includeDirs": ["../../engine/include"]
+        "deps": [
+          "toad_script_plugin_loader",
+          "tinytest",
+          "toad_engine"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ]
       },
       "runtimeDeps": [
         "loader_fixture",
@@ -1260,7 +1645,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ],
@@ -1292,7 +1679,9 @@
         "native": true
       },
       "public": {
-        "includeDirs": ["$builddir/script/test/toad_databind_error_fixture.idl"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_error_fixture.idl"
+        ]
       },
       "variants": [
         {
@@ -1338,7 +1727,11 @@
         },
         {
           "when": {
-            "driver": ["llvm-mingw", "clang", "gcc"]
+            "driver": [
+              "llvm-mingw",
+              "clang",
+              "gcc"
+            ]
           },
           "preTasks": [
             {
@@ -1392,8 +1785,13 @@
         ]
       },
       "private": {
-        "includeDirs": ["$builddir/script/test/toad_databind_error_fixture.idl"],
-        "deps": ["toad_databind_error_fixture_codegen", "data_bind"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_error_fixture.idl"
+        ],
+        "deps": [
+          "toad_databind_error_fixture_codegen",
+          "data_bind"
+        ]
       }
     },
     "toad_databind_service_fixture_codegen": {
@@ -1403,7 +1801,9 @@
         "native": true
       },
       "public": {
-        "includeDirs": ["$builddir/script/test/toad_databind_service_fixture.idl"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_service_fixture.idl"
+        ]
       },
       "variants": [
         {
@@ -1449,7 +1849,11 @@
         },
         {
           "when": {
-            "driver": ["llvm-mingw", "clang", "gcc"]
+            "driver": [
+              "llvm-mingw",
+              "clang",
+              "gcc"
+            ]
           },
           "preTasks": [
             {
@@ -1503,8 +1907,13 @@
         ]
       },
       "private": {
-        "includeDirs": ["$builddir/script/test/toad_databind_service_fixture.idl"],
-        "deps": ["toad_databind_service_fixture_codegen", "data_bind"]
+        "includeDirs": [
+          "$builddir/script/test/toad_databind_service_fixture.idl"
+        ],
+        "deps": [
+          "toad_databind_service_fixture_codegen",
+          "data_bind"
+        ]
       }
     },
     "toad_loader_fixture": {
@@ -1515,11 +1924,17 @@
       },
       "outputPrefix": "",
       "sources": {
-        "files": ["plugin_loader_fixture.c"]
+        "files": [
+          "plugin_loader_fixture.c"
+        ]
       },
       "private": {
-        "deps": ["cmeta_plugin_abi"],
-        "includeDirs": ["../../engine/include"],
+        "deps": [
+          "cmeta_plugin_abi"
+        ],
+        "includeDirs": [
+          "../../engine/include"
+        ],
         "defines": {
           "FIXTURE_PLUGIN_NAME": "\"different_name\""
         }
@@ -1530,7 +1945,9 @@
             "os": "android"
           },
           "private": {
-            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+            "linkFlags": [
+              "-Wl,-z,max-page-size=16384"
+            ]
           }
         }
       ]
@@ -1538,7 +1955,9 @@
   },
   "forEach": [
     {
-      "files": ["test_script_mir*.c"],
+      "files": [
+        "test_script_ast*.c"
+      ],
       "target": {
         "kind": "executable",
         "testOnly": true,
@@ -1546,7 +1965,12 @@
           "native": true
         },
         "private": {
-          "deps": ["toad_script_lib", "tinytest", "cmeta_cstl", "toad_engine", "mir_jit"]
+          "deps": [
+            "toad_script_lib",
+            "tinytest",
+            "cmeta_cstl",
+            "toad_engine"
+          ]
         },
         "variants": [
           {
@@ -1554,7 +1978,9 @@
               "os": "android"
             },
             "private": {
-              "linkFlags": ["-Wl,-z,max-page-size=16384"]
+              "linkFlags": [
+                "-Wl,-z,max-page-size=16384"
+              ]
             }
           }
         ],
