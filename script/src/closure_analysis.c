@@ -145,6 +145,7 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       ts_analyze_assignment(node, ctx);
       break;
 
+    case TOAD_NODE_GENERATOR_FUNCTION:
     case TOAD_NODE_FUNCTION_DEFINITION:
       ts_analyze_func_def(node, ctx);
       break;
@@ -158,7 +159,9 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       ts_analyze_node(node->data.binary.right, ctx, 0);
       break;
 
+    case TOAD_NODE_INVOKE:
     case TOAD_NODE_FUNCTION_CALL:
+        ts_analyze_node(node->data.function.callee, ctx, 0);
       for (size_t i = 0; i < node->data.function.arg_count; i++) {
         ts_analyze_node(node->data.function.args[i], ctx, 0);
       }
@@ -203,7 +206,9 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       }
       break;
 
+    case TOAD_NODE_INDEX_SET:
     case TOAD_NODE_INDEX:
+        ts_analyze_node(node->data.index_access.value, ctx, 0);
       ts_analyze_node(node->data.index_access.array, ctx, 0);
       ts_analyze_node(node->data.index_access.index, ctx, 0);
       break;
@@ -224,10 +229,16 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       ts_analyze_node(node->data.member_set.value, ctx, 0);
       break;
 
+    case TOAD_NODE_TYPE_ASSERTION:
+      ts_analyze_node(node->data.type_assertion.expression, ctx, 0);
+      break;
     case TOAD_NODE_SPREAD:
       ts_analyze_node(node->data.spread.child, ctx, 0);
       break;
 
+    case TOAD_NODE_YIELD:
+      ts_analyze_node(node->data.yield_expr.value, ctx, 0);
+      break;
     case TOAD_NODE_THROW:
       ts_analyze_node(node->data.throw_stmt.value, ctx, 0);
       break;
@@ -237,6 +248,7 @@ static void ts_analyze_node(toad_node_t *node, ts_analysis_ctx_t *ctx, int in_as
       if (node->data.try_catch.catch_var)
         ts_var_set_add(&ctx->defined, node->data.try_catch.catch_var);
       ts_analyze_node(node->data.try_catch.catch_body, ctx, 0);
+      ts_analyze_node(node->data.try_catch.finally_body, ctx, 0);
       break;
 
     case TOAD_NODE_MEMBER_CALL:

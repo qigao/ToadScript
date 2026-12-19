@@ -520,6 +520,24 @@ spec("Toad immutable Host modules") {
     destroy_fixture(ctx, result, NULL);
   }
 
+  it("charges an owned recursive shape once per copied path and stops at its back edge") {
+    toad_node_t *root = toad_parse("type Link={v:number,next?:Link};let n:Link={v:1};", 0);
+    check_not_null(root);
+    char error[256];
+    check_equal(toad_validate(root, NULL, error, sizeof(error)), 0);
+    toad_node_t value = {.type = TOAD_NODE_NULL, .annotation = root->data.block.statements[1]->annotation};
+    check_not_null(value.annotation);
+    toad_script_module_options_t options;
+    toad_script_module_options_init(&options);
+    /* One expression and two records, each with two fields. */
+    options.max_ast_nodes = 6;
+    check_equal(ts_host_module_test_ast_usage(&value, &options),
+                TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED);
+    options.max_ast_nodes = 7;
+    check_equal(ts_host_module_test_ast_usage(&value, &options), TOAD_SCRIPT_STATUS_OK);
+    toad_free(root);
+  }
+
   it("counts class generator yield and template nodes at exact boundaries") {
     toad_node_t text = {.type = TOAD_NODE_TEMPLATE_STRING};
     toad_node_t yielded = {.type = TOAD_NODE_YIELD};

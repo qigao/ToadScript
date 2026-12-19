@@ -32,7 +32,7 @@ cmeta_plugin_manifest
    v
 Toad binding cache
    |
-   +--> interpreter / JIT calls
+   +--> AST evaluation
    +--> CFlow admission for graphable Functions
 ```
 
@@ -43,7 +43,7 @@ Toad binding cache
 - **CMeta** owns native function/interface type, ABI, effects, properties,
   direction, and ownership semantics.
 - **Toad** owns `import()`, script namespaces, script-value conversion,
-  diagnostics, interpreter/JIT execution, and Host Module ABI.
+  diagnostics, native AST execution, and Host Module ABI.
 - **CFlow** may consume a pre-bound canonical Function when its reflected
   effects and type contract allow graph admission.
 
@@ -212,7 +212,7 @@ second generic module ABI would duplicate CMeta's publication and lease rules.
 The selected design reuses CMeta declarations for producers and the existing
 Host callback registry for script calls. Shared private scalar admission and
 conversion serve both loader paths; exact Host bindings reuse Engine's existing
-value-preserving native flag, so the numeric MIR call path cannot erase integer
+value-preserving native flag, so the numeric argument normalization cannot erase integer
 tags before admission. Ordinary Host callback coercion and legacy imports keep
 their previous behavior. Modules requiring resources or aggregate protocols
 continue through their existing interface/DataBind owner instead of claiming to

@@ -212,6 +212,16 @@ suite("Script Worker pool") {
     check_equal(ts_worker_submit(pool, &request, &handle),
                 TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
 
+    toad_node_t assertion = {.type = TOAD_NODE_TYPE_ASSERTION};
+    assertion.data.type_assertion.kind = TOAD_ASSERT_NON_NULL;
+    request.ast = &assertion;
+    check_equal(ts_worker_submit(pool, &request, &handle),
+                TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
+    assertion.data.type_assertion.expression = &(toad_node_t){.type = TOAD_NODE_NULL};
+    assertion.data.type_assertion.kind = TOAD_ASSERT_AS;
+    check_equal(ts_worker_submit(pool, &request, &handle),
+                TOAD_SCRIPT_STATUS_VALIDATION_ERROR);
+
     toad_node_t *bad_items[] = {NULL};
     toad_node_t bad_block = {.type = TOAD_NODE_BLOCK};
     bad_block.data.block.statements = bad_items;
@@ -616,6 +626,82 @@ suite("Script Worker pool") {
     check_equal(stats.compile_attempts, (uint64_t)9);
     check_equal(stats.cache_hits, (uint64_t)2);
     check_equal(stats.cache_evictions, (uint64_t)1);
+  }
+
+  it("retains checked Worker expressions and keys by assertion, readonly and indexed types") {
+    ts_worker_pool_config_t config = default_config;
+    config.workers = 1;
+    check_equal(ts_worker_pool_create(&config, &pool), TOAD_SCRIPT_STATUS_OK);
+    const char *pairs[][2] = {
+      {"function add(a,b){return (a!+b) as number;}\nexport(\"add\");",
+       "function add(a,b){return (a!+b) satisfies number;}\nexport(\"add\");"},
+      {"function add(a,b){let xs:readonly number[]=[a,b];return xs[0]+xs[1];}export(\"add\");",
+       "function add(a,b){let xs:number[]=[a,b];return xs[0]+xs[1];}export(\"add\");"},
+      {"function add(a,b){return (a+b) as [number,number][0];}export(\"add\");",
+       "function add(a,b){return (a+b) as [number,number][1];}export(\"add\");"}
+    };
+    const toad_script_value_view_t args[] = {number(40), number(2)};
+    ts_worker_request_t request = sum_request(args, TOAD_SCRIPT_EXEC_INTERPRETER);
+    request.source = (toad_script_string_view_t){0};
+    for (size_t pair=0; pair<sizeof(pairs)/sizeof(pairs[0]); ++pair) {
+      first_ast = toad_parse(pairs[pair][0],0);
+      second_ast = toad_parse(pairs[pair][1],0);
+      check_not_null(first_ast);
+      check_not_null(second_ast);
+      for (size_t i=0; i<3; ++i) {
+        request.ast = i == 1 ? second_ast : first_ast;
+        ts_worker_handle_t handle;
+        check_equal(ts_worker_submit(pool, &request, &handle), TOAD_SCRIPT_STATUS_OK);
+        check_equal(ts_worker_join(pool, handle, &result), TOAD_SCRIPT_STATUS_OK);
+        check_equal(result.status, TOAD_SCRIPT_STATUS_OK);
+        toad_script_value_view_t value;
+        check_equal(ts_worker_result_get_value(&result, &value),TOAD_SCRIPT_STATUS_OK);
+        check_equal(value.as.number,42.0);
+        ts_worker_result_dispose(&result);
+      }
+      ts_worker_cache_stats_t stats;
+      ts_worker_cache_stats(pool,&stats);
+      check_equal(stats.compile_attempts,(uint64_t)(2*(pair+1)));
+      check_equal(stats.cache_hits,(uint64_t)(pair+1));
+      toad_free(first_ast);
+      toad_free(second_ast);
+      first_ast=second_ast=NULL;
+    }
+  }
+
+  it("caches independently validated recursive annotations without hashing addresses") {
+    ts_worker_pool_config_t config = default_config;
+    config.workers = 1;
+    config.max_value_depth = 16;
+    check_equal(ts_worker_pool_create(&config, &pool), TOAD_SCRIPT_STATUS_OK);
+    const char *source = "type Link={v:number,next?:Link};"
+                         "function add(a,b){let n:Link={v:a,next:{v:b}};return n.v+n.next!.v;}"
+                         "export(\"add\");";
+    first_ast = toad_parse(source, 0);
+    second_ast = toad_parse(source, 0);
+    check_not_null(first_ast);
+    check_not_null(second_ast);
+    const toad_script_value_view_t args[] = {number(40), number(2)};
+    ts_worker_request_t request = sum_request(args, TOAD_SCRIPT_EXEC_INTERPRETER);
+    request.source = (toad_script_string_view_t){0};
+    for (int i = 0; i < 2; ++i) {
+      char error[256];
+      toad_node_t *tree = i ? second_ast : first_ast;
+      check_equal(toad_validate(tree, NULL, error, sizeof(error)), 0);
+      request.ast = tree;
+      ts_worker_handle_t handle;
+      check_equal(ts_worker_submit(pool, &request, &handle), TOAD_SCRIPT_STATUS_OK);
+      check_equal(ts_worker_join(pool, handle, &result), TOAD_SCRIPT_STATUS_OK);
+      check_equal(result.status, TOAD_SCRIPT_STATUS_OK);
+      toad_script_value_view_t value;
+      check_equal(ts_worker_result_get_value(&result, &value), TOAD_SCRIPT_STATUS_OK);
+      check_equal(value.as.number, 42.0);
+      ts_worker_result_dispose(&result);
+    }
+    ts_worker_cache_stats_t stats;
+    ts_worker_cache_stats(pool, &stats);
+    check_equal(stats.compile_attempts, (uint64_t)1);
+    check_equal(stats.cache_hits, (uint64_t)1);
   }
 
   it("distinguishes AST operators in the cache key") {

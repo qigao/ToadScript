@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 
 enum { TS_TIMER_MAX_CAPACITY = 65536, TS_TIMER_ERROR_SIZE = 256 };
 #define TS_TIMER_MAX_DELAY_MS ((uint64_t)UINT_MAX - 1U)
@@ -237,6 +238,10 @@ static void timer_run(coro_t *co, void *arg) {
 
     saved_aborted = c->env.aborted;
     saved_flow = c->env.flow;
+    toad_value_t saved_exception = c->env.error_value;
+    c->env.error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+    int saved_line = c->env.error_line, saved_column = c->env.error_column;
+    int last_line = c->env.last_line, last_column = c->env.last_column;
     saved_nodes = c->env.curr_nodes;
     saved_loops = c->env.curr_loop_iterations;
     saved_recursion = c->env.curr_recursion;
@@ -257,14 +262,17 @@ static void timer_run(coro_t *co, void *arg) {
       cp(err, sizeof(err), c->env.error_msg[0] ? c->env.error_msg : "timer callback failed");
     }
 
+    toad_value_destroy(&c->env.error_value);
+    c->env.error_value = saved_exception;
+    c->env.error_line = saved_line;
+    c->env.error_column = saved_column;
+    c->env.last_line = last_line;
+    c->env.last_column = last_column;
     toad_env_sweep_closures(&c->env);
 
     if (!callback_failed) {
-      size_t env_bytes = toad_env_retained_bytes(&c->env);
-      size_t closure_bytes = toad_env_closure_chain_bytes(&c->env);
-      if (env_bytes == SIZE_MAX || closure_bytes == SIZE_MAX ||
-          closure_bytes > SIZE_MAX - env_bytes ||
-          env_bytes + closure_bytes > c->memory_policy.max_context_bytes) {
+      size_t env_bytes = toad_context_retained_bytes(&c->env);
+      if (env_bytes == SIZE_MAX || env_bytes > c->memory_policy.max_context_bytes) {
         c->memory_exhausted = 1;
         callback_failed = 1;
         cp(err, sizeof(err), "memory policy: context quota exceeded");

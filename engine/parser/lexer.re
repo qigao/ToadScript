@@ -37,7 +37,15 @@ static int parse_integer(const char *start, const char *end, int64_t *out_value)
     errno = 0;
     char *parse_end = NULL;
     long long val = strtoll(buf, &parse_end, 10);
-    if (errno == ERANGE || parse_end != buf + len) return 0;
+    if (parse_end != buf + len) return 0;
+    if (errno == ERANGE) {
+        static const char min_magnitude[] = "9223372036854775808";
+        if (len != sizeof(min_magnitude) - 1 || memcmp(buf, min_magnitude, len) != 0) return 0;
+        /* An unsigned digit token cannot have a negative value. The parser
+         * accepts this marker only as the operand of a prefix minus. */
+        *out_value = INT64_MIN;
+        return 1;
+    }
     *out_value = (int64_t)val;
     return 1;
 }
@@ -61,6 +69,11 @@ static int regex_can_start_after(int token_type) {
         case toad_TOKEN_ASSIGN_SUB:
         case toad_TOKEN_ASSIGN_MUL:
         case toad_TOKEN_ASSIGN_DIV:
+        case toad_TOKEN_ASSIGN_MOD:
+        case toad_TOKEN_ASSIGN_POWER:
+        case toad_TOKEN_ASSIGN_NULLISH:
+        case toad_TOKEN_ASSIGN_AND:
+        case toad_TOKEN_ASSIGN_OR:
         case toad_TOKEN_LPAREN:
         case toad_TOKEN_LBRACKET:
         case toad_TOKEN_LBRACE:
@@ -83,6 +96,8 @@ static int regex_can_start_after(int token_type) {
         case toad_TOKEN_DIVIDE:
         case toad_TOKEN_MOD:
         case toad_TOKEN_POWER:
+        case toad_TOKEN_STRICT_EQ:
+        case toad_TOKEN_STRICT_NE:
         case toad_TOKEN_EQ:
         case toad_TOKEN_NE:
         case toad_TOKEN_LT:
@@ -139,7 +154,12 @@ static int scan_regex_literal(const char *start, const char *limit, const char *
 }
 
 static void lexer_note_token(toad_lexer_t *lexer, int token_type) {
+    /* A same-line postfix ! still ends an expression. Keep division distinct
+     * from a regex operand following a prefix !, including after a newline. */
+    if (token_type == toad_TOKEN_NOT && lexer->last_token_line == lexer->line &&
+        !regex_can_start_after(lexer->last_token)) return;
     lexer->last_token = token_type;
+    lexer->last_token_line = lexer->line;
 }
 
 int toad_lexer_next(toad_lexer_t *lexer, toad_token_t *token) {
@@ -210,7 +230,7 @@ lex_start:
             RET(toad_TOKEN_DIVIDE);
         }
         "%" { RET(toad_TOKEN_MOD); }
-        "^" { RET(toad_TOKEN_POWER); }
+        "^" | "**" { RET(toad_TOKEN_POWER); }
         "..." { RET(toad_TOKEN_SPREAD); }
         ".." { RET(toad_TOKEN_DOTDOT); }
         "."  { RET(toad_TOKEN_DOT); }
@@ -219,6 +239,11 @@ lex_start:
         "?"  { RET(toad_TOKEN_QUESTION); }
 
         // Comparison
+        "===" { RET(toad_TOKEN_STRICT_EQ); }
+        "!==" { RET(toad_TOKEN_STRICT_NE); }
+        "++"  { RET(toad_TOKEN_INCREMENT); }
+        "--"  { RET(toad_TOKEN_DECREMENT); }
+        "undefined" { RET(toad_TOKEN_NULL); }
         "==" { RET(toad_TOKEN_EQ); }
         "=>" { RET(toad_TOKEN_ARROW); }
         "="  { RET(toad_TOKEN_EQUAL); }
@@ -232,6 +257,7 @@ lex_start:
         }
         "<"  { RET(toad_TOKEN_LT); }
         "<=" { RET(toad_TOKEN_LE); }
+        ">" / "=>" { RET(toad_TOKEN_GT); }
         ">"  { RET(toad_TOKEN_GT); }
         ">=" { RET(toad_TOKEN_GE); }
 
@@ -241,12 +267,19 @@ lex_start:
         "-=" { RET(toad_TOKEN_ASSIGN_SUB); }
         "*=" { RET(toad_TOKEN_ASSIGN_MUL); }
         "/=" { RET(toad_TOKEN_ASSIGN_DIV); }
+        "%=" { RET(toad_TOKEN_ASSIGN_MOD); }
+        "**=" | "^=" { RET(toad_TOKEN_ASSIGN_POWER); }
+        "??=" { RET(toad_TOKEN_ASSIGN_NULLISH); }
+        "&&=" { RET(toad_TOKEN_ASSIGN_AND); }
+        "||=" { RET(toad_TOKEN_ASSIGN_OR); }
 
         // Logic
         "and" { RET(toad_TOKEN_AND); }
         "or"  { RET(toad_TOKEN_OR); }
         "not" { RET(toad_TOKEN_NOT); }
         "|>"  { RET(toad_TOKEN_PIPE); }
+        "|"   { RET(toad_TOKEN_UNION); }
+        "&"   { RET(toad_TOKEN_INTERSECTION); }
         "&&"  { RET(toad_TOKEN_AND); }
         "||"  { RET(toad_TOKEN_OR); }
         "!"   { RET(toad_TOKEN_NOT); }
@@ -268,7 +301,7 @@ lex_start:
         "continue" { RET(toad_TOKEN_CONTINUE); }
         "return"   { RET(toad_TOKEN_RETURN); }
         "var"      { RET(toad_TOKEN_VAR); }
-        "let"      { RET(toad_TOKEN_VAR); }
+        "let"      { RET(toad_TOKEN_LET); }
         "const"    { RET(toad_TOKEN_CONST); }
 
         // OOP Keywords
@@ -291,7 +324,6 @@ lex_start:
         "async"       { RET(toad_TOKEN_ASYNC); }
         "await"       { RET(toad_TOKEN_AWAIT); }
         // TODO: 协程语法暂时禁用
-        // "function*" { RET(toad_TOKEN_FUNC_GENERATOR); }
         "function" { RET(toad_TOKEN_FUNC); }
         "func"     {
             snprintf(lexer->error, sizeof(lexer->error),
@@ -315,9 +347,9 @@ lex_start:
         "default"  { RET(toad_TOKEN_DEFAULT); }
         "try"      { RET(toad_TOKEN_TRY); }
         "catch"    { RET(toad_TOKEN_CATCH); }
+        "finally"  { RET(toad_TOKEN_FINALLY); }
         "throw"    { RET(toad_TOKEN_THROW); }
         // TODO: 协程语法暂时禁用
-        // "yield"    { RET(toad_TOKEN_YIELD); }
 
         // Structure
         "{" { RET(toad_TOKEN_LBRACE); }
@@ -332,7 +364,7 @@ lex_start:
         "]" { RET(toad_TOKEN_RBRACKET); }
         "," { RET(toad_TOKEN_COMMA); }
 
-        "\"" ([^"\\] | "\\" .)* "\"" {
+        ("\"" ([^"\\] | "\\" .)* "\"" | "'" ([^'\\] | "\\" .)* "'") {
             token->type = toad_TOKEN_STRING;
             token->start = token_start;
             token->length = (size_t)(YYCURSOR - token_start);
@@ -462,7 +494,7 @@ lex_start:
 
         * {
             lexer->cursor = YYCURSOR;
-            if (*token_start == '"') {
+            if (*token_start == '"' || *token_start == '\'') {
                 snprintf(lexer->error, sizeof(lexer->error),
                          "Unterminated string literal at line %d, col %d",
                          token->line, token->column);
@@ -525,5 +557,6 @@ void toad_lexer_init(toad_lexer_t *lexer, const char *input, size_t length) {
     lexer->line = 1;
     lexer->column = 1;
     lexer->last_token = 0;
+    lexer->last_token_line = 0;
     lexer->error[0] = '\0';
 }

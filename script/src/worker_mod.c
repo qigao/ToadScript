@@ -246,7 +246,7 @@ static const char *worker_function_request(toad_script_ctx_t *ctx, toad_env_t *e
   ts_closure_analysis_t *analysis =
       ts_analyze_closure(target.data.function.body, target.data.function.arg_params,
                           target.data.function.arg_count, target.data.function.closure_env,
-                          ctx->expr);
+                          ctx->active_program ? ctx->active_program->root : NULL);
   if (!analysis) return "worker.spawn: unable to analyze function captures";
   int eligible = analysis->can_jit && !analysis->captured_count;
   ts_closure_analysis_free(analysis);

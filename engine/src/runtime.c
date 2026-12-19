@@ -4,7 +4,9 @@
  */
 
 #include <toad/engine.h>
+#include <toad/detail/grammar_gen.h>
 #include "internal.h"
+#include "grammar/accessor.h"
 #include <toad/class.h>
 #include <cstl.h>
 #include <ctype.h>
@@ -18,18 +20,6 @@
 #else
 #include <stdatomic.h>
 #endif
-
-static int toad_size_add(size_t left, size_t right, size_t *out) {
-    if (!out || right > SIZE_MAX - left) return 0;
-    *out = left + right;
-    return 1;
-}
-
-static int toad_size_mul(size_t left, size_t right, size_t *out) {
-    if (!out || (left != 0 && right > SIZE_MAX / left)) return 0;
-    *out = left * right;
-    return 1;
-}
 
 /* Global spin lock guarding the captured-scope closure chain shared by a
  * context root. The host may run scripts on one thread while timer/task
@@ -56,41 +46,49 @@ static uintptr_t toad_current_tid(void) { return (uintptr_t)GetCurrentThreadId()
 static uintptr_t toad_current_tid(void) { return (uintptr_t)pthread_self(); }
 #endif
 
-// Hash table entry for variables
+/* Only captured bindings need a stable address. Entries in the open-addressed
+ * table may move. A cell is shared by the declaring scope and its closures,
+ * and its managed payload lives in the execution root's arena. */
+typedef struct toad_cell_s toad_cell_t;
 typedef struct {
     char *name;
     toad_value_t value;
     int is_constant;
     int is_borrowed;
+    toad_cell_t *cell;
+    unsigned char uninitialized;
+    unsigned char lexical;
+    const toad_type_t *contract;
+    mem_pool_t *contract_pool; /* NULL for parameters borrowed from an active definition. */
+    uint64_t revision;
 } toad_var_entry_t;
 
-/*
- * Each environment owns its HashMap and the strdup'd variable names stored
- * in it.  The map byte-copies entries; the destroy path releases names and
- * non-borrowed values before releasing raw map storage.  Enumeration uses a
- * short-lived snapshot so no map value pointer crosses a mutation boundary.
- */
-typedef size_t htab_size_t;
-typedef size_t htab_hash_t;
-typedef struct { void *data; size_t length; } toad_var_snapshot_t;
-typedef struct { htab_hash_t hash; toad_var_entry_t el; } toad_var_entry_t_htab_el_t;
-typedef struct {
-    hash_map_t map;
-    toad_var_snapshot_t els;
-    htab_size_t els_bound;
-    htab_size_t els_num;
-} toad_var_entry_t_htab_t;
+struct toad_cell_s {
+    size_t refs;
+    size_t trial_refs;
+    toad_env_t *owner;
+    toad_var_entry_t binding;
+};
 
-#define HTAB(T) T##_htab_t
-#define HTAB_EL(T) T##_htab_el_t
-#define VARR_ADDR(T, array) ((T *)((array).data))
-#define HTAB_DELETED_HASH SIZE_MAX
-#define HTAB_FIND 0
-#define HTAB_INSERT 1
-#define HTAB_REPLACE 2
-#define HTAB_DELETE 3
-#define HTAB_OP(T, operation) T##_htab_##operation
+static void release_contract(toad_var_entry_t *entry) {
+    if (entry->contract_pool) {
+        mem_destroy(entry->contract_pool);
+        free(entry->contract_pool);
+        entry->contract_pool = NULL;
+    }
+    entry->contract = NULL;
+}
 
+static toad_var_entry_t *binding_slot(toad_var_entry_t *entry) {
+    return entry && entry->cell ? &entry->cell->binding : entry;
+}
+
+static const toad_var_entry_t *binding_slot_const(const toad_var_entry_t *entry) {
+    return entry && entry->cell ? &entry->cell->binding : entry;
+}
+
+/* Names are owned by their scope. Small call frames store short names
+ * beside their values. Larger scopes use the same hash table as globals. */
 static size_t toad_var_name_hash(const void *key, size_t key_size, void *context) {
     const char *const *name = (const char *const *)key;
     size_t hash = 5381u;
@@ -111,136 +109,140 @@ static bool toad_var_name_equal(const void *left, const void *right,
     return lhs && rhs && *lhs && *rhs && strcmp(*lhs, *rhs) == 0;
 }
 
-static int toad_var_entry_t_htab_sync(HTAB(toad_var_entry_t) *table) {
-    size_t count;
-    toad_var_entry_t_htab_el_t *elements;
-    if (!table) return 0;
-    free(table->els.data);
-    table->els.data = NULL;
-    table->els.length = 0;
-    count = hash_map_size(&table->map);
-    table->els_bound = count;
-    table->els_num = count;
-    if (count == 0) return 1;
-    elements = (toad_var_entry_t_htab_el_t *)calloc(count, sizeof(*elements));
-    if (!elements) return 0;
-    for (size_t slot = 0, out = 0; slot < hash_map_capacity(&table->map); ++slot) {
-        const char *const *key =
-            (const char *const *)hash_map_key_at_const(&table->map, slot);
-        const toad_var_entry_t *value =
-            (const toad_var_entry_t *)hash_map_value_at_const(&table->map, slot);
-        if (!key || !value) continue;
-        elements[out].hash = toad_var_name_hash(key, sizeof(*key), NULL);
-        if (elements[out].hash == HTAB_DELETED_HASH) --elements[out].hash;
-        elements[out].el = *value;
-        ++out;
-    }
-    table->els.data = elements;
-    table->els.length = count;
-    return 1;
-}
-
-static HTAB(toad_var_entry_t) *toad_var_entry_t_htab_new(size_t entry_limit) {
-    HTAB(toad_var_entry_t) *table = (HTAB(toad_var_entry_t) *)calloc(1, sizeof(*table));
-    if (!table) return NULL;
-    if (hash_map_init_bytes(&table->map, sizeof(char *), _Alignof(char *),
-                            sizeof(toad_var_entry_t), _Alignof(toad_var_entry_t),
-                            entry_limit, toad_var_name_hash,
-                            toad_var_name_equal, NULL) != STL_OK) {
-        free(table);
-        return NULL;
-    }
-    return table;
-}
-
-static void toad_var_entry_t_htab_destroy(HTAB(toad_var_entry_t) **table) {
-    if (!table || !*table) return;
-    free((*table)->els.data);
-    hash_map_raw_destroy_storage(&(*table)->map);
-    free(*table);
-    *table = NULL;
-}
-
-static int toad_var_entry_t_htab_do(HTAB(toad_var_entry_t) *table,
-                                      toad_var_entry_t entry, int operation,
-                                      toad_var_entry_t *result) {
-    toad_var_entry_t *stored;
-    toad_var_entry_t removed;
-    if (!table || !entry.name) return 0;
-    stored = (toad_var_entry_t *)hash_map_get(&table->map, &entry.name);
-    if (operation == HTAB_FIND) {
-        if (!stored) return 0;
-        if (result) *result = *stored;
-        return 1;
-    }
-    if (operation == HTAB_DELETE) {
-        if (!stored || hash_map_remove(&table->map, &entry.name, &removed) != STL_OK) return 0;
-        if (result) *result = removed;
-        return toad_var_entry_t_htab_sync(table);
-    }
-    if ((operation == HTAB_INSERT && stored) ||
-        (operation != HTAB_INSERT && operation != HTAB_REPLACE) ||
-        hash_map_put(&table->map, &entry.name, &entry) != STL_OK) return 0;
-    if (result) *result = entry;
-    return toad_var_entry_t_htab_sync(table);
-}
+enum { TOAD_FRAME_SLOTS = 4, TOAD_FRAME_NAME_BYTES = 24 };
+typedef struct {
+    toad_var_entry_t entry;
+    char name[TOAD_FRAME_NAME_BYTES];
+} toad_frame_slot_t;
 
 typedef struct {
-    void **items;
+    hash_map_t map;
+    int block_scope;
+    int module_scope;
+    unsigned char marked;
+    unsigned char sweeping;
+    unsigned char captured; /* Sticky once any local has been promoted to a cell. */
+    atomic_int has_writes; /* Keep scope flags together in every call frame. */
+    uint64_t serial; /* Root allocation counter or position in its chain. */
+    size_t trial_refs;
+    toad_env_t *pending;
+    toad_value_t *object;
+    toad_coroutine_t *generator;
+    toad_write_path_t *writes; /* Non-owning, only on the capture root. */
+    const toad_type_t *type_arguments;
+    const toad_node_t *promise_site; /* Borrowed only during synchronous task admission. */
+    toad_frame_slot_t *slots;
     size_t count;
-    size_t capacity;
+} toad_var_table_t;
+
+typedef struct {
+    toad_env_t env;
+    toad_var_table_t vars;
+    toad_frame_slot_t slots[TOAD_FRAME_SLOTS];
+} toad_call_frame_t;
+
+const toad_type_t *toad_env_type_arguments(const toad_env_t *env) {
+    for (; env; env = env->parent) {
+        const toad_var_table_t *vars = env->vars;
+        if (vars && vars->type_arguments) return vars->type_arguments;
+    }
+    return NULL;
+}
+
+static int init_var_table(toad_var_table_t *vars, toad_frame_slot_t *slots) {
+    memset(vars, 0, sizeof(*vars));
+    vars->slots = slots;
+    atomic_init(&vars->has_writes, 0);
+    return hash_map_init_bytes(&vars->map, sizeof(char *), _Alignof(char *),
+                               sizeof(toad_var_entry_t), _Alignof(toad_var_entry_t),
+                               SIZE_MAX, toad_var_name_hash, toad_var_name_equal, NULL) == STL_OK;
+}
+
+static toad_var_table_t *toad_var_table_new(void) {
+    toad_var_table_t *vars = calloc(1, sizeof(*vars));
+    if (!vars) return NULL;
+    if (!init_var_table(vars, NULL)) {
+        free(vars);
+        return NULL;
+    }
+    return vars;
+}
+
+static toad_var_entry_t *var_local(toad_var_table_t *vars, const char *name) {
+    for (size_t i = 0; i < vars->count; ++i)
+        if (strcmp(vars->slots[i].name, name) == 0) return &vars->slots[i].entry;
+    return hash_map_get(&vars->map, &name);
+}
+
+static size_t var_capacity(const toad_var_table_t *vars) {
+    return vars->count + hash_map_capacity(&vars->map);
+}
+
+static const toad_var_entry_t *var_at(const toad_var_table_t *vars, size_t index) {
+    if (index < vars->count) return &vars->slots[index].entry;
+    return hash_map_value_at_const(&vars->map, index - vars->count);
+}
+
+/* Short-lived scalar frames normally never spill. Once the inline entries
+ * fill, use the same CSTL hash implementation as the environment. Linear
+ * deduplication across a large collection made every quota check quadratic. */
+enum { TOAD_INLINE_IDENTITIES = 4, TOAD_MEASURE_BATCH_DEPTH = 32 };
+typedef struct {
+    void *first[TOAD_INLINE_IDENTITIES];
+    hash_set_t *more;
+    unsigned count;
+    int failed;
 } toad_ptr_set_t;
 
 typedef struct {
-    toad_ptr_set_t lists;
-    toad_ptr_set_t maps;
-    toad_ptr_set_t classes;
-    toad_ptr_set_t instances;
+    toad_ptr_set_t lists, maps, classes, instances;
     mem_pool_t *owner_arena;
 } toad_release_state_t;
 
+typedef struct {
+    toad_ptr_set_t cells, generators, lists, maps;
+    const mem_pool_t *owner_arena;
+    toad_value_t *pending;
+    size_t count, capacity;
+} toad_measure_t;
+
 static int ptr_set_mark_seen(toad_ptr_set_t *set, void *ptr) {
-    if (!set || !ptr) return 0;
-
-    for (size_t i = 0; i < set->count; ++i) {
-        if (set->items[i] == ptr) return 0;
+    if (!ptr || set->failed) return 0;
+    for (unsigned i = 0; i < set->count; ++i)
+        if (set->first[i] == ptr) return 0;
+    if (set->count < TOAD_INLINE_IDENTITIES) {
+        set->first[set->count++] = ptr;
+        return 1;
     }
-
-    if (set->count == set->capacity) {
-        size_t new_capacity = set->capacity ? set->capacity * 2 : 8;
-        size_t bytes;
-        if ((set->capacity && new_capacity < set->capacity) ||
-            !toad_size_mul(new_capacity, sizeof(void *), &bytes)) return 0;
-        void **new_items = (void**)realloc(set->items, bytes);
-        if (!new_items) return 0;
-        set->items = new_items;
-        set->capacity = new_capacity;
+    if (!set->more) {
+        hash_set_t *more = calloc(1, sizeof(*more));
+        if (!more || hash_set_init_bytes(more, sizeof(ptr), _Alignof(void *), SIZE_MAX,
+                                         hash_bytes, hash_key_equal, NULL) != STL_OK) {
+            free(more);
+            set->failed = 1;
+            return 0;
+        }
+        set->more = more;
     }
-
-    set->items[set->count++] = ptr;
+    if (hash_set_contains(set->more, &ptr)) return 0;
+    if (hash_set_add(set->more, &ptr) != STL_OK) {
+        set->failed = 1;
+        return 0;
+    }
     return 1;
 }
 
-static void toad_release_state_destroy(toad_release_state_t *state) {
-    if (!state) return;
+static void ptr_set_destroy(toad_ptr_set_t *set) {
+    if (!set->more) return;
+    hash_set_destroy(set->more);
+    free(set->more);
+}
 
-    free(state->lists.items);
-    free(state->maps.items);
-    free(state->classes.items);
-    free(state->instances.items);
-    state->lists.items = NULL;
-    state->maps.items = NULL;
-    state->classes.items = NULL;
-    state->instances.items = NULL;
-    state->owner_arena = NULL;
-    state->lists.count = 0;
-    state->maps.count = 0;
-    state->classes.count = 0;
-    state->instances.count = 0;
-    state->lists.capacity = 0;
-    state->maps.capacity = 0;
-    state->classes.capacity = 0;
-    state->instances.capacity = 0;
+static void toad_release_state_destroy(toad_release_state_t *state) {
+    ptr_set_destroy(&state->lists);
+    ptr_set_destroy(&state->maps);
+    ptr_set_destroy(&state->classes);
+    ptr_set_destroy(&state->instances);
 }
 
 static void toad_release_value(toad_value_t *value, toad_release_state_t *state);
@@ -309,6 +311,8 @@ static void toad_clone_class_static_fields(toad_class_t *source,
 
 toad_value_t toad_value_clone_to_env(toad_value_t value, toad_env_t *dst_env) {
     if (!dst_env) return value;
+    if (toad_is_oop_value(value.type) && (value.storage || toad_object_storage(value)))
+        return toad_value_retain(value);
 
     switch (value.type) {
         case TOAD_VAL_STRING:
@@ -364,6 +368,7 @@ toad_value_t toad_value_clone_to_env(toad_value_t value, toad_env_t *dst_env) {
                 }
                 toad_value_destroy(&cloned_child);
             }
+            if (toad_map_is_enum(&value)) toad_map_freeze_enum(&cloned);
             return cloned;
         }
         case TOAD_VAL_CLASS: {
@@ -402,6 +407,11 @@ toad_value_t toad_value_clone_to_env(toad_value_t value, toad_env_t *dst_env) {
                 return null_value;
             }
 
+            const toad_type_t *arguments = toad_instance_type_arguments(src);
+            if (!toad_bind_instance_types(copy, arguments, dst_env)) {
+                toad_instance_destroy(copy);
+                return (toad_value_t){ .type = TOAD_VAL_NULL };
+            }
             toad_instance_clone_ctx_t ctx = { .instance = copy, .env = dst_env };
             toad_instance_foreach_named_field(src, toad_clone_instance_field, &ctx);
             return toad_val_instance(copy);
@@ -426,6 +436,7 @@ toad_value_t toad_value_clone_to_env(toad_value_t value, toad_env_t *dst_env) {
             return toad_val_bound_method(cloned_instance.data.instance_val.instance,
                                            method);
         }
+        case TOAD_VAL_COROUTINE:
         case TOAD_VAL_FUNCTION:
             /* A cloned function value independently owns the captured-scope
              * reference; every release path drops one reference per clone.
@@ -455,11 +466,7 @@ static toad_value_t toad_value_store_to_env(toad_value_t value, toad_env_t *dst_
         /* The environment entry becomes a reference holder: function values
          * take one reference on the captured scope so replacing or freeing the
          * entry can drop it symmetrically in toad_env_release_stored_value. */
-        if (value.type == TOAD_VAL_FUNCTION && value.data.function.closure_env) {
-            toad_env_retain(value.data.function.closure_env);
-            value.ownership = TOAD_VALUE_OWNED;
-        }
-        return value;
+        return toad_value_retain(value);
     }
 
     if (value.ownership == TOAD_VALUE_OWNED &&
@@ -472,44 +479,34 @@ static toad_value_t toad_value_store_to_env(toad_value_t value, toad_env_t *dst_
      * values. This is required for collections of observers, callbacks, and class
      * instances; deep-cloning those elements would change identity and can bind
      * them to the lifetime of a temporary method environment. */
-    if (value.type == TOAD_VAL_LIST || value.type == TOAD_VAL_SET) {
-        toad_value_t stored = value.type == TOAD_VAL_SET ? toad_val_set_empty()
-                                                             : toad_val_list_empty();
-        if (!value.data.list.items || value.data.list.count == 0) return stored;
-        stored.data.list.items = (toad_value_t *)mem_alloc_array(
-            &dst_env->arena, sizeof(*stored.data.list.items), value.data.list.count);
-        if (!stored.data.list.items) return stored;
-        stored.data.list.count = value.data.list.count;
-        stored.data.list.capacity = value.data.list.count;
-        for (size_t i = 0; i < value.data.list.count; ++i)
-            stored.data.list.items[i] = toad_value_store_to_env(
-                toad_value_borrow(value.data.list.items[i]), dst_env);
-        return stored;
-    }
-    if (toad_value_is_object_like(&value)) {
-        toad_value_t stored = value.type == TOAD_VAL_OBJECT ? toad_val_object()
-                                                                : toad_val_map();
-        toad_map_iter_t it = toad_map_iter_begin(&value);
-        const char *key;
-        toad_value_t child;
-        while (toad_map_iter_next(&it, &key, &child)) {
-            toad_value_t stored_child = toad_value_store_to_env(child, dst_env);
-            toad_map_set(&stored, key, stored_child);
-            toad_value_destroy(&stored_child);
-        }
+    if (value.type == TOAD_VAL_LIST || value.type == TOAD_VAL_SET ||
+        toad_value_is_object_like(&value)) {
+        toad_value_t stored;
+        if (toad_value_copy_to_env(value, dst_env, &stored) != 0)
+            return (toad_value_t){.type = TOAD_VAL_NULL};
         return stored;
     }
     return toad_value_clone_to_env(value, dst_env);
+}
+
+/* These values have no referenced storage, regardless of the binding's
+ * arena. Their entire representation can be copied on a read or write. */
+static inline int inline_scalar(toad_value_type_t type) {
+    return type == TOAD_VAL_INTEGER || type == TOAD_VAL_NUMBER ||
+           type == TOAD_VAL_BOOL || type == TOAD_VAL_NULL;
 }
 
 static void toad_env_release_stored_value(toad_env_t *env, toad_value_t *value) {
     toad_release_state_t state;
 
     if (!env || !value) return;
+    if (inline_scalar(value->type)) return;
     if (toad_value_is_reference_type(*value)) {
+        if (value->type == TOAD_VAL_COROUTINE || toad_is_oop_value(value->type))
+            toad_value_destroy(value);
         if (value->type == TOAD_VAL_FUNCTION && value->ownership == TOAD_VALUE_OWNED &&
             value->data.function.closure_env) {
-            toad_env_release(value->data.function.closure_env);
+            toad_release_function_binding(value->data.function.closure_env);
             value->data.function.closure_env = NULL;
         }
         return;
@@ -521,200 +518,798 @@ static void toad_env_release_stored_value(toad_env_t *env, toad_value_t *value) 
     toad_release_state_destroy(&state);
 }
 
-static void toad_env_release_entry_value(toad_env_t *env, toad_var_entry_t *entry) {
-    if (!entry || entry->is_borrowed) return;
-    toad_env_release_stored_value(env, &entry->value);
+typedef enum {
+    TOAD_BIND_STORE,
+    TOAD_BIND_CLONE,
+    TOAD_BIND_BORROW
+} toad_binding_mode_t;
+
+static int bind_entry(toad_env_t *env, const char *name, toad_value_t value, int is_constant,
+                      toad_binding_mode_t mode, toad_var_entry_t *entry) {
+    if (!env || !name || env->aborted) return 0;
+    toad_var_table_t *vars = env->vars;
+    if (!vars) goto allocation_failed;
+    if (entry && binding_slot(entry)->is_constant) return 0;
+
+    /* Reserve a new name before accepting ownership of a same-arena payload.
+     * No callback or further table mutation runs while preparing the value. */
+    int inserting = !entry;
+    int inline_slot = 0;
+    if (inserting && vars->slots && vars->count < TOAD_FRAME_SLOTS &&
+        strlen(name) < TOAD_FRAME_NAME_BYTES) {
+        toad_frame_slot_t *slot = &vars->slots[vars->count++];
+        memcpy(slot->name, name, strlen(name) + 1);
+        slot->entry = (toad_var_entry_t){.name = slot->name, .value.type = TOAD_VAL_NULL};
+        entry = &slot->entry;
+        inline_slot = 1;
+    } else if (inserting) {
+        toad_var_entry_t added = { .name = strdup(name), .value.type = TOAD_VAL_NULL };
+        if (!added.name || hash_map_put(&vars->map, &added.name, &added) != STL_OK) {
+            free(added.name);
+            goto allocation_failed;
+        }
+        entry = hash_map_get(&vars->map, &name);
+    }
+
+    toad_env_t *owner = entry->cell ? entry->cell->owner : env;
+    entry = binding_slot(entry);
+    if (entry->revision == UINT64_MAX) {
+        env->aborted = 1;
+        snprintf(env->error_msg, sizeof(env->error_msg), "Binding revision overflow");
+        return 0;
+    }
+    toad_value_t stored = value;
+    if (!inline_scalar(value.type)) {
+        if (mode == TOAD_BIND_STORE) stored = toad_value_store_to_env(value, owner);
+        if (mode == TOAD_BIND_CLONE) stored = toad_value_clone_to_env(value, owner);
+        if (!owner->aborted && entry->contract && mode == TOAD_BIND_STORE &&
+            !toad_materialize_elements(entry->contract, &stored, owner)) {
+            if (!value.storage || value.ownership != TOAD_VALUE_OWNED || value.storage != stored.storage)
+                toad_value_destroy(&stored);
+        }
+    }
+    if (owner->aborted) {
+        if (owner != env) {
+            env->aborted = 1;
+            snprintf(env->error_msg, sizeof(env->error_msg), "%s", owner->error_msg);
+        }
+        if (inline_slot) --vars->count;
+        else if (inserting) {
+            toad_var_entry_t removed;
+            if (hash_map_remove(&vars->map, &name, &removed) == STL_OK)
+                free(removed.name);
+        }
+        return 0;
+    }
+    if (!inserting && !entry->is_borrowed && !inline_scalar(entry->value.type))
+        toad_env_release_stored_value(owner, &entry->value);
+    entry->value = stored;
+    ++entry->revision;
+    entry->uninitialized = 0;
+    entry->is_constant = is_constant;
+    entry->is_borrowed = mode == TOAD_BIND_BORROW;
+    return 1;
+
+allocation_failed:
+    env->aborted = 1;
+    snprintf(env->error_msg, sizeof(env->error_msg), "failed to allocate variable binding");
+    return 0;
+}
+
+static int toad_env_bind_local(toad_env_t *env, const char *name, toad_value_t value,
+                               int is_constant, toad_binding_mode_t mode) {
+    toad_var_entry_t *entry = env && env->vars && name ? var_local(env->vars, name) : NULL;
+    return bind_entry(env, name, value, is_constant, mode, entry);
 }
 
 void toad_env_set_local(toad_env_t *env, const char *name, toad_value_t value) {
-    if (!env || !name) return;
-
-    HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-    toad_var_entry_t key = { .name = (char*)name };
-    toad_var_entry_t result;
-
-    if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-        if (result.is_constant) return;
-        toad_value_t stored = toad_value_store_to_env(value, env);
-        toad_env_release_entry_value(env, &result);
-        result.value = stored;
-        result.is_borrowed = 0;
-        HTAB_OP(toad_var_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-    } else {
-        toad_value_t stored = toad_value_store_to_env(value, env);
-        toad_var_entry_t new_entry = {
-            .name = strdup(name),
-            .value = stored,
-            .is_constant = 0,
-            .is_borrowed = 0
-        };
-        HTAB_OP(toad_var_entry_t, do)(htab, new_entry, HTAB_INSERT, &result);
-    }
+    (void)toad_env_bind_local(env, name, value, 0, TOAD_BIND_STORE);
 }
 
-static void toad_env_set_local_cloned(toad_env_t *env, const char *name,
-                                        toad_value_t value) {
-    if (!env || !name) return;
-
-    HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-    toad_var_entry_t key = { .name = (char*)name };
-    toad_var_entry_t result;
-
-    if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-        if (result.is_constant) return;
-        toad_value_t stored = toad_value_clone_to_env(value, env);
-        toad_env_release_entry_value(env, &result);
-        result.value = stored;
-        result.is_borrowed = 0;
-        HTAB_OP(toad_var_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-    } else {
-        toad_value_t stored = toad_value_clone_to_env(value, env);
-        toad_var_entry_t new_entry = {
-            .name = strdup(name),
-            .value = stored,
-            .is_constant = 0,
-            .is_borrowed = 0
-        };
-        HTAB_OP(toad_var_entry_t, do)(htab, new_entry, HTAB_INSERT, &result);
-    }
+int toad_env_bind_constant(toad_env_t *env, const char *name, toad_value_t value) {
+    return toad_env_bind_local(env, name, value, 1, TOAD_BIND_STORE);
 }
 
-void toad_env_set_local_borrowed(toad_env_t *env, const char *name,
-                                          toad_value_t value) {
-    if (!env || !name) return;
+void toad_env_set_local_borrowed(toad_env_t *env, const char *name, toad_value_t value) {
+    (void)toad_env_bind_local(env, name, value, 0, TOAD_BIND_BORROW);
+}
 
-    HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-    toad_var_entry_t key = { .name = (char*)name };
-    toad_var_entry_t result;
-
-    if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-        if (result.is_constant) return;
-        toad_env_release_entry_value(env, &result);
-        result.value = value;
-        result.is_borrowed = 1;
-        HTAB_OP(toad_var_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-    } else {
-        toad_var_entry_t new_entry = {
-            .name = strdup(name),
-            .value = value,
-            .is_constant = 0,
-            .is_borrowed = 1
-        };
-        HTAB_OP(toad_var_entry_t, do)(htab, new_entry, HTAB_INSERT, &result);
+/* The returned slot is borrowed only until the next table mutation. */
+static toad_var_entry_t *toad_env_find_binding(toad_env_t *env, const char *name,
+                                               toad_env_t **owner) {
+    if (!name) return NULL;
+    for (toad_env_t *scope = env; scope; scope = scope->parent) {
+        if (!scope->vars) continue;
+        toad_var_entry_t *entry = var_local(scope->vars, name);
+        if (entry) {
+            if (owner) *owner = scope;
+            return entry;
+        }
     }
+    return NULL;
+}
+
+/* Selection precedes evaluation of index and rhs. A script can grow the
+ * table or rebind the variable in either expression. Never hold a slot
+ * pointer across evaluation. A replaced receiver is no longer writable. */
+static inline int select_collection(toad_env_t *env, const char *name, uint64_t *revision,
+                                    toad_value_t *borrowed) {
+    toad_var_entry_t *slot = binding_slot(toad_env_find_binding(env, name, NULL));
+    if (!slot || slot->uninitialized) return 0;
+    *revision = slot->revision;
+    if (borrowed) *borrowed = toad_value_borrow(slot->value);
+    return slot->is_constant ? -1 : 1;
+}
+
+int toad_env_select_collection(toad_env_t *env, const char *name, uint64_t *revision) {
+    return select_collection(env, name, revision, NULL);
+}
+
+int toad_env_select_index(toad_env_t *env, const char *name, uint64_t *revision,
+                          toad_value_t *borrowed) {
+    return select_collection(env, name, revision, borrowed);
+}
+
+toad_value_t *toad_env_edit_collection(toad_env_t *env, const char *name, uint64_t revision) {
+    toad_env_t *owner = NULL;
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, &owner);
+    if (entry && entry->cell) owner = entry->cell->owner;
+    toad_var_entry_t *slot = binding_slot(entry);
+    if (!slot || slot->uninitialized || slot->is_constant || slot->revision != revision)
+        return NULL;
+    toad_value_t input = slot->value;
+    /* A bound vector can share its buffer with another variable or a host
+     * view. Detach before editing so assignment retains DSL value semantics. */
+    int detach = input.type == TOAD_VAL_VECTOR && input.data.vector.size &&
+                 (slot->is_borrowed || !input.storage || mem_buffer_ref_count(input.storage) > 1);
+    if (slot->is_borrowed || detach) {
+        if (detach) input = toad_val_vec(input.data.vector.data, input.data.vector.size);
+        toad_value_t owned;
+        if (toad_value_copy_to_env(input, owner, &owned) != 0) {
+            env->aborted = 1;
+            return NULL;
+        }
+        if (!slot->is_borrowed) toad_env_release_stored_value(owner, &slot->value);
+        slot->value = owned;
+        slot->is_borrowed = 0;
+    }
+    return &slot->value;
+}
+
+const toad_type_t *toad_env_annotation(toad_env_t *env, const char *name) {
+    toad_var_entry_t *entry = binding_slot(toad_env_find_binding(env, name, NULL));
+    return entry ? entry->contract : NULL;
+}
+
+/* A call retains its definition through the last use of all parameters.
+ * A shared cell or a global can outlive that definition and takes a private
+ * copy. Copy a single projected field, without its source's siblings. */
+static int store_contract(toad_env_t *env, toad_var_entry_t *entry, const char *name,
+                          const toad_type_t *type, int borrow) {
+    mem_pool_t *pool = NULL;
+    if (type && !borrow) {
+        pool = malloc(sizeof(*pool));
+        if (!pool || mem_init(pool, 0) != 0) {
+            free(pool);
+            goto failed;
+        }
+        toad_type_t single = *type;
+        single.next = NULL;
+        type = toad_bind_contract(&single, env, pool, NULL);
+        if (type == &single) type = toad_type_copy(&single, pool);
+        if (!type) {
+            mem_destroy(pool);
+            free(pool);
+            goto failed;
+        }
+    }
+    release_contract(entry);
+    entry->contract = type;
+    entry->contract_pool = pool;
+    return 1;
+failed:
+    env->aborted = 1;
+    snprintf(env->error_msg, sizeof(env->error_msg), "Failed to store type of '%s'", name);
+    return 0;
+}
+
+static int annotate_binding(toad_env_t *env, const char *name, const toad_type_t *type,
+                            int parameter) {
+    toad_var_entry_t *local = toad_env_find_binding(env, name, NULL);
+    toad_var_entry_t *entry = binding_slot(local);
+    if (!entry) {
+        env->aborted = 1;
+        snprintf(env->error_msg, sizeof(env->error_msg), "Cannot annotate missing binding '%s'", name);
+        return 0;
+    }
+    if (type && !entry->is_borrowed && !toad_materialize_elements(type, &entry->value, env))
+        return 0;
+    return store_contract(env, entry, name, type, parameter && !local->cell);
+}
+
+int toad_env_annotate(toad_env_t *env, const char *name, const toad_type_t *type) {
+    return annotate_binding(env, name, type, 0);
+}
+
+int toad_env_binding_is_constant(toad_env_t *env, const char *name, int local_only) {
+    toad_env_t *scope;
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, &scope);
+    return entry && (!local_only || scope == env) && binding_slot(entry)->is_constant;
+}
+
+toad_env_t *toad_env_function_scope(toad_env_t *env) {
+    while (env && env->parent && env->vars && ((toad_var_table_t *)env->vars)->block_scope)
+        env = env->parent;
+    return env;
+}
+
+int toad_env_reserve_var(toad_env_t *env, const char *name) {
+    if (!env || !env->vars || !name) return 0;
+    if (var_local(env->vars, name)) return 1;
+    return toad_env_bind_local(env, name, (toad_value_t){.type = TOAD_VAL_NULL},
+                               0, TOAD_BIND_STORE);
+}
+
+/* Reserve before the first statement so reads (including from a closure)
+ * cannot silently fall through to a shadowed outer variable. A new run of
+ * the same top-level program can initialize its previous bindings again. */
+int toad_env_reserve_lexical(toad_env_t *env, const char *name) {
+    if (!env || !env->vars || !name) return 0;
+    toad_var_entry_t *local = var_local(env->vars, name);
+    toad_var_entry_t *slot = binding_slot(local);
+    if (local && local->cell && slot->lexical) {
+        /* A previous execution may have published this binding. Redeclaring
+         * it starts a fresh lexical lifetime, even on a reused AST. */
+        if (!toad_env_next_iteration(env, name, 0)) return 0;
+        slot = local;
+    }
+    if (!slot) {
+        if (!toad_env_bind_local(env, name, (toad_value_t){.type = TOAD_VAL_NULL},
+                                  0, TOAD_BIND_STORE)) return 0;
+        slot = var_local(env->vars, name);
+    } else if (!slot->lexical && slot->is_constant) {
+        throw_error(env, NULL, "Cannot redeclare constant '%s'", name);
+        return 0;
+    }
+    release_contract(slot);
+    slot->uninitialized = 1;
+    slot->lexical = 1;
+    slot->is_constant = 0;
+    return 1;
+}
+
+int toad_env_has_captured_locals(const toad_env_t *env) {
+    const toad_var_table_t *vars = env->vars;
+    return vars && vars->captured;
+}
+
+/* The next iteration reuses an unobserved slot. Only an escaped binding
+ * needs a fresh copy. The previous cell remains owned by its closures. */
+int toad_env_next_iteration(toad_env_t *env, const char *name, int copy) {
+    if (!env || !env->vars || !name) return 0;
+    toad_var_entry_t *entry = var_local(env->vars, name);
+    if (!entry) return !copy;
+    if (entry->cell) {
+        toad_cell_t *cell = entry->cell;
+        toad_value_t value = copy ? toad_value_clone_to_env(cell->binding.value, env)
+                                  : (toad_value_t){.type = TOAD_VAL_NULL};
+        if (env->aborted) return 0;
+        /* Finish all allocations while the previous cell is still linked.
+         * A failed contract copy must leave it owned by the current scope. */
+        if (copy && cell->binding.contract &&
+            !store_contract(env, entry, name, cell->binding.contract, 0)) {
+            toad_env_release_stored_value(env, &value);
+            return 0;
+        }
+        if (!entry->is_borrowed) toad_env_release_stored_value(env, &entry->value);
+        entry->cell = NULL;
+        entry->value = value;
+        entry->revision = cell->binding.revision;
+        entry->is_borrowed = 0;
+        if (--cell->refs == 0) {
+            release_contract(&cell->binding);
+            toad_env_release_stored_value(cell->owner, &cell->binding.value);
+            free(cell);
+        }
+    }
+    if (!copy) entry->is_constant = 0;
+    return 1;
+}
+
+int toad_env_assign(toad_env_t *env, const char *name, toad_value_t value) {
+    toad_env_t *scope = env;
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, &scope);
+    if (!entry) scope = toad_env_function_scope(env);
+    else if (binding_slot(entry)->uninitialized) {
+        throw_error(env, NULL, "Cannot assign '%s' before initialization", name);
+        return 0;
+    }
+    if (entry && binding_slot(entry)->contract &&
+        !toad_check_value(binding_slot(entry)->contract,value,env,NULL,name)) return 0;
+    int assigned = bind_entry(scope, name, value, 0, TOAD_BIND_STORE, entry);
+    if (!assigned && scope != env && scope->aborted) {
+        env->aborted = 1;
+        snprintf(env->error_msg, sizeof(env->error_msg), "%s", scope->error_msg);
+    }
+    return assigned;
 }
 
 void toad_env_set(toad_env_t *env, const char *name, toad_value_t value) {
-    if (!env || !name) return;
-
-    toad_env_t *curr_env = env;
-    while (curr_env) {
-        HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)curr_env->vars;
-        toad_var_entry_t key = { .name = (char*)name };
-        toad_var_entry_t result;
-
-        if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-            if (result.is_constant) return;
-            toad_value_t stored = toad_value_store_to_env(value, curr_env);
-            toad_env_release_entry_value(curr_env, &result);
-            result.value = stored;
-            result.is_borrowed = 0;
-            HTAB_OP(toad_var_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-            return;
-        }
-        curr_env = curr_env->parent;
-    }
-
-    // Not found in any scope, create in current scope
-    toad_env_set_local(env, name, value);
+    (void)toad_env_assign(env, name, value);
 }
 
+typedef struct {
+    const char *name;
+    toad_value_t value;
+} pattern_write_t;
 
-void eval_destructure(toad_node_t *target, toad_value_t rhs, toad_env_t *env, int is_constant) {
-    if (!target || !env) return;
+typedef struct {
+    toad_env_t *env;
+    toad_env_t *owner;
+    int constant;
+    int assign;
+    pattern_write_t *writes;
+    size_t count, capacity;
+    toad_pattern_cursor_t *cursor;
+} pattern_state_t;
 
-    if (target->type == TOAD_NODE_VARIABLE) {
-        if (is_constant) toad_env_set_constant(env, target->data.variable.name, rhs);
-        else toad_env_set_local(env, target->data.variable.name, rhs);
-    } else if (target->type == TOAD_NODE_VECTOR) {
-        if (rhs.type != TOAD_VAL_VECTOR) return;
-        size_t rhs_idx = 0;
-        for (size_t i = 0; i < target->data.vector.count; ++i) {
-            toad_node_t *el = target->data.vector.elements[i];
-            if (el->type == TOAD_NODE_SPREAD) {
-                toad_node_t *child = el->data.spread.child;
-                if (child->type == TOAD_NODE_VARIABLE) {
-                    size_t rest_sz = (rhs_idx < rhs.data.vector.size) ? (rhs.data.vector.size - rhs_idx) : 0;
-                    toad_value_t rest_val;
-                    if (toad_value_copy_to_env(
-                            toad_val_vec(rest_sz ? rhs.data.vector.data + rhs_idx : NULL,
-                                           rest_sz),
-                            env, &rest_val) != 0)
-                        return;
-                    if (is_constant)
-                        toad_env_set_constant(env, child->data.variable.name, rest_val);
-                    else
-                        toad_env_set(env, child->data.variable.name, rest_val);
-                    rhs_idx = rhs.data.vector.size;
-                }
-            } else if (el->type == TOAD_NODE_NULL) {
-                rhs_idx++;
-            } else {
-                toad_value_t val = (rhs_idx < rhs.data.vector.size) ?
-                    toad_val_num(rhs.data.vector.data[rhs_idx++]) : toad_val_num(0);
-                eval_destructure(el, val, env, is_constant);
-            }
+typedef struct {
+    toad_iterator_t iterator;
+    toad_value_t item;
+    int present;
+} pattern_stream_t;
+
+typedef struct {
+    size_t index;
+    const toad_type_t *element;
+    pattern_stream_t *stream;
+} pattern_position_t;
+
+struct toad_pattern_cursor_s {
+    pattern_state_t state;
+    toad_value_t rhs;
+    const toad_node_t *missing;
+    const toad_value_t *input;
+    pattern_position_t *path;
+    size_t capacity;
+};
+
+/* Save only the active path. The source snapshot is immutable, so walking
+ * back down to a default needs no borrowed container pointers and does not
+ * repeat earlier bindings or evaluate any expressions a second time. */
+static int suspend_pattern(toad_pattern_cursor_t *cursor, toad_node_t *target, size_t depth) {
+    if (depth > cursor->capacity) {
+        size_t bytes;
+        if (!toad_size_mul(depth, sizeof(*cursor->path), &bytes)) goto failed;
+        pattern_position_t *path = realloc(cursor->path, bytes);
+        if (!path) goto failed;
+        memset(path + cursor->capacity, 0, (depth - cursor->capacity) * sizeof(*path));
+        cursor->path = path;
+        cursor->capacity = depth;
+    }
+    cursor->missing = target;
+    return 0;
+failed:
+    throw_error(cursor->state.env, target, "Cannot retain destructuring position");
+    return 0;
+}
+
+static const toad_type_t *pattern_field(const toad_type_t *type, const char *key) {
+    if (!type || type->kind != TOAD_TYPE_RECORD || !key) return NULL;
+    for (const toad_type_t *field = type->children; field; field = field->next)
+        if (field->key && !strcmp(field->key, key)) return field;
+    return NULL;
+}
+
+/* An assignment stages independent values. Defaults can have side effects,
+ * and an earlier target can replace the source of a later target. */
+static int pattern_target(pattern_state_t *state, const toad_node_t *target, const char *name,
+                          toad_value_t value, const toad_type_t *type) {
+    toad_env_t *env = state->env;
+    if (!state->assign) {
+        toad_env_t *owner = state->owner;
+        if (type && target->type == TOAD_NODE_ASSIGNMENT &&
+            !toad_check_value(type, value, env, target, name)) return 0;
+        if (!toad_env_bind_local(owner, name, value, state->constant, TOAD_BIND_STORE)) {
+            if (!owner->aborted) throw_error(env, target, "Cannot redeclare constant '%s'", name);
+            return 0;
         }
-    } else if (target->type == TOAD_NODE_MAP_LITERAL) {
-        if (!toad_value_is_object_like(&rhs)) return;
-        toad_node_t *rest_node = NULL;
-        for (size_t i = 0; i < target->data.map_literal.count; ++i) {
-            char *key = target->data.map_literal.keys[i];
-            if (key) {
-                toad_value_t prop_val = toad_map_get(&rhs, key);
-                eval_destructure(target->data.map_literal.values[i], prop_val, env, is_constant);
-            } else {
-                rest_node = target->data.map_literal.values[i];
-            }
+        /* A binding without a default sees null on exhaustion or when an
+         * optional field is absent. Preserve that same union on later writes. */
+        if (type && type->optional == 1 && target->type == TOAD_NODE_VARIABLE) {
+            toad_type_t absent = {.kind = TOAD_TYPE_NAME, .name = "null"};
+            toad_type_t present = *type;
+            present.optional = 0;
+            present.next = &absent;
+            toad_type_t projected = {.kind = TOAD_TYPE_UNION, .name = "union", .children = &present};
+            return toad_env_annotate(owner, name, &projected);
         }
-        if (rest_node) {
-            toad_value_t rest_map = toad_val_map();
-            toad_map_iter_t it = toad_map_iter_begin(&rhs);
-            const char *rhs_key;
-            toad_value_t rhs_val;
-            while (toad_map_iter_next(&it, &rhs_key, &rhs_val)) {
-                int matched = 0;
-                for (size_t i = 0; i < target->data.map_literal.count; ++i) {
-                    if (target->data.map_literal.keys[i] && strcmp(target->data.map_literal.keys[i], rhs_key) == 0) {
-                        matched = 1;
-                        break;
-                    }
-                }
-                if (!matched) {
-                    toad_map_set(&rest_map, rhs_key, rhs_val);
-                }
-            }
-            eval_destructure(rest_node, rest_map, env, is_constant);
-            toad_value_destroy(&rest_map);
+        return !type || toad_env_annotate(owner, name, type);
+    }
+    toad_var_entry_t *slot = binding_slot(toad_env_find_binding(env, name, NULL));
+    if (slot && slot->uninitialized) {
+        throw_error(env, target, "Cannot assign '%s' before initialization", name);
+        return 0;
+    }
+    if (slot && slot->is_constant) {
+        throw_error(env, target, "Cannot reassign constant '%s'", name);
+        return 0;
+    }
+    if (slot && slot->contract && !toad_check_value(slot->contract, value, env, target, name))
+        return 0;
+    if (state->count == state->capacity) {
+        size_t capacity = 4, size;
+        if ((state->capacity && !toad_size_mul(state->capacity, 2, &capacity)) ||
+            !toad_size_mul(capacity, sizeof(*state->writes), &size)) goto failed;
+        pattern_write_t *writes = realloc(state->writes, size);
+        if (!writes) goto failed;
+        state->writes = writes;
+        state->capacity = capacity;
+    }
+    pattern_write_t *write = &state->writes[state->count];
+    if (toad_value_copy_to_env(toad_value_borrow(value), env, &write->value) != 0) return 0;
+    write->name = name;
+    ++state->count;
+    return 1;
+failed:
+    throw_error(env, target, "Cannot allocate destructuring targets");
+    return 0;
+}
+
+static int apply_pattern(toad_node_t *target, toad_value_t rhs, pattern_state_t *state,
+                         const toad_type_t *type, int present, size_t depth);
+
+static void close_pattern_stream(pattern_stream_t *stream, toad_env_t *env) {
+    toad_value_destroy(&stream->item);
+    eval_iterator_close(&stream->iterator, env);
+}
+
+/* A rest binding takes the remainder only. Ignore the return value at
+ * exhaustion, even when the iterator returns a non-null object. */
+static int collect_pattern_rest(pattern_stream_t *stream, const toad_node_t *site, toad_env_t *env) {
+    stream->item = toad_val_list_empty();
+    toad_gc_window_t window = toad_gc_begin(env);
+    while (!env->aborted && env->flow == toad_FLOW_NORMAL) {
+        toad_gc_iteration(&window);
+        toad_value_t value;
+        int rc = eval_iterator_next(&stream->iterator, &value, env);
+        if (rc <= 0) {
+            toad_value_destroy(&value);
+            return rc == 0;
         }
-    } else if (target->type == TOAD_NODE_SPREAD) {
-        toad_node_t *child = target->data.spread.child;
-        if (child->type == TOAD_NODE_VARIABLE) {
-            if (is_constant) toad_env_set_constant(env, child->data.variable.name, rhs);
-            else toad_env_set(env, child->data.variable.name, rhs);
+        int ok = eval_loop_tick(env) && toad_list_push(&stream->item, value) == 0;
+        toad_value_destroy(&value);
+        if (!ok) {
+            if (!env->aborted && env->flow == toad_FLOW_NORMAL)
+                throw_error(env, site, "Cannot collect destructuring rest");
+            return 0;
         }
     }
+    return 0;
+}
+
+/* On the synchronous path the iterator stays on the stack. Only a nested
+ * default that suspends needs to retain the active iterator and current
+ * element. Moving them into the cursor also transfers the close obligation. */
+static int apply_iterable_pattern(toad_node_t *target, toad_value_t rhs, pattern_state_t *state,
+                                  const toad_type_t *type, size_t depth) {
+    toad_env_t *env = state->env;
+    toad_pattern_cursor_t *cursor = state->cursor;
+    pattern_stream_t stream = {0};
+    size_t index = 0;
+    int resume = cursor && cursor->missing;
+    int ok = 0;
+    if (resume) {
+        pattern_position_t *pos = &cursor->path[depth];
+        if (!pos->stream) {
+            throw_error(env, target, "Missing suspended destructuring iterator");
+            return 0;
+        }
+        index = pos->index;
+        stream = *pos->stream;
+        free(pos->stream);
+        pos->stream = NULL;
+    } else if (!eval_iterator_init(&stream.iterator, toad_value_borrow(rhs), 1, target, env)) {
+        goto done;
+    }
+    type = toad_active_type(type, rhs, env);
+    const toad_type_t *element = type && rhs.type == TOAD_VAL_COROUTINE ? type->children : NULL;
+    toad_type_t item = {0};
+    if (element) {
+        item = *element;
+        item.next = NULL; /* The return and next argument types do not belong to the projection. */
+    } else if (type && rhs.type == TOAD_VAL_STRING && type->name && !strcmp(type->name, "string")) {
+        item = (toad_type_t){.kind = TOAD_TYPE_NAME, .name = "string"};
+        element = &item;
+    }
+    toad_type_t rest = {.kind = TOAD_TYPE_ARRAY, .name = "Array", .children = &item};
+    for (; index < target->data.vector.count; ++index) {
+        toad_node_t *el = target->data.vector.elements[index];
+        int spread = el->type == TOAD_NODE_SPREAD;
+        if (!resume) {
+            if (spread) {
+                if (!collect_pattern_rest(&stream, target, env)) goto done;
+                stream.present = 1;
+            } else {
+                int rc = eval_iterator_next(&stream.iterator, &stream.item, env);
+                if (rc < 0 || (rc > 0 && !eval_loop_tick(env))) goto done;
+                stream.present = rc > 0;
+                if (!stream.present) {
+                    toad_value_destroy(&stream.item);
+                    stream.item = (toad_value_t){.type = TOAD_VAL_NULL};
+                }
+            }
+        }
+        resume = 0;
+        item.optional = !spread;
+        const toad_type_t *contract = element ? (spread ? &rest : &item) : NULL;
+        if (el->type != TOAD_NODE_NULL &&
+            !apply_pattern(el, toad_value_borrow(stream.item), state, contract, stream.present, depth + 1)) {
+            if (cursor && cursor->missing && !env->aborted && env->flow == toad_FLOW_NORMAL) {
+                pattern_stream_t *saved = malloc(sizeof(*saved));
+                if (!saved) {
+                    throw_error(env, target, "Cannot retain destructuring iterator");
+                    goto done;
+                }
+                *saved = stream;
+                cursor->path[depth] = (pattern_position_t){.index = index, .stream = saved};
+                return 0;
+            }
+            goto done;
+        }
+        toad_value_destroy(&stream.item);
+        stream.item = (toad_value_t){.type = TOAD_VAL_NULL};
+    }
+    ok = 1;
+done:
+    close_pattern_stream(&stream, env);
+    return ok && !env->aborted && env->flow == toad_FLOW_NORMAL;
+}
+
+static int apply_pattern(toad_node_t *target, toad_value_t rhs, pattern_state_t *state,
+                         const toad_type_t *type, int present, size_t depth) {
+    toad_env_t *env = state->env;
+    toad_pattern_cursor_t *cursor = state->cursor;
+    if (!target || !env || env->aborted || env->flow != toad_FLOW_NORMAL) return 0;
+    if (target->type == TOAD_NODE_SPREAD)
+        return apply_pattern(target->data.spread.child, rhs, state, type, present, depth);
+    if (target->type == TOAD_NODE_VARIABLE)
+        return pattern_target(state, target, target->data.variable.name, rhs, type);
+    if (target->type == TOAD_NODE_ASSIGNMENT) {
+        const char *name = target->data.assignment.name;
+        if (present) return pattern_target(state, target, name, rhs, type);
+        if (cursor) {
+            if (!cursor->missing) return suspend_pattern(cursor, target, depth);
+            if (cursor->missing != target) {
+                throw_error(env, target, "Destructuring position changed during suspension");
+                return 0;
+            }
+            cursor->missing = NULL;
+            return pattern_target(state, target, name, toad_value_borrow(*cursor->input), type);
+        }
+        toad_value_t value = toad_env_eval_node(target->data.assignment.value, env);
+        int ok = !env->aborted && env->flow == toad_FLOW_NORMAL &&
+                 pattern_target(state, target, name, toad_value_borrow(value), type);
+        toad_value_destroy(&value);
+        return ok;
+    }
+    if (target->type == TOAD_NODE_VECTOR) {
+        int list = rhs.type == TOAD_VAL_LIST;
+        if (rhs.type == TOAD_VAL_COROUTINE || rhs.type == TOAD_VAL_STRING ||
+            rhs.type == TOAD_VAL_SET || rhs.type == TOAD_VAL_TYPED_ARRAY)
+            return apply_iterable_pattern(target, rhs, state, type, depth);
+        if (!list && rhs.type != TOAD_VAL_VECTOR) {
+            throw_error(env, target, "Array destructuring requires a synchronous sequence");
+            return 0;
+        }
+        size_t length = list ? rhs.data.list.count : rhs.data.vector.size;
+        type = toad_active_type(type, rhs, state->env);
+        const toad_type_t *item_type = type ? type->children : NULL;
+        size_t start = 0;
+        if (cursor && cursor->missing) {
+            start = cursor->path[depth].index;
+            item_type = cursor->path[depth].element;
+        }
+        for (size_t i = start; i < target->data.vector.count; ++i) {
+            toad_node_t *el = target->data.vector.elements[i];
+            if (el->type == TOAD_NODE_SPREAD) {
+                size_t n = i < length ? length - i : 0;
+                toad_value_t rest = list
+                    ? toad_val_list_ex(n ? rhs.data.list.items + i : NULL, n, 0)
+                    : toad_val_vec(n ? rhs.data.vector.data + i : NULL, n);
+                toad_type_t tail = {.kind = TOAD_TYPE_TUPLE, .name = "tuple",
+                                    .children = (toad_type_t *)item_type};
+                const toad_type_t *rest_type = type;
+                if (type && type->kind == TOAD_TYPE_TUPLE) {
+                    tail.result = type->result;
+                    rest_type = !item_type && type->result ? type->result : &tail;
+                }
+                return apply_pattern(el, toad_value_borrow(rest), state, rest_type, 1, depth + 1);
+            }
+            if (el->type != TOAD_NODE_NULL) {
+                toad_value_t value = {.type = TOAD_VAL_NULL};
+                if (i < length)
+                    value = list ? toad_list_get(&rhs, i) : toad_val_num(rhs.data.vector.data[i]);
+                const toad_type_t *element = item_type ? item_type : toad_tuple_tail(type);
+                value = toad_restore_packed_integer(element, value, env);
+                if (!apply_pattern(el, value, state, element, i < length, depth + 1)) {
+                    if (cursor && cursor->missing)
+                        cursor->path[depth] = (pattern_position_t){.index = i, .element = item_type};
+                    return 0;
+                }
+            }
+            if (item_type && type->kind == TOAD_TYPE_TUPLE) item_type = item_type->next;
+        }
+        return 1;
+    }
+    if (target->type == TOAD_NODE_MAP_LITERAL) {
+        if (!toad_value_is_object_like(&rhs)) {
+            throw_error(env, target, "Object destructuring requires a map or object");
+            return 0;
+        }
+        type = toad_active_type(type, rhs, state->env);
+        toad_node_t *rest = NULL;
+        size_t start = cursor && cursor->missing ? cursor->path[depth].index : 0;
+        for (size_t i = start; i < target->data.map_literal.count; ++i) {
+            const char *key = target->data.map_literal.keys[i];
+            toad_node_t *child = target->data.map_literal.values[i];
+            if (!key) {
+                rest = child;
+                continue;
+            }
+            const toad_value_t *slot = toad_map_get_ptr(&rhs, key);
+            toad_value_t value = slot ? toad_value_borrow(*slot)
+                                      : (toad_value_t){.type = TOAD_VAL_NULL};
+            if (!apply_pattern(child, value, state, pattern_field(type, key), slot != NULL, depth + 1)) {
+                if (cursor && cursor->missing) cursor->path[depth] = (pattern_position_t){.index = i};
+                return 0;
+            }
+        }
+        if (!rest) return 1;
+        toad_value_t remaining = toad_val_map();
+        toad_map_iter_t it = toad_map_iter_begin(&rhs);
+        const char *key;
+        toad_value_t value;
+        while (toad_map_iter_next(&it, &key, &value)) {
+            if (!toad_pattern_selects_key(target, key) && toad_map_set(&remaining, key, value) != 0) {
+                toad_value_destroy(&remaining);
+                throw_error(env, rest, "Cannot allocate object rest value");
+                return 0;
+            }
+        }
+        /* Rest keeps optional fields even when their current values are
+         * absent. pattern_target copies the projection before it escapes. */
+        toad_type_t projection = {.kind = TOAD_TYPE_RECORD, .name = "object"};
+        toad_type_t *fields = NULL;
+        int typed = type && type->kind == TOAD_TYPE_RECORD;
+        if (typed && type->children) {
+            size_t count = 0, bytes;
+            for (const toad_type_t *p = type->children; p; p = p->next) ++count;
+            if (!toad_size_mul(count, sizeof(*fields), &bytes) || !(fields = malloc(bytes))) {
+                toad_value_destroy(&remaining);
+                throw_error(env, rest, "Cannot allocate object rest type");
+                return 0;
+            }
+            toad_type_t **tail = &projection.children;
+            size_t index = 0;
+            for (const toad_type_t *p = type->children; p; p = p->next) {
+                if (toad_pattern_selects_key(target, p->key)) continue;
+                fields[index] = *p;
+                *tail = &fields[index++];
+                tail = &(*tail)->next;
+            }
+            *tail = NULL;
+        }
+        int ok = apply_pattern(rest, toad_value_borrow(remaining), state,
+                               typed ? &projection : NULL, 1, depth + 1);
+        free(fields);
+        toad_value_destroy(&remaining);
+        return ok;
+    }
+    throw_error(env, target, "Invalid destructuring target");
+    return 0;
+}
+
+void eval_destructure(toad_node_t *target, toad_value_t rhs, toad_env_t *env, int is_constant) {
+    pattern_state_t state = {.env = env, .owner = env, .constant = is_constant};
+    apply_pattern(target, rhs, &state, NULL, 1, 0);
+}
+
+static int begin_pattern(pattern_state_t *state, const toad_node_t *node,
+                         toad_env_t *env, toad_value_t *rhs) {
+    if (node->annotation && !toad_check_value(node->annotation, *rhs, env, node, "Destructuring"))
+        return 0;
+    int decl = node->data.destructuring.declaration;
+    toad_env_t *owner = decl == toad_TOKEN_VAR ? toad_env_function_scope(env) : env;
+    if (!eval_preserve_borrowed(rhs, env)) return 0;
+    *state = (pattern_state_t){.env = env, .owner = owner, .assign = !decl,
+                               .constant = node->data.destructuring.is_constant};
+    return 1;
+}
+
+static void run_pattern(pattern_state_t *state, const toad_node_t *node, toad_value_t rhs) {
+    toad_env_t *env = state->env;
+    if (apply_pattern(node->data.destructuring.targets, rhs, state, node->annotation, 1, 0)) {
+        for (size_t i = 0; i < state->count; ++i) {
+            pattern_write_t *write = &state->writes[i];
+            if (!toad_env_assign(env, write->name, toad_value_borrow(write->value))) {
+                if (!env->aborted && env->flow == toad_FLOW_NORMAL)
+                    throw_error(env, node, "Cannot assign '%s'", write->name);
+                break;
+            }
+        }
+    }
+    if (state->owner != env && state->owner->aborted) {
+        env->aborted = 1;
+        memcpy(env->error_msg, state->owner->error_msg, sizeof(env->error_msg));
+    }
+}
+
+static void release_pattern_writes(pattern_state_t *state) {
+    for (size_t i = 0; i < state->count; ++i) toad_value_destroy(&state->writes[i].value);
+    free(state->writes);
+}
+
+toad_value_t eval_store_pattern(const toad_node_t *node, toad_env_t *env, toad_value_t rhs) {
+    pattern_state_t state;
+    if (!begin_pattern(&state, node, env, &rhs)) {
+        toad_value_destroy(&rhs);
+        return toad_val_num(0);
+    }
+    run_pattern(&state, node, rhs);
+    release_pattern_writes(&state);
+    return rhs;
+}
+
+const toad_node_t *eval_resume_pattern(toad_pattern_cursor_t **cursor, const toad_node_t *node,
+                                      toad_env_t *env, toad_value_t *slot) {
+    toad_pattern_cursor_t *p = *cursor;
+    if (!p) {
+        p = calloc(1, sizeof(*p));
+        if (!p) {
+            throw_error(env, node, "Cannot retain destructuring state");
+            return NULL;
+        }
+        *cursor = p;
+        if (!begin_pattern(&p->state, node, env, slot)) return NULL;
+        p->state.cursor = p;
+        p->rhs = *slot;
+        *slot = (toad_value_t){.type = TOAD_VAL_NULL};
+    }
+    p->input = slot;
+    run_pattern(&p->state, node, p->rhs);
+    p->input = NULL;
+    toad_value_destroy(slot);
+    if (env->aborted || env->flow != toad_FLOW_NORMAL) return NULL;
+    if (p->missing) return p->missing->data.assignment.value;
+    *slot = p->rhs;
+    p->rhs = (toad_value_t){.type = TOAD_VAL_NULL};
+    return NULL;
+}
+
+void eval_release_pattern(toad_pattern_cursor_t *cursor, toad_env_t *env) {
+    for (size_t depth = cursor->capacity; depth; --depth) {
+        pattern_stream_t *stream = cursor->path[depth - 1].stream;
+        if (!stream) continue;
+        close_pattern_stream(stream, env);
+        free(stream);
+    }
+    release_pattern_writes(&cursor->state);
+    toad_value_destroy(&cursor->rhs);
+    free(cursor->path);
+    free(cursor);
 }
 
 // Symbol Table Implementation
-static void toad_env_init_storage(toad_env_t *env) {
+static void toad_env_init_storage(toad_env_t *env, toad_call_frame_t *frame) {
     if (env) {
         memset(env, 0, sizeof(toad_env_t));
 
-        // Environment-owned raw CSTL table; retain source-compatible capacity.
-        HTAB(toad_var_entry_t) *htab =
-            toad_var_entry_t_htab_new(SIZE_MAX);
-        env->vars = htab;
+        if (frame) {
+            if (init_var_table(&frame->vars, frame->slots)) env->vars = &frame->vars;
+        } else {
+            env->vars = toad_var_table_new();
+        }
         env->funcs = NULL;
 
         env->modules = NULL;
@@ -723,7 +1318,10 @@ static void toad_env_init_storage(toad_env_t *env) {
         env->return_value.type = TOAD_VAL_NUMBER;
         env->return_value.data.number = 0.0;
         env->parent = NULL;
-        mem_init(&env->arena, 65536); // 64KB initial
+        if (mem_init(&env->arena, 0) != 0) {
+            env->aborted = 1;
+            snprintf(env->error_msg, sizeof(env->error_msg), "failed to allocate scope arena");
+        }
 
         // Safety Limits Defaults
         env->max_recursion = 100;
@@ -732,19 +1330,18 @@ static void toad_env_init_storage(toad_env_t *env) {
         env->curr_loop_iterations = 0;
         env->max_nodes = 100000;
         env->curr_nodes = 0;
-        env->aborted = 0;
         env->max_external_value_bytes = 4U * 1024U * 1024U;
 
-        // Error reporting
-        env->error_msg[0] = '\0';
-        env->error_line = 0;
-        env->error_column = 0;
+        if (!env->vars && !env->aborted) {
+            env->aborted = 1;
+            snprintf(env->error_msg, sizeof(env->error_msg), "failed to allocate variable table");
+        }
     }
 }
 
-void toad_env_init_child(toad_env_t *env, toad_env_t *parent) {
+static void init_child(toad_env_t *env, toad_env_t *parent, toad_call_frame_t *frame) {
     if (!env || !parent) return;
-    toad_env_init_storage(env);
+    toad_env_init_storage(env, frame);
     env->parent = parent;
     env->eval_node = parent->eval_node;
     env->exec_script_body = parent->exec_script_body;
@@ -758,9 +1355,86 @@ void toad_env_init_child(toad_env_t *env, toad_env_t *parent) {
     env->max_external_value_bytes = parent->max_external_value_bytes;
 }
 
+static void check_return_contract(const toad_type_t *type, toad_value_t result,
+                                  toad_env_t *env, const toad_node_t *body,
+                                  const char *where, int predicate_matches) {
+    if (toad_check_value(type, result, env, body, where) && predicate_matches >= 0 &&
+        predicate_matches != !!result.data.boolean)
+        throw_error(env, body, "Type predicate disagrees with parameter '%s'", type->result->key);
+}
+
+/* Pure numeric callbacks use the usual AST evaluator. The plan is immutable
+ * and may be copied, so keep all mutable locals in this invocation. A kernel
+ * has its own node budget and still inherits its parent's safe points. */
+int toad_eval_scalar_lambda(toad_env_t *parent, const toad_node_t *lambda, const double *args,
+                            size_t count, double *out) {
+    if (!parent || !lambda || lambda->type != TOAD_NODE_FUNCTION_EXPRESSION ||
+        !args || !out || count != lambda->data.func_def.arg_count || parent->aborted ||
+        parent->flow == toad_FLOW_THROW) return 0;
+    toad_call_frame_t frame;
+    toad_env_t *local = &frame.env;
+    const toad_node_t *body = lambda->data.func_def.body;
+    init_child(local, parent, &frame);
+    local->max_nodes = UINT32_MAX;
+    local->max_loop_iterations = UINT32_MAX;
+    for (size_t i = 0; i < count && !local->aborted; ++i) {
+        const toad_node_t *param = lambda->data.func_def.arg_params[i];
+        toad_env_set_local(local, param->data.variable.name, toad_val_num(args[i]));
+    }
+    toad_value_t result = local->aborted ? toad_val_num(0) : toad_eval(body, local);
+    if (local->flow == toad_FLOW_RETURN) {
+        result = local->return_value;
+        local->flow = toad_FLOW_NORMAL;
+    }
+    if (!local->aborted && local->flow == toad_FLOW_NORMAL && body->annotation) {
+        const toad_type_t *type = body->annotation;
+        int matches = -1;
+        if (toad_is_predicate(type) && (size_t)type->result->literal.integer < count)
+            matches = toad_type_accepts(type->children, toad_val_num(args[type->result->literal.integer]), local);
+        check_return_contract(type, result, local, body, "Scalar callback return", matches);
+    }
+
+    int ok = 0;
+    if (local->aborted || local->flow == toad_FLOW_THROW) {
+        parent->aborted |= local->aborted;
+        if (local->flow == toad_FLOW_THROW) {
+            /* A thrown string can borrow the child error buffer. */
+            parent->flow = toad_FLOW_THROW;
+            parent->error_value = toad_value_clone_to_env(local->error_value, parent);
+            toad_value_destroy(&local->error_value);
+        }
+        if (local->error_msg[0])
+            snprintf(parent->error_msg, sizeof(parent->error_msg), "%s", local->error_msg);
+        if (local->error_line) {
+            parent->error_line = local->error_line;
+            parent->error_column = local->error_column;
+        }
+    } else if (local->flow == toad_FLOW_NORMAL) {
+        switch (result.type) {
+            case TOAD_VAL_NUMBER: *out = result.data.number; ok = 1; break;
+            case TOAD_VAL_INTEGER: *out = (double)result.data.integer; ok = 1; break;
+            case TOAD_VAL_BOOL: *out = result.data.boolean ? 1.0 : 0.0; ok = 1; break;
+            case TOAD_VAL_NULL: *out = 0.0; ok = 1; break;
+            default: break;
+        }
+    }
+    toad_value_destroy(&result);
+    toad_env_free(local);
+    return ok;
+}
+
+void toad_env_init_child(toad_env_t *env, toad_env_t *parent) {
+    init_child(env, parent, NULL);
+}
+
+void toad_env_init_block(toad_env_t *env, toad_env_t *parent) {
+    toad_env_init_child(env, parent);
+    if (env->vars) ((toad_var_table_t *)env->vars)->block_scope = 1;
+}
+
 void toad_env_init(toad_env_t *env) {
     if (env) {
-        toad_env_init_storage(env);
+        toad_env_init_storage(env, NULL);
 
         // Built-in constants (set_constant calls env_set internally)
         toad_env_set_constant(env, "pi", toad_val_num(3.14159265358979323846));
@@ -772,17 +1446,141 @@ void toad_env_init(toad_env_t *env) {
     }
 }
 
+static toad_env_t *capture_root(toad_env_t *env) {
+    while (env->parent) env = env->parent;
+    return env->closure_root ? env->closure_root : env;
+}
+
+/* Nested writes copy a changed container back into its binding. Direct
+ * writes can replace its first child in place without changing the binding.
+ * Watch only that selected slot, for the lifetime of the selection. No
+ * borrowed value or table entry is kept across user code. The root already
+ * serializes its callback and generator links with the closure-chain lock. */
+void toad_watch_collection(toad_env_t *env, toad_write_path_t *path) {
+    toad_var_table_t *owner = capture_root(env)->vars;
+    toad_closure_chain_acquire();
+    path->watching = 1;
+    path->watch_link = &owner->writes;
+    path->watch_next = owner->writes;
+    if (path->watch_next) path->watch_next->watch_link = &path->watch_next;
+    owner->writes = path;
+    atomic_store_explicit(&owner->has_writes, 1, memory_order_release);
+    toad_closure_chain_release();
+}
+
+int toad_collection_replaced(const toad_write_path_t *path) {
+    toad_closure_chain_acquire();
+    int replaced = path->replaced;
+    toad_closure_chain_release();
+    return replaced;
+}
+
+void toad_unwatch_collection(toad_write_path_t *path) {
+    toad_closure_chain_acquire();
+    *path->watch_link = path->watch_next;
+    if (path->watch_next) path->watch_next->watch_link = path->watch_link;
+    path->watching = 0;
+    toad_closure_chain_release();
+}
+
+void toad_note_collection_write(toad_env_t *env, uintptr_t identity, const char *key, size_t index) {
+    toad_var_table_t *owner = capture_root(env)->vars;
+    if (!atomic_load_explicit(&owner->has_writes, memory_order_acquire)) return;
+    toad_closure_chain_acquire();
+    for (toad_write_path_t *p = owner->writes; p; p = p->watch_next) {
+        const toad_write_step_t *first = p->steps;
+        if (first->identity != identity || p->replaced) continue;
+        if (key ? first->name && !strcmp(first->name, key) : !first->name && first->index == index)
+            p->replaced = 1;
+    }
+    if (!owner->writes) atomic_store_explicit(&owner->has_writes, 0, memory_order_release);
+    toad_closure_chain_release();
+}
+
+static int link_snapshot(toad_env_t *root, toad_env_t *scope) {
+    toad_closure_chain_acquire();
+    toad_var_table_t *owner = root->vars;
+    if (!owner || owner->serial == UINT64_MAX) {
+        toad_closure_chain_release();
+        return 0;
+    }
+    ((toad_var_table_t *)scope->vars)->serial = ++owner->serial;
+    scope->next_closure = root->next_closure;
+    scope->closure_root = root;
+    scope->ref_count = 1;
+    scope->closure_owner_tid = toad_current_tid();
+    root->next_closure = scope;
+    toad_closure_chain_release();
+    return 1;
+}
+
+/* Only a marker belonging to the running expression can move a saved
+ * value into the ordinary evaluator. Its source node remains immutable.
+ * The evaluator visits the selected operands from left to right. */
+toad_value_t eval_generator_operand(toad_env_t *env, const toad_node_t *marker) {
+    for (toad_env_t *scope = env; scope; scope = scope->parent) {
+        toad_var_table_t *vars = scope->vars;
+        if (!vars || !vars->generator) continue;
+        toad_coroutine_t *g = vars->generator;
+        if (g->state != TOAD_CORO_RUNNING || !g->frames) break;
+        toad_generator_expression_t *expr = ((toad_generator_frame_t *)g->frames)->expression;
+        if (!expr) break;
+        while (expr->read < expr->ready) {
+            toad_saved_operand_t *slot = &expr->slots[expr->read++];
+            if (marker == &slot->marker ||
+                (marker == &expr->spread_value && slot->marker.type == TOAD_NODE_SPREAD)) {
+                toad_value_t result = slot->value;
+                slot->value = (toad_value_t){.type = TOAD_VAL_NULL};
+                return result;
+            }
+        }
+        break;
+    }
+    return throw_error(env, marker, "yield requires a suspended generator operand");
+}
+
+/* A generator already owns a heap call frame, with env as the first field.
+ * Link that frame directly. Its one chain reference keeps both the frame and
+ * the generator header alive while unreachable cycles are being unlinked. */
+int toad_env_track_generator(toad_coroutine_t *g) {
+    toad_env_t *frame = g->env;
+    toad_var_table_t *vars = frame->vars;
+    vars->generator = g;
+    toad_generator_retain(g);
+    if (link_snapshot(capture_root(frame), frame)) return 1;
+    vars->generator = NULL;
+    toad_generator_release(g);
+    return 0;
+}
+
+/* Explicit completion detaches the live frame immediately. An abandoned
+ * generator is instead detached as part of the collector's candidate set. */
+void toad_env_untrack_generator(toad_coroutine_t *g) {
+    toad_env_t *frame = g->env;
+    toad_closure_chain_acquire();
+    toad_env_t **link = &frame->closure_root->next_closure;
+    while (*link && *link != frame) link = &(*link)->next_closure;
+    if (*link) *link = frame->next_closure;
+    frame->next_closure = NULL;
+    ((toad_var_table_t *)frame->vars)->generator = NULL;
+    toad_closure_chain_release();
+}
+
 toad_env_t *toad_env_snapshot_names(toad_env_t *env, const char *const *names,
-                                        size_t name_count) {
+                                     size_t name_count) {
     if (!env) return NULL;
-    toad_env_t *root = env;
-    while(root->parent) root = root->parent;
+    toad_env_t *root = capture_root(env);
 
     toad_env_t *new_env = (toad_env_t *)malloc(sizeof(toad_env_t));
     if (!new_env) return NULL;
 
     // Initialize with hash table
-    toad_env_init_storage(new_env);
+    toad_env_init_storage(new_env, NULL);
+    if (new_env->aborted) {
+        toad_env_free(new_env);
+        free(new_env);
+        return NULL;
+    }
     new_env->max_external_value_bytes = env->max_external_value_bytes;
     new_env->eval_node = env->eval_node;
     new_env->exec_script_body = env->exec_script_body;
@@ -794,63 +1592,224 @@ toad_env_t *toad_env_snapshot_names(toad_env_t *env, const char *const *names,
      * snapshots pass their free-variable list so repeated closure assignment
      * does not chain-capture the previous closure value. */
     toad_env_t *curr_old = env;
-    while (curr_old) {
+    while (curr_old && (!names || name_count)) {
         if (curr_old->vars) {
-            // Copy from hash table
-            HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)curr_old->vars;
-            HTAB_EL(toad_var_entry_t) *els_addr = VARR_ADDR(HTAB_EL(toad_var_entry_t), htab->els);
-            htab_size_t bound = htab->els_bound;
-
-            for (htab_size_t i = 0; i < bound; i++) {
-                if (els_addr[i].hash != HTAB_DELETED_HASH) {
-                    toad_var_entry_t entry = els_addr[i].el;
-                    if (names) {
-                        size_t n;
-                        int wanted = 0;
-                        for (n = 0; n < name_count; ++n) {
-                            if (names[n] && entry.name && strcmp(names[n], entry.name) == 0) {
-                                wanted = 1;
-                                break;
-                            }
-                        }
-                        if (!wanted) continue;
+            const toad_var_table_t *vars = curr_old->vars;
+            for (size_t slot = 0; slot < var_capacity(vars); ++slot) {
+                const toad_var_entry_t *entry =
+                    var_at(vars, slot);
+                if (!entry) continue;
+                if (names) {
+                    size_t n;
+                    for (n = 0; n < name_count; ++n) {
+                        if (names[n] && strcmp(names[n], entry->name) == 0) break;
                     }
-                    // Check if already exists in new_env via direct hash lookup
-                    HTAB(toad_var_entry_t) *new_htab = (HTAB(toad_var_entry_t)*)new_env->vars;
-                    toad_var_entry_t probe = { .name = entry.name };
-                    toad_var_entry_t found;
-                    int exists = HTAB_OP(toad_var_entry_t, do)(new_htab, probe, HTAB_FIND, &found);
-
-                    if (!exists) {
-                        toad_env_set_local_cloned(new_env, entry.name, entry.value);
-                        if (entry.is_constant) {
-                            toad_env_set_constant(new_env, entry.name, entry.value);
-                        }
-                    }
+                    if (n == name_count) continue;
+                }
+                if (toad_env_has(new_env, entry->name)) continue;
+                const toad_var_entry_t *slot_value = binding_slot_const(entry);
+                if (slot_value->uninitialized) continue;
+                if (!toad_env_bind_local(new_env, entry->name, slot_value->value,
+                                         slot_value->is_constant, TOAD_BIND_CLONE)) {
+                    toad_env_free(new_env);
+                    free(new_env);
+                    return NULL;
                 }
             }
         }
         curr_old = curr_old->parent;
     }
 
-    /* Attach to root's closure list. The chain owns one reference (ref_count
-     * starts at 1); function values and class methods add further references
-     * through toad_env_retain() and drop them through toad_env_release().
-     * toad_env_sweep_closures() reclaims snapshots with no live references. */
-    toad_closure_chain_acquire();
-    new_env->next_closure = root->next_closure;
-    new_env->closure_root = root;
-    new_env->ref_count = 1;
-    new_env->is_class_closure = 0;
-    new_env->closure_owner_tid = toad_current_tid();
-    root->next_closure = new_env;
-    toad_closure_chain_release();
-
+    if (!link_snapshot(root, new_env)) {
+        toad_env_free(new_env);
+        free(new_env);
+        return NULL;
+    }
     return new_env;
+}
+
+/* Never borrow a frame or a hash slot past its lifetime. Promotion runs
+ * under the context's execution lock. The local entry keeps its old owner
+ * until frame exit in case evaluation already borrowed the previous value. */
+static int share_binding(toad_env_t *scope, toad_env_t *source,
+                         toad_var_entry_t *entry, const char *name) {
+    if (!entry->cell) {
+        if (entry->contract && !entry->contract_pool &&
+            !store_contract(source, entry, name, entry->contract, 0)) return 0;
+        toad_cell_t *cell = calloc(1, sizeof(*cell));
+        if (!cell) return 0;
+        cell->owner = scope->closure_root ? scope->closure_root : capture_root(source);
+        cell->refs = 1;
+        cell->binding = *entry;
+        cell->binding.name = NULL;
+        if (source == cell->owner && !entry->is_borrowed) {
+            entry->value = (toad_value_t){.type = TOAD_VAL_NULL};
+        } else {
+            cell->binding.value = toad_value_clone_to_env(entry->value, cell->owner);
+            if (cell->owner->aborted) {
+                free(cell);
+                return 0;
+            }
+            cell->binding.is_borrowed = 0;
+        }
+        entry->cell = cell;
+        ((toad_var_table_t *)source->vars)->captured = 1;
+        entry->contract = NULL;
+        entry->contract_pool = NULL;
+    }
+    if (entry->cell->refs == SIZE_MAX) return 0;
+    toad_var_entry_t alias = {.name = strdup(name), .cell = entry->cell,
+                              .value.type = TOAD_VAL_NULL};
+    if (!alias.name || hash_map_put(scope->vars, &alias.name, &alias) != STL_OK) {
+        free(alias.name);
+        return 0;
+    }
+    ++entry->cell->refs;
+    return 1;
+}
+
+/* A method signature names the class/interface that existed at declaration
+ * time. Preserve that identity separately from mutable lexical bindings. */
+static int capture_signature(toad_env_t *scope, toad_env_t *env,
+                             toad_node_t *const *params, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+        const toad_node_t *param = params[i];
+        const char *name = toad_method_parameter_type(param);
+        if (!name || hash_map_contains(scope->vars, &name)) continue;
+        toad_value_t value = toad_env_get(env, name);
+        if (value.type == TOAD_VAL_CLASS &&
+            !toad_env_bind_local(scope, name, value, 1, TOAD_BIND_CLONE)) return 0;
+    }
+    return 1;
+}
+
+static int capture_class_signatures(toad_env_t *scope, toad_env_t *env, const toad_node_t *node) {
+    const toad_node_t *ctor = node->data.class_def.constructor;
+    if (ctor && !capture_signature(scope, env, ctor->data.func_def.arg_params,
+                                   ctor->data.func_def.arg_count)) return 0;
+    for (int is_static = 0; is_static < 2; ++is_static) {
+        size_t count = is_static ? node->data.class_def.static_method_count
+                                 : node->data.class_def.method_count;
+        toad_node_t **methods = is_static ? node->data.class_def.static_methods
+                                          : node->data.class_def.methods;
+        for (size_t i = 0; i < count; ++i) {
+            const toad_node_t *method = methods[i];
+            if (method && method->type == TOAD_NODE_METHOD &&
+                !capture_signature(scope, env, method->data.method.arg_params,
+                                   method->data.method.arg_count)) return 0;
+        }
+    }
+    return 1;
+}
+
+static toad_env_t *new_capture_scope(toad_env_t *env) {
+    static const char *const empty[] = {NULL};
+    toad_env_t *scope = toad_env_snapshot_names(env, empty, 0);
+    if (!scope) return NULL;
+    scope->parent = scope->closure_root;
+    /* A loaded module, like the root, stays alive until its context is
+     * destroyed. Keep private declarations in that lexical namespace. */
+    for (toad_env_t *outer = env; outer && outer != scope->closure_root; outer = outer->parent) {
+        if (outer->vars && ((toad_var_table_t *)outer->vars)->module_scope) {
+            scope->parent = outer;
+            break;
+        }
+    }
+    return scope;
+}
+
+static int capture_names(toad_env_t *scope, toad_env_t *env, const toad_node_t *node) {
+    toad_var_table_t *vars = scope->vars;
+    const toad_type_t *args = toad_env_type_arguments(env);
+    if (args && !vars->type_arguments &&
+        !(vars->type_arguments = toad_type_copy(args, &scope->arena))) return 0;
+    if (node->type == TOAD_NODE_CLASS_DEF && !capture_class_signatures(scope, env, node))
+        return 0;
+    /* Global declarations resolve even forward references at call time. */
+    if (env == scope->parent && (eval_named_declaration(node) || node->type == TOAD_NODE_CLASS_DEF))
+        return 1;
+    mem_pool_t scratch;
+    if (mem_init(&scratch, 0) != 0) return 0;
+    char **names = node->type == TOAD_NODE_CLASS_DEF
+        ? toad_collect_closure_free_vars(node, NULL, 0, &scratch)
+        : toad_collect_closure_free_vars(node->data.func_def.body,
+            node->data.func_def.arg_params, node->data.func_def.arg_count, &scratch);
+    int ok = names != NULL;
+    for (size_t i = 0; ok && names[i]; ++i) {
+        /* Ordinary methods bind their receiver at the call site. Arrows
+         * instead capture the enclosing method's receiver like a local. */
+        if (!strcmp(names[i], "this") && node->type != TOAD_NODE_CLASS_DEF &&
+            node->data.func_def.body && node->data.func_def.body->type == TOAD_NODE_BLOCK &&
+            node->data.func_def.body->data.block.bind_receiver) continue;
+        if ((node->type == TOAD_NODE_CLASS_DEF &&
+             (strcmp(names[i], "this") == 0 || !strcmp(names[i], node->data.class_def.name))) ||
+            var_local(scope->vars, names[i])) continue;
+        toad_env_t *source = NULL;
+        toad_var_entry_t *entry = toad_env_find_binding(env, names[i], &source);
+        if (!entry) continue;
+        /* A captured instance retains its class and the prototype chain.
+         * The lexical declaring class controls private access and super. */
+        if (!strcmp(names[i], "this") && env->current_class &&
+            binding_slot(entry)->value.type == TOAD_VAL_INSTANCE)
+            scope->current_class = env->current_class;
+        /* A self-reference is weak only inside its own declaration group.
+         * An escaping child needs an independent owner of the outer group. */
+        if (entry->is_borrowed && entry->value.type == TOAD_VAL_FUNCTION &&
+            entry->value.data.function.closure_env == source)
+            ok = toad_env_bind_local(scope, names[i], entry->value, 1, TOAD_BIND_STORE);
+        else
+            ok = share_binding(scope, source, entry, names[i]);
+    }
+    mem_destroy(&scratch);
+    return ok;
+}
+
+toad_env_t *toad_capture_function(toad_env_t *env, const toad_node_t *node) {
+    toad_env_t *scope = new_capture_scope(env);
+    return scope && capture_names(scope, env, node) ? scope : NULL;
+}
+
+/* All functions declared in the same block share one owned syntax arena
+ * and one set of captures. Sibling references never own that arena. */
+int toad_bind_local_functions(toad_env_t *env, const toad_node_t *block) {
+    toad_env_t *scope = new_capture_scope(env);
+    if (!scope) goto fail;
+    for (size_t i = 0; i < block->data.block.count; ++i) {
+        const toad_node_t *stmt = block->data.block.statements[i];
+        if (!eval_named_declaration(stmt)) continue;
+        const char *name = stmt->data.func_def.name;
+        toad_node_t *fn = toad_node_copy(stmt, &scope->arena);
+        if (!fn || !fn->data.func_def.body) goto fail;
+        toad_value_t value = {.type = TOAD_VAL_FUNCTION, .ownership = TOAD_VALUE_BORROWED};
+        value.data.function.arg_params = fn->data.func_def.arg_params;
+        value.data.function.arg_count = fn->data.func_def.arg_count;
+        value.data.function.body = fn->data.func_def.body;
+        value.data.function.closure_env = scope;
+        value.data.function.access_level = TOAD_ACCESS_PUBLIC;
+        if (!toad_env_bind_local(scope, name, value, 1, TOAD_BIND_BORROW) ||
+            !toad_env_bind_local(env, name, value, 1, TOAD_BIND_STORE)) goto fail;
+    }
+    for (size_t i = 0; i < block->data.block.count; ++i) {
+        const toad_node_t *stmt = block->data.block.statements[i];
+        if (eval_named_declaration(stmt) && !capture_names(scope, env, stmt)) goto fail;
+    }
+    return 1;
+fail:
+    if (!env->aborted) throw_error(env, block, "Failed to capture local function declarations");
+    return 0;
 }
 
 toad_env_t *toad_env_snapshot(toad_env_t *env) {
     return toad_env_snapshot_names(env, NULL, 0);
+}
+
+toad_env_t *toad_env_module_scope(toad_env_t *root) {
+    toad_env_t *scope = toad_env_snapshot(root);
+    if (scope) {
+        ((toad_var_table_t *)scope->vars)->module_scope = 1;
+        toad_env_retain(scope);
+    }
+    return scope;
 }
 
 void toad_env_retain(toad_env_t *env) {
@@ -882,44 +1841,261 @@ void toad_env_release(toad_env_t *env) {
      * thread, which is safe when timer/task callbacks run concurrently. */
 }
 
-void toad_env_sweep_closures(toad_env_t *root) {
-    uintptr_t tid = toad_current_tid();
-    toad_env_t *swept = NULL;
-    toad_env_t **link;
-
-    if (!root) return;
-
-    /* Reclaim only snapshots created by the calling thread. ref_count == 1
-     * means only the chain owns it; ref_count == 0 means a dropped reference
-     * is pending collection. Either way no function value or method references
-     * this snapshot anymore. The owner-thread filter keeps a sweeping thread
-     * from racing with another thread that is mid-way between creating a
-     * snapshot and storing (and thus retaining) it.
-     * Unlink under the chain lock; release outside it because
-     * toad_env_free() re-enters the lock while dropping the references held
-     * by the snapshot's own variables. */
+/* Rebinding a named function or a closure variable inside a loop must
+ * release the old scope before the end-of-run sweep. Only unlink that
+ * binding, leaving other in-flight temporaries on the owner thread alone. */
+void toad_release_function_binding(toad_env_t *scope) {
+    if (!scope) return;
+    int reclaim = 0;
     toad_closure_chain_acquire();
-    link = &root->next_closure;
-    while (*link) {
-        toad_env_t *closure = *link;
-        toad_env_t *next = closure->next_closure;
-        if (closure->closure_owner_tid == tid && closure->ref_count <= 1) {
-            *link = next;
-            closure->next_closure = swept;
-            swept = closure;
-        } else {
-            link = &closure->next_closure;
+    if (scope->ref_count > 0 && --scope->ref_count == 1 && scope->closure_root &&
+        !scope->is_class_closure && scope->closure_owner_tid == toad_current_tid()) {
+        toad_env_t **link = &scope->closure_root->next_closure;
+        while (*link && *link != scope) link = &(*link)->next_closure;
+        if (*link) {
+            *link = scope->next_closure;
+            scope->next_closure = NULL;
+            reclaim = 1;
         }
     }
     toad_closure_chain_release();
-
-    while (swept) {
-        toad_env_t *closure = swept;
-        swept = closure->next_closure;
-        closure->next_closure = NULL;
-        toad_env_free(closure);
-        free(closure);
+    if (reclaim) {
+        toad_env_free(scope);
+        free(scope);
     }
+}
+
+/* The execution lock protects bindings. The chain lock covers all snapshot
+ * references for this trial. Subtract only edges owned by the candidate set.
+ * A cell also held by a root, a live frame or another thread is external.
+ * Script objects and suspended generators share the same reachability walk.
+ * Live calls, tasks and native handles remain roots. No callbacks run here. */
+static int sweep_candidate(toad_env_t *scope, toad_env_t *root, uintptr_t tid) {
+    return scope && scope->vars && scope->closure_root == root &&
+           scope->closure_owner_tid == tid && ((toad_var_table_t *)scope->vars)->sweeping;
+}
+
+static void mark_scope(toad_env_t *scope, toad_env_t **pending) {
+    toad_var_table_t *vars = scope->vars;
+    if (vars->marked) return;
+    vars->marked = 1;
+    vars->pending = *pending;
+    *pending = scope;
+}
+
+static void visit_scope_ref(toad_env_t *target, toad_env_t *root, uintptr_t tid,
+                            toad_env_t **pending) {
+    if (!sweep_candidate(target, root, tid)) return;
+    toad_var_table_t *vars = target->vars;
+    if (pending) mark_scope(target, pending);
+    else if (vars->trial_refs) --vars->trial_refs;
+}
+
+/* Containers are copied by value. Only owned reference slots contribute a
+ * reference. At the traversal limit leave deeper references external, as
+ * with opaque host values. */
+static void visit_capture_value(toad_value_t *value, toad_env_t *root, uintptr_t tid,
+                                toad_env_t **pending, unsigned depth) {
+    if (!value || value->ownership != TOAD_VALUE_OWNED || depth > 64u) return;
+    if (value->type == TOAD_VAL_FUNCTION || toad_is_oop_value(value->type)) {
+        toad_env_t *target;
+        if (value->type == TOAD_VAL_FUNCTION) target = value->data.function.closure_env;
+        else {
+            if (!value->storage) return;
+            memcpy(&target, mem_buffer_const_data(value->storage), sizeof(target));
+        }
+        visit_scope_ref(target, root, tid, pending);
+    } else if (value->type == TOAD_VAL_COROUTINE) {
+        toad_coroutine_t *g = value->data.coroutine.coro;
+        if (g) visit_scope_ref(g->env, root, tid, pending);
+    } else if (value->type == TOAD_VAL_LIST || value->type == TOAD_VAL_SET) {
+        for (size_t i = 0; i < value->data.list.count; ++i)
+            visit_capture_value(&value->data.list.items[i], root, tid, pending, depth + 1);
+    } else if (toad_value_is_object_like(value)) {
+        toad_map_iter_t it = toad_map_iter_begin(value);
+        const char *key;
+        while (toad_map_iter_next(&it, &key, NULL))
+            visit_capture_value(toad_map_get_ptr(value, key), root, tid, pending, depth + 1);
+    }
+}
+
+typedef struct {
+    toad_env_t *root;
+    uintptr_t tid;
+    toad_env_t **pending;
+} capture_visitor_t;
+
+static void visit_field_capture(toad_value_t *value, void *context) {
+    capture_visitor_t *visitor = context;
+    visit_capture_value(value, visitor->root, visitor->tid, visitor->pending, 0);
+}
+
+static void visit_object_fields(toad_value_t object, toad_instance_field_visitor_t visitor, void *ctx) {
+    if (object.type == TOAD_VAL_CLASS) {
+        toad_class_t *klass = object.data.class_val.klass;
+        toad_class_foreach_static_field(klass, visitor, ctx);
+        for (size_t i = 0; i < klass->instance_field_count; ++i)
+            if (klass->instance_field_has_default[i])
+                visitor(&klass->instance_field_defaults[i], ctx);
+    } else {
+        toad_instance_foreach_field(object.data.instance_val.instance, visitor, ctx);
+    }
+}
+
+static void reset_cell_trials(toad_var_table_t *vars) {
+    if (!vars) return;
+    for (size_t i = 0, end = var_capacity(vars); i < end; ++i) {
+        const toad_var_entry_t *entry = var_at(vars, i);
+        if (entry && entry->cell) entry->cell->trial_refs = entry->cell->refs;
+    }
+}
+
+static void visit_capture_edges(toad_env_t *scope, toad_env_t *root, uintptr_t tid,
+                                toad_env_t **pending) {
+    toad_var_table_t *vars = scope->vars;
+    if (vars->generator) {
+        /* The definition is retained once at call entry. Each suspended
+         * block has its own variable table. The active pointer is an alias. */
+        visit_scope_ref(scope->parent, root, tid, pending);
+        for (toad_coro_frame_t *b = vars->generator->frames; b; b = b->next) {
+            toad_generator_frame_t *f = (toad_generator_frame_t *)b;
+            if (f->scope && f->scope->vars) visit_capture_edges(f->scope, root, tid, pending);
+            visit_capture_value(&f->iterator.collection, root, tid, pending, 0);
+            visit_capture_value(&f->pending, root, tid, pending, 0);
+            if (f->pattern) {
+                visit_capture_value(&f->pattern->rhs, root, tid, pending, 0);
+                for (size_t i = 0; i < f->pattern->capacity; ++i) {
+                    pattern_stream_t *stream = f->pattern->path[i].stream;
+                    if (!stream) continue;
+                    visit_capture_value(&stream->iterator.collection, root, tid, pending, 0);
+                    visit_capture_value(&stream->item, root, tid, pending, 0);
+                }
+                for (size_t i = 0; i < f->pattern->state.count; ++i)
+                    visit_capture_value(&f->pattern->state.writes[i].value, root, tid, pending, 0);
+            }
+            if (f->expression) {
+                for (size_t i = 0; i < f->expression->ready; ++i)
+                    visit_capture_value(&f->expression->slots[i].value, root, tid, pending, 0);
+                toad_write_path_t *write = f->expression->write;
+                if (write && write->steps)
+                    for (size_t i = 0; i < write->count; ++i)
+                        visit_capture_value(&write->steps[i].snapshot, root, tid, pending, 0);
+            }
+        }
+    }
+    if (vars->object) {
+        capture_visitor_t visitor = {root, tid, pending};
+        visit_object_fields(*vars->object, visit_field_capture, &visitor);
+    }
+    for (size_t i = 0, end = var_capacity(vars); i < end; ++i) {
+        toad_var_entry_t *entry = (toad_var_entry_t *)var_at(vars, i);
+        if (!entry) continue;
+        if (entry->cell) {
+            toad_cell_t *cell = entry->cell;
+            if (pending) {
+                if (cell->trial_refs) continue;
+                cell->trial_refs = 1;
+            } else if (--cell->trial_refs) continue;
+            entry = &cell->binding;
+        }
+        if (!entry->is_borrowed)
+            visit_capture_value(&entry->value, root, tid, pending, 0);
+    }
+}
+
+/* Only allocations newer than the caller's checkpoint are candidates.
+ * An outer expression may still have borrowed, unpublished temporaries.
+ * The newest-first list lets nested loops skip all older snapshots. */
+static int newer_snapshot(toad_env_t *s, uint64_t before) {
+    return s && s->vars && ((toad_var_table_t *)s->vars)->serial > before;
+}
+
+static void sweep_snapshots(toad_env_t *root, toad_gc_window_t *window) {
+    if (!root || !root->vars) return;
+    uintptr_t tid = toad_current_tid();
+    uint64_t before = window ? window->before : 0;
+    toad_env_t *swept = NULL, *pending = NULL;
+    toad_closure_chain_acquire();
+    if (window) {
+        uint64_t serial = ((toad_var_table_t *)root->vars)->serial;
+        if (serial - window->checked < window->threshold) {
+            toad_closure_chain_release();
+            return;
+        }
+        window->checked = serial;
+    }
+    for (toad_env_t *s = root->next_closure; newer_snapshot(s, before); s = s->next_closure) {
+        if (s->closure_owner_tid != tid) continue;
+        toad_var_table_t *vars = s->vars;
+        vars->sweeping = 1;
+        vars->marked = 0;
+        vars->trial_refs = s->ref_count > 1 ? (size_t)s->ref_count - 1 : 0;
+        if (vars->object)
+            vars->trial_refs += mem_buffer_ref_count(vars->object->storage) - 1u;
+        reset_cell_trials(vars);
+        if (vars->generator) {
+            vars->trial_refs += (size_t)(vars->generator->ref_count - 1);
+            for (toad_coro_frame_t *b = vars->generator->frames; b; b = b->next) {
+                toad_env_t *scope = ((toad_generator_frame_t *)b)->scope;
+                if (scope) reset_cell_trials(scope->vars);
+            }
+        }
+    }
+    for (toad_env_t *s = root->next_closure; newer_snapshot(s, before); s = s->next_closure)
+        if (sweep_candidate(s, root, tid)) visit_capture_edges(s, root, tid, NULL);
+    for (toad_env_t *s = root->next_closure; newer_snapshot(s, before); s = s->next_closure)
+        if (sweep_candidate(s, root, tid) && ((toad_var_table_t *)s->vars)->trial_refs)
+            mark_scope(s, &pending);
+    while (pending) {
+        toad_env_t *scope = pending;
+        toad_var_table_t *vars = scope->vars;
+        pending = vars->pending;
+        vars->pending = NULL;
+        visit_capture_edges(scope, root, tid, &pending);
+    }
+    uint64_t live = 0;
+    toad_env_t **link = &root->next_closure;
+    while (newer_snapshot(*link, before)) {
+        toad_env_t *scope = *link;
+        toad_var_table_t *vars = scope->vars;
+        if (vars->sweeping && !vars->marked) {
+            *link = scope->next_closure;
+            scope->next_closure = swept;
+            swept = scope;
+        } else {
+            if (vars->sweeping) ++live;
+            link = &scope->next_closure;
+        }
+        vars->sweeping = 0;
+    }
+    toad_closure_chain_release();
+
+    /* A growing collection of live callbacks should take linear total mark
+     * work. Wait for at least as many allocations as survived this pass. */
+    if (window) window->threshold = live > TOAD_GC_BATCH ? live : TOAD_GC_BATCH;
+    if (swept) {
+        toad_env_free(swept);
+        free(swept);
+    }
+}
+
+void toad_env_sweep_closures(toad_env_t *root) {
+    sweep_snapshots(root, NULL);
+}
+
+toad_gc_window_t toad_gc_begin(toad_env_t *env) {
+    if (!env) return (toad_gc_window_t){0};
+    toad_env_t *root = capture_root(env);
+    if (!root->vars) return (toad_gc_window_t){0};
+    toad_closure_chain_acquire();
+    uint64_t serial = ((toad_var_table_t *)root->vars)->serial;
+    toad_closure_chain_release();
+    return (toad_gc_window_t){root, serial, serial, TOAD_GC_BATCH, TOAD_GC_BATCH};
+}
+
+void toad_gc_collect_batch(toad_gc_window_t *window) {
+    window->remaining = TOAD_GC_BATCH;
+    sweep_snapshots(window->root, window);
 }
 
 static size_t toad_add_bytes_sat(size_t total, size_t add) {
@@ -927,13 +2103,89 @@ static size_t toad_add_bytes_sat(size_t total, size_t add) {
     return total + add;
 }
 
+static int grow_value_array(toad_value_t **vals, size_t *cap, size_t needed);
+static size_t toad_env_retained_bytes_inner(const toad_env_t *env, toad_measure_t *seen,
+                                             size_t depth);
+
 static size_t toad_value_retained_bytes_inner(const toad_value_t *value,
-                                              toad_release_state_t *seen,
+                                              toad_measure_t *seen,
                                               size_t depth) {
     size_t total = 0;
-    if (!value || !seen || depth > 64u) return 0;
+    if (!value || !seen) return 0;
+    /* Defer deep subtrees instead of silently dropping them or relying on
+     * an unbounded C stack. All pending views borrow from the locked walk. */
+    if (depth >= TOAD_MEASURE_BATCH_DEPTH) {
+        if (seen->count == SIZE_MAX ||
+            !grow_value_array(&seen->pending, &seen->capacity, seen->count + 1))
+            return SIZE_MAX;
+        seen->pending[seen->count++] = toad_value_borrow(*value);
+        return 0;
+    }
 
     switch (value->type) {
+        case TOAD_VAL_COROUTINE: {
+            toad_coroutine_t *g = value->data.coroutine.coro;
+            if (!g || !ptr_set_mark_seen(&seen->generators, g)) return 0;
+            total = toad_generator_storage_bytes(g);
+            if (g->env) {
+                total = toad_add_bytes_sat(total, sizeof(toad_call_frame_t));
+                total = toad_add_bytes_sat(total, toad_env_retained_bytes_inner(g->env, seen, depth + 1));
+            }
+            for (toad_coro_frame_t *base = g->frames; base; base = base->next) {
+                toad_generator_frame_t *f = (toad_generator_frame_t *)base;
+                total = toad_add_bytes_sat(total, sizeof(*f));
+                if (f->scope) {
+                    total = toad_add_bytes_sat(total, sizeof(*f->scope));
+                    total = toad_add_bytes_sat(total, toad_env_retained_bytes_inner(f->scope, seen, depth + 1));
+                }
+                total = toad_add_bytes_sat(total,
+                    toad_value_retained_bytes_inner(&f->iterator.collection, seen, depth + 1));
+                total = toad_add_bytes_sat(total,
+                    toad_value_retained_bytes_inner(&f->pending, seen, depth + 1));
+                const toad_pattern_cursor_t *pattern = f->pattern;
+                if (pattern) {
+                    total = toad_add_bytes_sat(total, sizeof(*pattern));
+                    total = toad_add_bytes_sat(total, pattern->capacity * sizeof(*pattern->path));
+                    for (size_t i = 0; i < pattern->capacity; ++i) {
+                        const pattern_stream_t *stream = pattern->path[i].stream;
+                        if (!stream) continue;
+                        total = toad_add_bytes_sat(total, sizeof(*stream));
+                        total = toad_add_bytes_sat(total,
+                            toad_value_retained_bytes_inner(&stream->iterator.collection, seen, depth + 1));
+                        total = toad_add_bytes_sat(total,
+                            toad_value_retained_bytes_inner(&stream->item, seen, depth + 1));
+                    }
+                    total = toad_add_bytes_sat(total,
+                        pattern->state.capacity * sizeof(*pattern->state.writes));
+                    total = toad_add_bytes_sat(total,
+                        toad_value_retained_bytes_inner(&pattern->rhs, seen, depth + 1));
+                    for (size_t i = 0; i < pattern->state.count; ++i)
+                        total = toad_add_bytes_sat(total,
+                            toad_value_retained_bytes_inner(&pattern->state.writes[i].value, seen, depth + 1));
+                }
+                const toad_generator_expression_t *expr = f->expression;
+                if (expr) {
+                    total = toad_add_bytes_sat(total, sizeof(*expr) + expr->count * sizeof(*expr->slots));
+                    total = toad_add_bytes_sat(total, expr->item_count * sizeof(*expr->items));
+                    const toad_write_path_t *write = expr->write;
+                    if (write) total = toad_add_bytes_sat(total, sizeof(*write));
+                    if (write && write->steps) {
+                        total = toad_add_bytes_sat(total, write->count * sizeof(*write->steps));
+                        for (size_t i = 0; i < write->count; ++i) {
+                            const toad_write_step_t *step = &write->steps[i];
+                            if (step->owned_key)
+                                total = toad_add_bytes_sat(total, strlen(step->owned_key) + 1);
+                            total = toad_add_bytes_sat(total,
+                                toad_value_retained_bytes_inner(&step->snapshot, seen, depth + 1));
+                        }
+                    }
+                    for (size_t i = 0; i < expr->ready; ++i)
+                        total = toad_add_bytes_sat(total, toad_value_retained_bytes_inner(
+                            &expr->slots[i].value, seen, depth + 1));
+                }
+            }
+            return total;
+        }
         case TOAD_VAL_MAP:
         case TOAD_VAL_OBJECT: {
             if (!value->data.map.htab) return 0;
@@ -977,58 +2229,123 @@ static size_t toad_value_retained_bytes_inner(const toad_value_t *value,
     }
 }
 
-size_t toad_value_retained_bytes(const toad_value_t *value) {
-    toad_release_state_t seen;
-    size_t total;
-    if (!value) return 0;
-    memset(&seen, 0, sizeof(seen));
-    total = toad_value_retained_bytes_inner(value, &seen, 0);
-    toad_release_state_destroy(&seen);
+static size_t drain_measurement(toad_measure_t *seen, size_t total) {
+    while (seen->count && total != SIZE_MAX) {
+        /* Visiting a value may grow pending, invalidating its old slots. */
+        toad_value_t value = seen->pending[--seen->count];
+        total = toad_add_bytes_sat(total, toad_value_retained_bytes_inner(&value, seen, 0));
+    }
     return total;
 }
 
-static size_t toad_env_retained_bytes_inner(const toad_env_t *env, toad_release_state_t *seen) {
+static size_t finish_measurement(toad_measure_t *seen, size_t total) {
+    total = drain_measurement(seen, total);
+    if (seen->cells.failed || seen->generators.failed || seen->lists.failed || seen->maps.failed)
+        total = SIZE_MAX;
+    free(seen->pending);
+    ptr_set_destroy(&seen->cells);
+    ptr_set_destroy(&seen->generators);
+    ptr_set_destroy(&seen->lists);
+    ptr_set_destroy(&seen->maps);
+    return total;
+}
+
+size_t toad_value_retained_bytes(const toad_value_t *value) {
+    toad_measure_t seen = {0};
+    return finish_measurement(&seen, toad_value_retained_bytes_inner(value, &seen, 0));
+}
+
+typedef struct {
+    toad_measure_t *seen;
+    size_t bytes;
+    size_t depth;
+} field_bytes_t;
+
+static void count_field_bytes(toad_value_t *field, void *context) {
+    field_bytes_t *usage = context;
+    usage->bytes = toad_add_bytes_sat(usage->bytes,
+        toad_value_retained_bytes_inner(field, usage->seen, usage->depth));
+}
+
+static size_t toad_env_retained_bytes_inner(const toad_env_t *env, toad_measure_t *seen,
+                                             size_t depth) {
     size_t total;
-    const HTAB(toad_var_entry_t) *htab;
+    const toad_var_table_t *vars;
     if (!env || !seen) return 0;
     total = mem_pool_total_used(&env->arena);
-    htab = (const HTAB(toad_var_entry_t) *)env->vars;
-    if (!htab) return total;
-    for (size_t slot = 0; slot < hash_map_capacity(&htab->map); ++slot) {
+    vars = env->vars;
+    if (!vars) return total;
+    if (!vars->slots) total = toad_add_bytes_sat(total, sizeof(*vars));
+    total = toad_add_bytes_sat(total, toad_table_storage_bytes(&vars->map));
+    if (vars->object) {
+        field_bytes_t fields = {seen, toad_object_storage_bytes(*vars->object), depth};
+        visit_object_fields(*vars->object, count_field_bytes, &fields);
+        total = toad_add_bytes_sat(total, fields.bytes);
+    }
+    for (size_t slot = 0; slot < var_capacity(vars); ++slot) {
         const toad_var_entry_t *entry =
-            (const toad_var_entry_t *)hash_map_value_at_const(&htab->map, slot);
-        if (!entry || entry->is_borrowed) continue;
+            var_at(vars, slot);
+        if (!entry) continue;
+        if (slot >= vars->count && entry->name)
+            total = toad_add_bytes_sat(total, strlen(entry->name) + 1);
+        if (entry->cell) {
+            if (!ptr_set_mark_seen(&seen->cells, entry->cell)) continue;
+            total = toad_add_bytes_sat(total, sizeof(toad_cell_t));
+            entry = binding_slot_const(entry);
+            if (entry->value.storage && mem_buffer_pool(entry->value.storage) != &env->arena &&
+                mem_buffer_pool(entry->value.storage) != seen->owner_arena)
+                total = toad_add_bytes_sat(total, mem_buffer_used(entry->value.storage));
+            if (entry->value.storage_aux && mem_buffer_pool(entry->value.storage_aux) != &env->arena &&
+                mem_buffer_pool(entry->value.storage_aux) != seen->owner_arena)
+                total = toad_add_bytes_sat(total, mem_buffer_used(entry->value.storage_aux));
+        }
+        if (entry->contract_pool)
+            total = toad_add_bytes_sat(total, mem_pool_total_used(entry->contract_pool));
+        if (entry->is_borrowed) continue;
         total = toad_add_bytes_sat(total,
-                                   toad_value_retained_bytes_inner(&entry->value, seen, 0));
+                                   toad_value_retained_bytes_inner(&entry->value, seen, depth));
         if (total == SIZE_MAX) return SIZE_MAX;
     }
     return total;
 }
 
 size_t toad_env_retained_bytes(const toad_env_t *env) {
-    toad_release_state_t seen;
-    size_t total;
-    if (!env) return 0;
-    memset(&seen, 0, sizeof(seen));
-    total = toad_env_retained_bytes_inner(env, &seen);
-    toad_release_state_destroy(&seen);
-    return total;
+    toad_measure_t seen = {.owner_arena = env ? &env->arena : NULL};
+    return finish_measurement(&seen, toad_env_retained_bytes_inner(env, &seen, 0));
+}
+
+/* Cells and suspended generators can be reached through root bindings,
+ * nested objects and the snapshot chain. Use one set of identities for all
+ * of them, including generators held solely by a native caller. */
+static size_t measure_context(const toad_env_t *root, int include_root) {
+    if (!root) return 0;
+    toad_measure_t seen = {.owner_arena = &root->arena};
+    size_t root_bytes = toad_env_retained_bytes_inner(root, &seen, 0);
+    if (!include_root) root_bytes = drain_measurement(&seen, root_bytes);
+    size_t total = root_bytes;
+    toad_closure_chain_acquire();
+    for (const toad_env_t *scope = root->next_closure; scope && total != SIZE_MAX;
+         scope = scope->next_closure) {
+        const toad_var_table_t *vars = scope->vars;
+        if (vars && vars->generator) {
+            toad_value_t value = {.type = TOAD_VAL_COROUTINE, .data.coroutine.coro = vars->generator};
+            total = toad_add_bytes_sat(total, toad_value_retained_bytes_inner(&value, &seen, 0));
+        } else {
+            total = toad_add_bytes_sat(total, sizeof(*scope));
+            total = toad_add_bytes_sat(total, toad_env_retained_bytes_inner(scope, &seen, 0));
+        }
+    }
+    total = finish_measurement(&seen, total);
+    toad_closure_chain_release();
+    return include_root || total == SIZE_MAX ? total : total - root_bytes;
+}
+
+size_t toad_context_retained_bytes(const toad_env_t *root) {
+    return measure_context(root, 1);
 }
 
 size_t toad_env_closure_chain_bytes(const toad_env_t *root) {
-    toad_release_state_t seen;
-    size_t total = 0;
-    if (!root) return 0;
-    memset(&seen, 0, sizeof(seen));
-    toad_closure_chain_acquire();
-    for (const toad_env_t *closure = root->next_closure; closure;
-         closure = closure->next_closure) {
-        total = toad_add_bytes_sat(total, toad_env_retained_bytes_inner(closure, &seen));
-        if (total == SIZE_MAX) break;
-    }
-    toad_closure_chain_release();
-    toad_release_state_destroy(&seen);
-    return total;
+    return measure_context(root, 0);
 }
 
 static void toad_release_map_value(toad_value_t *map, toad_release_state_t *state) {
@@ -1047,10 +2364,10 @@ static void toad_release_map_value(toad_value_t *map, toad_release_state_t *stat
 }
 
 static void toad_release_list_value(toad_value_t *list, toad_release_state_t *state) {
-    if (!list || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET) ||
-        !list->data.list.items)
+    if (!list || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET)) return;
+    /* The first append may have created the pool before item allocation failed. */
+    if (list->data.list.items && !ptr_set_mark_seen(&state->lists, list->data.list.items))
         return;
-    if (!ptr_set_mark_seen(&state->lists, list->data.list.items)) return;
 
     for (size_t i = 0; i < list->data.list.count; ++i) {
         toad_release_value(&list->data.list.items[i], state);
@@ -1096,7 +2413,12 @@ static void toad_release_owned_instance(toad_instance_t *instance,
 static void toad_release_value(toad_value_t *value, toad_release_state_t *state) {
     if (!value || !state) return;
 
-    toad_value_release_storage(value);
+    if (toad_is_oop_value(value->type) && value->storage) {
+        toad_value_destroy(value);
+        return;
+    }
+    if (value->type != TOAD_VAL_FUNCTION && value->type != TOAD_VAL_COROUTINE)
+        toad_value_release_storage(value);
 
     switch (value->type) {
         case TOAD_VAL_LIST:
@@ -1122,6 +2444,9 @@ static void toad_release_value(toad_value_t *value, toad_release_state_t *state)
         case TOAD_VAL_BOUND_METHOD:
             toad_release_owned_instance(value->data.bound_method_val.instance, state);
             break;
+        case TOAD_VAL_COROUTINE:
+            toad_value_destroy(value);
+            break;
         case TOAD_VAL_FUNCTION:
             if (value->ownership == TOAD_VALUE_OWNED && value->data.function.closure_env) {
                 toad_env_release(value->data.function.closure_env);
@@ -1139,23 +2464,33 @@ static void toad_release_value(toad_value_t *value, toad_release_state_t *state)
     }
 }
 
-// Helper to manually free hash table entries
-static void free_htab_entries(HTAB(toad_var_entry_t) *htab, toad_release_state_t *state) {
-    if (!htab) return;
-
-    // Iterate through all entries and free them manually
-    HTAB_EL(toad_var_entry_t) *els_addr = VARR_ADDR(HTAB_EL(toad_var_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
-
-    for (htab_size_t i = 0; i < bound; i++) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            toad_var_entry_t entry = els_addr[i].el;
-            free(entry.name);
-            if (!entry.is_borrowed) {
-                toad_release_value(&entry.value, state);
-            }
+static void toad_var_table_free(toad_var_table_t *vars, toad_release_state_t *state) {
+    /* Root teardown precedes the destruction of its suspended frames. */
+    while (vars->writes) toad_unwatch_collection(vars->writes);
+    for (size_t slot = 0; slot < var_capacity(vars); ++slot) {
+        toad_var_entry_t *entry = (toad_var_entry_t *)var_at(vars, slot);
+        if (!entry) continue;
+        if (slot >= vars->count) free(entry->name);
+        release_contract(entry);
+        if (!entry->is_borrowed) toad_release_value(&entry->value, state);
+        if (entry->cell && --entry->cell->refs == 0) {
+            mem_pool_t *previous = state->owner_arena;
+            state->owner_arena = &entry->cell->owner->arena;
+            release_contract(&entry->cell->binding);
+            toad_release_value(&entry->cell->binding.value, state);
+            state->owner_arena = previous;
+            free(entry->cell);
         }
     }
+    if (vars->object) {
+        if (vars->object->type == TOAD_VAL_CLASS)
+            toad_class_destroy(vars->object->data.class_val.klass);
+        else
+            toad_instance_destroy(vars->object->data.instance_val.instance);
+        mem_buffer_release(vars->object->storage);
+    }
+    hash_map_raw_destroy_storage(&vars->map);
+    if (!vars->slots) free(vars);
 }
 
 static void toad_env_free_internal(toad_env_t *env, toad_release_state_t *state) {
@@ -1168,9 +2503,12 @@ static void toad_env_free_internal(toad_env_t *env, toad_release_state_t *state)
      * scope references here; a snapshot whose last reference was the closure
      * chain is unlinked and freed recursively inside toad_env_release(). */
     if (env->vars) {
-        HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-        free_htab_entries(htab, state);
-        HTAB_OP(toad_var_entry_t, destroy)(&htab);
+        toad_var_table_t *vars = env->vars;
+        if (vars->generator) {
+            toad_generator_discard(vars->generator);
+            vars->generator = NULL;
+        }
+        toad_var_table_free(env->vars, state);
         env->vars = NULL;
     }
 
@@ -1179,9 +2517,6 @@ static void toad_env_free_internal(toad_env_t *env, toad_release_state_t *state)
     while (fcurr) {
         toad_func_t *fnext = fcurr->next;
         free(fcurr->name);
-        if (fcurr->is_script && fcurr->data.script.arg_params) {
-            free(fcurr->data.script.arg_params);
-        }
         toad_env_release(fcurr->closure_env);
         free(fcurr);
         fcurr = fnext;
@@ -1203,28 +2538,25 @@ static void toad_env_free_internal(toad_env_t *env, toad_release_state_t *state)
         env->regex_ctx = NULL;
     }
 
-    /* Free remaining captured snapshots. Snapshots only reference scopes that
-     * predate them, so walking the chain from head (newest) to tail (oldest)
-     * releases cross references before the referenced snapshot is freed.
-     * Unlink under the chain lock and free outside it: freeing a snapshot can
-     * drop references that link further orphans back onto the chain, so the
-     * unlink/free loop repeats until the chain is empty. */
-    for (;;) {
-        toad_env_t *closure;
-
-        toad_closure_chain_acquire();
-        closure = env->next_closure;
-        env->next_closure = NULL;
-        toad_closure_chain_release();
-        if (!closure) break;
-
-        while (closure) {
-            toad_env_t *next = closure->next_closure;
-            closure->next_closure = NULL;
-            toad_env_free_internal(closure, state);
-            free(closure);
-            closure = next;
-        }
+    /* Module scopes can own definitions created after the scope itself.
+     * Keep every snapshot header alive while releasing cross-references. */
+    toad_closure_chain_acquire();
+    toad_env_t *chain = env->next_closure;
+    env->next_closure = NULL;
+    toad_closure_chain_release();
+    toad_env_t *released = NULL;
+    while (chain) {
+        toad_env_t *next = chain->next_closure;
+        chain->next_closure = NULL;
+        toad_env_free_internal(chain, state);
+        chain->next_closure = released;
+        released = chain;
+        chain = next;
+    }
+    while (released) {
+        toad_env_t *next = released->next_closure;
+        free(released);
+        released = next;
     }
     mem_destroy(&env->arena);
     state->owner_arena = previous_owner_arena;
@@ -1238,67 +2570,26 @@ void toad_env_free(toad_env_t *env) {
     toad_release_state_destroy(&state);
 }
 
-toad_value_t toad_env_get(toad_env_t *env, const char *name) {
-    toad_value_t val = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
-    if (!env || !name) return val;
-
-    toad_env_t *curr_env = env;
-    while (curr_env) {
-        HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)curr_env->vars;
-        toad_var_entry_t key = { .name = (char*)name };
-        toad_var_entry_t result;
-
-        if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-            return toad_value_borrow(result.value);
-        }
-        curr_env = curr_env->parent;
+int toad_env_lookup(toad_env_t *env, const char *name, toad_value_t *out) {
+    toad_var_entry_t *entry = binding_slot(toad_env_find_binding(env, name, NULL));
+    if (!entry) return 0;
+    if (inline_scalar(entry->value.type)) {
+        *out = entry->value;
+        out->ownership = TOAD_VALUE_BORROWED;
+        out->storage = out->storage_aux = NULL;
+    } else {
+        *out = toad_value_borrow(entry->value);
     }
-    return val;
+    return entry->uninitialized ? -1 : 1;
+}
+
+toad_value_t toad_env_get(toad_env_t *env, const char *name) {
+    toad_value_t value;
+    return toad_env_lookup(env, name, &value) > 0 ? value : toad_val_num(0.0);
 }
 
 int toad_env_has(toad_env_t *env, const char *name) {
-    if (!env || !name) return 0;
-    toad_env_t *curr_env = env;
-    while (curr_env) {
-        if (curr_env->vars) {
-            HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)curr_env->vars;
-            toad_var_entry_t key = { .name = (char*)name };
-            toad_var_entry_t result;
-            if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result))
-                return 1;
-        }
-        curr_env = curr_env->parent;
-    }
-    return 0;
-}
-
-static int toad_env_has_local_var(toad_env_t *env, const char *name) {
-    if (!env || !name || !env->vars) return 0;
-
-    HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-    toad_var_entry_t key = { .name = (char*)name };
-    toad_var_entry_t result;
-    return HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result) ? 1 : 0;
-}
-
-void toad_env_import_vars(toad_env_t *dst, toad_env_t *src) {
-    if (!dst || !src || !src->vars) return;
-
-    HTAB(toad_var_entry_t) *src_htab = (HTAB(toad_var_entry_t)*)src->vars;
-    HTAB_EL(toad_var_entry_t) *els_addr =
-        VARR_ADDR(HTAB_EL(toad_var_entry_t), src_htab->els);
-    htab_size_t bound = src_htab->els_bound;
-
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash == HTAB_DELETED_HASH) continue;
-        toad_var_entry_t entry = els_addr[i].el;
-        if (!entry.name || toad_env_has_local_var(dst, entry.name)) continue;
-        if (strcmp(entry.name, "this") == 0) continue;
-
-        toad_env_set_local(dst, entry.name, toad_value_borrow(entry.value));
-        if (entry.is_constant)
-            toad_env_set_constant(dst, entry.name, toad_value_borrow(entry.value));
-    }
+    return toad_env_find_binding(env, name, NULL) != NULL;
 }
 
 toad_value_t toad_env_eval_node(const toad_node_t *node, toad_env_t *env) {
@@ -1422,16 +2713,7 @@ int toad_env_has_func(toad_env_t *env, const char *name) {
 }
 
 void toad_env_set_constant(toad_env_t *env, const char *name, toad_value_t value) {
-    toad_env_set(env, name, value);
-
-    HTAB(toad_var_entry_t) *htab = (HTAB(toad_var_entry_t)*)env->vars;
-    toad_var_entry_t key = { .name = (char*)name };
-    toad_var_entry_t result;
-
-    if (HTAB_OP(toad_var_entry_t, do)(htab, key, HTAB_FIND, &result)) {
-        result.is_constant = 1;
-        HTAB_OP(toad_var_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-    }
+    (void)toad_env_bind_constant(env, name, value);
 }
 
 void toad_env_add_module(toad_env_t *env, const toad_module_t *mod) {
@@ -1485,6 +2767,7 @@ const char* type_name(int type) {
         case TOAD_VAL_LIST: return "list";
         case TOAD_VAL_SET: return "set";
         case TOAD_VAL_FUNCTION: return "function";
+        case TOAD_VAL_COROUTINE: return "generator";
         case TOAD_VAL_CLASS: return "class";
         case TOAD_VAL_INSTANCE: return "instance";
         case TOAD_VAL_BOUND_METHOD: return "bound_method";
@@ -1667,28 +2950,110 @@ static int can_access_private_member(toad_env_t *env,
            value.data.class_val.klass == current_class;
 }
 
-static toad_node_t *eval_param_binding_node(toad_node_t *param) {
-    if (param && param->type == TOAD_NODE_MEMBER_ACCESS &&
-        param->data.member_access.object &&
-        param->data.member_access.object->type == TOAD_NODE_VARIABLE) {
-        return param->data.member_access.object;
+static int bind_map_receiver(toad_env_t *local, const mc_ctx_t *mc) {
+    /* A named object and its methods share a binding cell. A temporary
+     * expression, or a receiver replaced during argument evaluation, has
+     * its own value for this call and any arrows that escape from it. */
+    if (mc->receiver_revision && mc->obj_node) {
+        const char *name = mc->obj_node->type == TOAD_NODE_THIS ? "this" :
+                            mc->obj_node->data.variable.name;
+        toad_env_t *source = NULL;
+        toad_var_entry_t *entry = toad_env_find_binding(mc->env, name, &source);
+        toad_var_entry_t *slot = binding_slot(entry);
+        if (slot && slot->revision == mc->receiver_revision)
+            return share_binding(local, source, entry, "this");
     }
-    return param;
+    return toad_env_bind_local(local, "this", mc->obj, 0, TOAD_BIND_CLONE);
 }
 
-toad_value_t eval_script_function(toad_func_t *func, size_t argc,
-                                           toad_value_t *args, toad_env_t *parent_env,
-                                           toad_env_t *caller_env) {
+/* A synchronous method borrows the receiver's concrete arguments. Captured
+ * scopes and suspended generators must own any types that outlive a call.
+ * A generic method can shadow a class parameter with the same spelling. */
+static int bind_frame_types(toad_env_t *frame, toad_env_t *caller, const toad_node_t *body,
+                            const toad_node_t *site, toad_instance_t *receiver,
+                            const toad_class_t *owner, int generator, toad_type_t *local_type) {
+    const toad_type_t *instance = toad_instance_arguments_for(receiver, owner);
+    const toad_type_t *types = site && body && body->type_args ? site->type_args : NULL;
+    if (!instance && !types) return 1;
+    toad_var_table_t *vars = frame->vars;
+    const toad_type_t *outer = toad_env_type_arguments(frame->parent);
+    if (types && !types->key) return 0;
+    if (!outer && !generator && (!types || !toad_type_needs_bindings(types))) {
+        /* A synchronous call keeps the caller's syntax and receiver alive.
+         * Closures copy this view in capture_names before it can escape. */
+        if (!types) {
+            vars->type_arguments = instance;
+            return 1;
+        }
+        /* A structural signature may spell its local parameters differently
+         * from the implementation. Only the positions cross this boundary. */
+        if (!types->next && !body->type_args->next) {
+            *local_type = *types;
+            local_type->key = body->type_args->name;
+            local_type->next = (toad_type_t *)instance;
+            vars->type_arguments = local_type;
+            return 1;
+        }
+        if (!instance) {
+            const toad_type_t *formal = body->type_args, *argument = types;
+            while (formal && argument && argument->key && !strcmp(formal->name, argument->key)) {
+                formal = formal->next;
+                argument = argument->next;
+            }
+            if (!formal && !argument) {
+                vars->type_arguments = types;
+                return 1;
+            }
+        }
+    }
+    toad_type_t *head = NULL, **tail = &head;
+    if (types) {
+        head = toad_copy_type_arguments(types, caller, &frame->arena);
+        if (!head) return 0;
+        const toad_type_t *formal = body->type_args;
+        while (*tail && formal) {
+            (*tail)->key = formal->name;
+            formal = formal->next;
+            tail = &(*tail)->next;
+        }
+        if (*tail || formal) return 0;
+    }
+    if (instance && generator) {
+        instance = toad_type_copy(instance, &frame->arena);
+        if (!instance) return 0;
+    }
+    const toad_type_t *groups[] = {instance, outer};
+    for (size_t i = 0; i < 2; ++i) {
+        for (const toad_type_t *src = groups[i]; src; src = src->next) {
+            const toad_type_t *p = head;
+            while (p && (strcmp(p->key, src->key) ||
+                         ((p->qualifiers ^ src->qualifiers) & TOAD_CLASS_PARAMETER))) p = p->next;
+            if (p) continue;
+            *tail = MEM_ALLOC(&frame->arena, toad_type_t);
+            if (!*tail) return 0;
+            **tail = *src;
+            tail = &(*tail)->next;
+            *tail = NULL;
+        }
+    }
+    vars->type_arguments = head;
+    return 1;
+}
+
+toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
+                             toad_env_t *parent_env, toad_env_t *caller_env,
+                             toad_instance_t *receiver, const mc_ctx_t *map_receiver,
+                             const toad_node_t *site) {
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     size_t frame_bytes;
     int frame_entered = 0;
     if (!func || !func->is_script || !parent_env || !caller_env) return zero;
 
-    if (argc > (SIZE_MAX - sizeof(toad_env_t)) / sizeof(toad_value_t)) {
+    if (argc > (SIZE_MAX - sizeof(toad_call_frame_t)) / sizeof(toad_value_t)) {
         caller_env->aborted = 1;
         return zero;
     }
-    frame_bytes = sizeof(toad_env_t) + argc * sizeof(toad_value_t);
+    frame_bytes = sizeof(toad_call_frame_t) + argc * sizeof(toad_value_t);
     if (caller_env->safe_point) {
         if (func->data.script.body && func->data.script.body->line > 0) {
             caller_env->last_line = func->data.script.body->line;
@@ -1712,8 +3077,8 @@ toad_value_t eval_script_function(toad_func_t *func, size_t argc,
         return zero;
     }
 
-    toad_env_t *local_env = (toad_env_t *)malloc(sizeof(toad_env_t));
-    if (!local_env) {
+    toad_call_frame_t *frame = malloc(sizeof(*frame));
+    if (!frame) {
         caller_env->aborted = 1;
         caller_env->curr_recursion--;
         if (frame_entered)
@@ -1722,7 +3087,19 @@ toad_value_t eval_script_function(toad_func_t *func, size_t argc,
         return zero;
     }
 
-    toad_env_init_child(local_env, parent_env);
+    /* The function may be rebound by a nested script while its body runs. */
+    toad_env_t *definition = func->closure_env;
+    toad_env_retain(definition);
+    if (definition) parent_env = definition;
+    toad_env_t *local_env = &frame->env;
+    init_child(local_env, parent_env, frame);
+    int generator = func->data.script.body && func->data.script.body->type == TOAD_NODE_BLOCK &&
+                    func->data.script.body->data.block.is_generator;
+    /* A suspended method may outlive both the call and its receiver binding. */
+    if (receiver) {
+        if (generator) toad_env_set_local(local_env, "this", toad_val_instance(receiver));
+        else toad_env_set_local_borrowed(local_env, "this", toad_val_instance(receiver));
+    }
     local_env->eval_node = caller_env->eval_node ? caller_env->eval_node : parent_env->eval_node;
     local_env->exec_script_body =
         caller_env->exec_script_body ? caller_env->exec_script_body : parent_env->exec_script_body;
@@ -1730,7 +3107,6 @@ toad_value_t eval_script_function(toad_func_t *func, size_t argc,
     local_env->try_fast_expr_user_data = caller_env->try_fast_expr ? caller_env->try_fast_expr_user_data : parent_env->try_fast_expr_user_data;
     local_env->safe_point = caller_env->safe_point;
     local_env->safe_point_user_data = caller_env->safe_point_user_data;
-    toad_env_import_vars(local_env, func->closure_env);
     local_env->current_class = func->owner_class ? func->owner_class : parent_env->current_class;
     local_env->current_method_is_static =
         func->owner_class ? func->is_static_method : parent_env->current_method_is_static;
@@ -1753,66 +3129,242 @@ toad_value_t eval_script_function(toad_func_t *func, size_t argc,
     }
 
     size_t std_args = is_variadic ? (param_count - 1) : param_count;
+    toad_value_t *snapshot = NULL;
+    toad_value_t result = zero;
+    toad_value_t local_result;
+    toad_value_t asserted;
+    int assertion_bound = 0;
+    int predicate_matches = -1;
+    const toad_type_t *returns = func->data.script.body ? func->data.script.body->annotation : NULL;
+    if (local_env->aborted) goto finish_call;
+    toad_type_t local_type;
+    if (!bind_frame_types(local_env, caller_env, func->data.script.body, site, receiver,
+                          func->owner_class, generator, &local_type)) {
+        throw_error(local_env, func->data.script.body, "Cannot bind generic type arguments");
+        goto finish_call;
+    }
+    toad_type_t return_view;
+    if (returns && !(returns = toad_bind_contract(returns, local_env, &local_env->arena,
+                                                  generator ? NULL : &return_view))) {
+        throw_error(local_env, func->data.script.body, "Cannot resolve generic return type");
+        goto finish_call;
+    }
+    if (map_receiver && !bind_map_receiver(local_env, map_receiver)) {
+        if (!local_env->aborted)
+            throw_error(local_env, func->data.script.body, "Cannot bind method receiver");
+        goto finish_call;
+    }
+    int typed = returns != NULL;
+    for (size_t i=0; !typed && params && i<param_count; ++i)
+        if (params[i] && params[i]->annotation) typed = 1;
+    if (typed && !is_variadic && argc > param_count) {
+        throw_error(local_env,func->data.script.body,"Type error: too many arguments");
+        goto finish_call;
+    }
     for (size_t i = 0; i < std_args; ++i) {
         toad_node_t *param = params ? params[i] : NULL;
-        toad_node_t *binding_param = eval_param_binding_node(param);
+        toad_node_t *binding_param = param;
+        if (!binding_param) continue;
+        const toad_type_t *contract = toad_bind_contract(param->annotation, local_env, &local_env->arena, NULL);
+        if (param->annotation && !contract) {
+            throw_error(local_env, param, "Cannot resolve generic parameter type");
+            goto finish_call;
+        }
         toad_value_t val = zero;
+        toad_node_t *fallback = NULL;
+        if (binding_param->type == TOAD_NODE_ASSIGNMENT)
+            fallback = binding_param->data.assignment.value;
+        if (binding_param->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT) {
+            fallback = binding_param->data.destructuring.value;
+            binding_param = binding_param->data.destructuring.targets;
+        }
+        int use_default = i >= argc && fallback;
         if (i < argc) {
-            val = args[i];
-        } else if (param && param->type == TOAD_NODE_ASSIGNMENT && param->data.assignment.value) {
-            val = toad_env_eval_node(param->data.assignment.value, parent_env);
+            /* A default inside a pattern may replace its source or a later
+             * argument before the next binding is read. Capture the suffix
+             * once, keeping the ordinary positional call allocation-free. */
+            if (!snapshot && binding_param->type != TOAD_NODE_ASSIGNMENT &&
+                binding_param->type != TOAD_NODE_VARIABLE) {
+                snapshot = calloc(argc, sizeof(*snapshot));
+                if (!snapshot) {
+                    throw_error(local_env, param, "Cannot snapshot destructuring arguments");
+                    goto finish_call;
+                }
+                for (size_t j = i; j < argc; ++j)
+                    if (toad_value_copy_to_env(args[j], local_env, &snapshot[j]) != 0)
+                        goto finish_call;
+                args = snapshot;
+            }
+            val = snapshot ? toad_value_borrow(args[i]) :
+                  generator ? toad_value_clone_to_env(args[i], local_env) : args[i];
+            if (local_env->aborted) goto finish_call;
+        } else if (use_default) {
+            val = toad_env_eval_node(fallback, local_env);
+            if (local_env->aborted || local_env->flow != toad_FLOW_NORMAL) {
+                result = val;
+                goto finish_call;
+            }
         }
 
-        if (!binding_param) continue;
-        if (binding_param->type == TOAD_NODE_ASSIGNMENT) {
-            toad_env_set(local_env, binding_param->data.assignment.name, val);
-        } else {
-            eval_destructure(binding_param, val, local_env, 0);
+        if (i >= argc && !use_default) {
+            if (param->optional_parameter) val = (toad_value_t){.type = TOAD_VAL_NULL};
+            else if (typed) {
+                throw_error(local_env,param,"Type error: missing required argument %zu", i+1);
+                goto finish_call;
+            }
         }
+        if (contract && !(param->optional_parameter && val.type == TOAD_VAL_NULL) &&
+            !toad_check_value(contract,val,local_env,param,"Parameter")) {
+            if (use_default || generator) toad_value_destroy(&val);
+            goto finish_call;
+        }
+        /* Predicates classify on entry. An assertion can initialize
+         * fields, so check the original argument after a normal exit.
+         * Rebinding a local parameter cannot change the subject. */
+        if (toad_is_guard(returns) && (size_t)returns->result->literal.integer == i) {
+            if (toad_is_assertion(returns) && !generator) {
+                asserted = toad_value_retain(val);
+                assertion_bound = 1;
+            } else if (toad_is_predicate(returns)) {
+                predicate_matches = toad_type_accepts(returns->children, val, local_env);
+            }
+        }
+        if (binding_param->type == TOAD_NODE_ASSIGNMENT) {
+            toad_env_set_local(local_env, binding_param->data.assignment.name, val);
+        } else if (binding_param->type == TOAD_NODE_VARIABLE) {
+            toad_env_set_local(local_env, binding_param->data.variable.name, val);
+        } else {
+            pattern_state_t state = {.env = local_env, .owner = local_env};
+            apply_pattern(binding_param, val, &state, contract, 1, 0);
+        }
+        if (contract && (binding_param->type == TOAD_NODE_VARIABLE ||
+                                  binding_param->type == TOAD_NODE_ASSIGNMENT)) {
+            const char *key = binding_param->type == TOAD_NODE_VARIABLE ?
+                binding_param->data.variable.name : binding_param->data.assignment.name;
+            annotate_binding(local_env, key, contract, 1);
+        }
+        /* Storage in the call arena may have transferred to the binding.
+         * Containers and function values have independent local owners. */
+        if ((use_default || generator) &&
+            (toad_value_is_object_like(&val) || val.type == TOAD_VAL_LIST ||
+             val.type == TOAD_VAL_SET || val.type == TOAD_VAL_FUNCTION ||
+             val.type == TOAD_VAL_COROUTINE || toad_is_oop_value(val.type)))
+            toad_value_destroy(&val);
+        if (local_env->aborted || local_env->flow != toad_FLOW_NORMAL) goto finish_call;
     }
 
     if (is_variadic) {
         size_t rest_sz = (argc > std_args) ? (argc - std_args) : 0;
-        toad_value_t *rest_items = NULL;
-        if (rest_sz > 0) {
-            rest_items = (toad_value_t*)mem_alloc(&local_env->arena, rest_sz * sizeof(toad_value_t));
+        if (params[param_count-1]->annotation) {
+            const toad_type_t *item = params[param_count-1]->annotation->children;
+            for (size_t i=0; i<rest_sz; ++i)
+                if (!toad_check_value(item,args[std_args+i],local_env,params[param_count-1],"Rest argument"))
+                    goto finish_call;
         }
-        if (rest_sz == 0 || rest_items) {
-            for (size_t i = 0; i < rest_sz; ++i) {
-                rest_items[i] = toad_value_clone_to_env(args[std_args + i], local_env);
-            }
-            eval_destructure(params[param_count - 1], toad_val_list_ex(rest_items, rest_sz, 0),
-                             local_env, 0);
-        }
+        /* The argument array stays valid until the call returns. Binding
+         * the rest parameter takes the one independent container copy. */
+        toad_value_t rest = toad_val_list_ex(rest_sz ? args + std_args : NULL, rest_sz, 0);
+        toad_node_t *param = params[param_count - 1];
+        eval_destructure(param, toad_value_borrow(rest), local_env, 0);
+        if (param->annotation && param->data.spread.child &&
+            param->data.spread.child->type == TOAD_NODE_VARIABLE)
+            annotate_binding(local_env, param->data.spread.child->data.variable.name,
+                             param->annotation, 1);
     }
 
-    toad_value_t result = zero;
+    if (snapshot) {
+        toad_values_destroy(snapshot, argc);
+        free(snapshot);
+        snapshot = NULL;
+    }
+    if (local_env->aborted || local_env->flow != toad_FLOW_NORMAL) goto finish_call;
+    const toad_node_t *body = func->data.script.body;
+    if (body && body->type == TOAD_NODE_BLOCK && body->data.block.has_var &&
+        !eval_hoist_vars(body, local_env)) goto finish_call;
+    if (generator) {
+        /* A suspended generator owns this initialized call frame and the
+         * retained definition. It never keeps a pointer to its caller. */
+        result = toad_generator_create(local_env, func->data.script.body, definition, returns);
+        if (result.type != TOAD_VAL_COROUTINE) goto finish_call;
+        caller_env->curr_nodes = local_env->curr_nodes;
+        caller_env->curr_loop_iterations = local_env->curr_loop_iterations;
+        caller_env->curr_recursion--;
+        if (frame_entered && caller_env->safe_point(caller_env->safe_point_user_data,
+                TOAD_SAFE_POINT_FUNCTION_LEAVE, frame_bytes) != 0) caller_env->aborted = 1;
+        return result;
+    }
     if (!local_env->exec_script_body ||
         !local_env->exec_script_body(func, local_env, caller_env, &result)) {
         result = toad_env_eval_node(func->data.script.body, local_env);
     }
-    result = toad_value_clone_to_env(result, caller_env);
-
+finish_call:
+    if (snapshot) {
+        toad_values_destroy(snapshot, argc);
+        free(snapshot);
+    }
+    /* The evaluator returns the same value through FLOW_RETURN and the body
+     * result. Select it before cloning, then release its single local owner. */
+    local_result = local_env->flow == toad_FLOW_RETURN ? local_env->return_value : result;
+    int async_body = func->data.script.body && func->data.script.body->type == TOAD_NODE_BLOCK &&
+                     func->data.script.body->data.block.is_async_body;
+    if (async_body && !local_env->aborted && local_env->flow == toad_FLOW_RETURN &&
+        local_result.type == TOAD_VAL_ENUM &&
+        vstr_eq(local_result.data.enum_val.type_name, vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE))) {
+        toad_value_t handle = local_result;
+        local_env->flow = toad_FLOW_NORMAL;
+        local_result = toad_call_internal("await", 1, &handle, local_env);
+        toad_value_destroy(&handle);
+    }
+    if (returns && !local_env->aborted && (local_env->flow == toad_FLOW_RETURN ||
+                                            local_env->flow == toad_FLOW_NORMAL)) {
+        const toad_type_t *expected = returns;
+        if (async_body) expected = returns->children;
+        if (expected && expected->name && strcmp(expected->name,"void") == 0) {
+            toad_value_destroy(&local_result);
+            local_result = (toad_value_t){.type = TOAD_VAL_NULL};
+            if (toad_is_assertion(expected) &&
+                (!assertion_bound || (expected->children
+                    ? !toad_type_accepts(expected->children, asserted, local_env)
+                    : !eval_value_truthy(asserted)))) {
+                throw_error(local_env, func->data.script.body,
+                            "Assertion failed for parameter '%s'", expected->result->key);
+            }
+        } else {
+            check_return_contract(expected, local_result, local_env, func->data.script.body,
+                                  "Return value", predicate_matches);
+        }
+    }
+    if (assertion_bound) toad_value_destroy(&asserted);
+    result = zero;
     caller_env->curr_nodes = local_env->curr_nodes;
     caller_env->curr_loop_iterations = local_env->curr_loop_iterations;
-    caller_env->aborted = local_env->aborted;
+    caller_env->aborted |= local_env->aborted;
     caller_env->curr_recursion--;
 
-    if (local_env->flow == toad_FLOW_RETURN) {
-        result = toad_value_clone_to_env(local_env->return_value, caller_env);
-    } else if (local_env->flow == toad_FLOW_THROW) {
+    if (local_env->aborted && local_env->error_msg[0]) {
+        snprintf(caller_env->error_msg, sizeof(caller_env->error_msg), "%s", local_env->error_msg);
+        caller_env->error_line = local_env->error_line;
+        caller_env->error_column = local_env->error_column;
+    }
+    if (local_env->flow == toad_FLOW_THROW) {
         caller_env->flow = toad_FLOW_THROW;
         caller_env->error_value = toad_value_clone_to_env(local_env->error_value, caller_env);
         snprintf(caller_env->error_msg, sizeof(caller_env->error_msg), "%s",
                  local_env->error_msg);
         caller_env->error_line = local_env->error_line;
         caller_env->error_column = local_env->error_column;
-    } else if (local_env->flow == toad_FLOW_YIELD) {
-        caller_env->flow = toad_FLOW_YIELD;
+        toad_value_destroy(&local_env->error_value);
+    } else if (!caller_env->aborted) {
+        result = toad_value_clone_to_env(local_result, caller_env);
+        if (returns && !caller_env->aborted &&
+            !toad_materialize_elements(async_body ? returns->children : returns,&result,caller_env))
+            toad_value_destroy(&result);
+        if (local_env->flow == toad_FLOW_YIELD) caller_env->flow = toad_FLOW_YIELD;
     }
-
+    toad_value_destroy(&local_result);
     toad_env_free(local_env);
-    free(local_env);
+    free(frame);
+    toad_env_release(definition);
     if (frame_entered &&
         caller_env->safe_point(caller_env->safe_point_user_data,
                                TOAD_SAFE_POINT_FUNCTION_LEAVE, frame_bytes) != 0)
@@ -1842,89 +3394,182 @@ static int grow_value_array(toad_value_t **vals, size_t *cap, size_t needed) {
     return 1;
 }
 
-toad_value_t* eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *env, size_t *out_count) {
-    if (!out_count || (count && !nodes) || count > SIZE_MAX / sizeof(toad_value_t)) return NULL;
-    size_t cap = count > 0 ? count : 4;
-    toad_value_t *vals = (toad_value_t*)malloc(cap * sizeof(toad_value_t));
-    if (!vals) {
-        *out_count = 0;
-        return NULL;
+int eval_may_rebind(const toad_node_t *node) {
+    if (!node) return 0;
+    switch (node->type) {
+        case TOAD_NODE_NUMBER:
+        case TOAD_NODE_INTEGER:
+        case TOAD_NODE_STRING:
+        case TOAD_NODE_NULL:
+        case TOAD_NODE_VARIABLE:
+            return 0;
+        case TOAD_NODE_TYPE_ASSERTION:
+            return eval_may_rebind(node->data.type_assertion.expression);
+        case TOAD_NODE_BINARY_OP:
+            return eval_may_rebind(node->data.binary.left) ||
+                   eval_may_rebind(node->data.binary.right);
+        default:
+            return 1;
     }
-    size_t actual = 0;
+}
 
-    for (size_t i = 0; i < count; ++i) {
-        if (!nodes[i]) {
-            toad_values_destroy(vals, actual);
-            free(vals);
-            *out_count = 0;
-            return NULL;
+/* One past the last argument that could modify an earlier value's binding. */
+size_t eval_last_rebinding_arg(toad_node_t *const *nodes, size_t count) {
+    while (count && !eval_may_rebind(nodes[count - 1])) --count;
+    return count;
+}
+
+int eval_preserve_borrowed(toad_value_t *value, toad_env_t *env) {
+    if (value->ownership != TOAD_VALUE_BORROWED) return 1;
+    if (value->type == TOAD_VAL_COROUTINE || value->type == TOAD_VAL_FUNCTION ||
+        toad_is_oop_value(value->type)) {
+        *value = toad_value_retain(*value);
+        return 1;
+    }
+    if (!value->storage && !value->storage_aux && !toad_value_is_object_like(value) &&
+        value->type != TOAD_VAL_LIST && value->type != TOAD_VAL_SET)
+        return 1;
+
+    /* A nested value's pool can disappear with its parent container. Copy
+     * across pools, retaining managed storage when it already belongs here. */
+    toad_value_t copy;
+    if (toad_value_copy_to_env(*value, env, &copy) != 0) return 0;
+    *value = copy;
+    return 1;
+}
+
+/* Takes ownership of the source. The caller owns all *actual elements,
+ * including a partial prefix if iteration or allocation fails. */
+static int append_spread(toad_value_t source, const toad_node_t *node, toad_env_t *env,
+                         toad_value_t **vals, size_t *actual, size_t *cap) {
+    if (env && (env->flow != toad_FLOW_NORMAL || env->aborted)) goto failed;
+    if (source.type == TOAD_VAL_COROUTINE) {
+        toad_iterator_t iterator;
+        int ok = eval_iterator_init(&iterator, source, 1, node, env);
+        while (ok) {
+            toad_value_t item;
+            int rc = eval_iterator_next(&iterator, &item, env);
+            if (rc <= 0) {
+                toad_value_destroy(&item);
+                ok = rc == 0;
+                break;
+            }
+            if (!eval_loop_tick(env) || *actual == SIZE_MAX ||
+                (*actual == *cap && !grow_value_array(vals, cap, *actual + 1))) {
+                toad_value_destroy(&item);
+                ok = 0;
+                break;
+            }
+            (*vals)[(*actual)++] = item;
         }
+        eval_iterator_close(&iterator, env);
+        return ok;
+    }
+    size_t length;
+    switch (source.type) {
+        case TOAD_VAL_VECTOR: length = source.data.vector.size; break;
+        case TOAD_VAL_TYPED_ARRAY: length = source.data.typed_array.count; break;
+        case TOAD_VAL_STRING: length = source.data.string.len; break;
+        case TOAD_VAL_LIST:
+        case TOAD_VAL_SET: length = source.data.list.count; break;
+        default:
+            throw_error(env, node, "Spread requires an iterable sequence");
+            goto failed;
+    }
+    size_t needed;
+    if (!toad_size_add(*actual, length, &needed) || !grow_value_array(vals, cap, needed)) goto failed;
+    for (size_t j = 0; j < length; ++j) {
+        if (source.type == TOAD_VAL_VECTOR) {
+            toad_value_t item = toad_val_num(source.data.vector.data[j]);
+            if (node && node->type == TOAD_NODE_SPREAD && node->annotation)
+                item = toad_restore_packed_integer(node->annotation, item, env);
+            (*vals)[(*actual)++] = item;
+        } else if (source.type == TOAD_VAL_TYPED_ARRAY) {
+            (*vals)[(*actual)++] = toad_typed_array_get_value(source, j);
+        } else {
+            toad_value_t item;
+            if (source.type == TOAD_VAL_STRING) {
+                size_t start = j;
+                while (j + 1 < length && ((unsigned char)source.data.string.data[j + 1] & 0xc0) == 0x80)
+                    ++j;
+                item = toad_val_str((vstr){.data = source.data.string.data + start,
+                                           .len = j - start + 1});
+            } else item = toad_value_borrow(source.data.list.items[j]);
+            if (toad_value_copy_to_env(item, env, &(*vals)[*actual]) != 0) goto failed;
+            ++*actual;
+        }
+    }
+    toad_value_destroy(&source);
+    return 1;
+failed:
+    toad_value_destroy(&source);
+    return 0;
+}
+
+/* Spread is part of evaluating one operand. Preserve the expanded items
+ * before a later operand can suspend or mutate the input collection. */
+int eval_save_spread(toad_value_t *source, const toad_node_t *node, toad_env_t *env) {
+    toad_value_t *items = NULL;
+    size_t count = 0, capacity = 0;
+    int ok = append_spread(*source, node, env, &items, &count, &capacity);
+    /* The argument buffer uses realloc. Lists must use their vector allocator. */
+    *source = toad_val_list_empty();
+    for (size_t i = 0; ok && i < count; ++i)
+        ok = toad_list_push(source, items[i]) == 0;
+    toad_values_destroy(items, count);
+    free(items);
+    if (!ok && !env->aborted && env->flow == toad_FLOW_NORMAL)
+        throw_error(env, node, "Cannot save spread arguments");
+    return ok;
+}
+
+/* A non-spreading call with up to two arguments borrows storage from its
+ * caller. Spread can change the count, so only heap storage is ever grown. */
+toad_value_t *eval_call_args(toad_node_t **nodes, size_t count, toad_env_t *env,
+                             size_t *out_count, toad_value_t *buffer) {
+    size_t actual = 0;
+    size_t cap = count ? count : 1;
+    toad_value_t *vals = NULL;
+    *out_count = 0;
+    if ((count && !nodes) || count > SIZE_MAX / sizeof(toad_value_t)) goto failed;
+    int use_inline_args = buffer && count <= TOAD_INLINE_ARGS;
+    for (size_t i = 0; use_inline_args && i < count; ++i)
+        if (!nodes[i] || nodes[i]->type == TOAD_NODE_SPREAD) use_inline_args = 0;
+    vals = use_inline_args ? buffer : malloc(cap * sizeof(*vals));
+    if (!vals) goto failed;
+    size_t last_rebind = count > 1 ? eval_last_rebinding_arg(nodes, count) : 0;
+    for (size_t i = 0; i < count; ++i) {
+        if (!nodes[i]) goto failed;
         if (nodes[i]->type == TOAD_NODE_SPREAD) {
             toad_value_t el = toad_env_eval_node(nodes[i]->data.spread.child, env);
-            if (el.type == TOAD_VAL_VECTOR) {
-                size_t needed;
-                if (!toad_size_add(actual, el.data.vector.size, &needed) ||
-                    !grow_value_array(&vals, &cap, needed)) {
-                    toad_value_destroy(&el);
-                    toad_values_destroy(vals, actual);
-                    free(vals);
-                    *out_count = 0;
-                    return NULL;
-                }
-                for (size_t j = 0; j < el.data.vector.size; ++j) {
-                    vals[actual++] = toad_val_num(el.data.vector.data[j]);
-                }
-                toad_value_destroy(&el);
-            } else if (el.type == TOAD_VAL_LIST) {
-                size_t needed;
-                if (!toad_size_add(actual, el.data.list.count, &needed) ||
-                    !grow_value_array(&vals, &cap, needed)) {
-                    toad_value_destroy(&el);
-                    toad_values_destroy(vals, actual);
-                    free(vals);
-                    *out_count = 0;
-                    return NULL;
-                }
-                for (size_t j = 0; j < el.data.list.count; ++j) {
-                    if (toad_value_copy_to_env(
-                            toad_value_borrow(el.data.list.items[j]), env,
-                            &vals[actual]) != 0) {
-                        toad_value_destroy(&el);
-                        toad_values_destroy(vals, actual);
-                        free(vals);
-                        *out_count = 0;
-                        return NULL;
-                    }
-                    actual++;
-                }
-                toad_value_destroy(&el);
-            } else {
-                size_t needed;
-                if (!toad_size_add(actual, 1, &needed) ||
-                    !grow_value_array(&vals, &cap, needed)) {
-                    toad_value_destroy(&el);
-                    toad_values_destroy(vals, actual);
-                    free(vals);
-                    *out_count = 0;
-                    return NULL;
-                }
-                vals[actual++] = el;
-            }
+            if (!append_spread(el, nodes[i], env, &vals, &actual, &cap)) goto failed;
         } else {
-            size_t needed;
-            if (!toad_size_add(actual, 1, &needed) ||
-                !grow_value_array(&vals, &cap, needed)) {
-                toad_values_destroy(vals, actual);
-                free(vals);
-                *out_count = 0;
-                return NULL;
-            }
-            vals[actual++] = toad_env_eval_node(nodes[i], env);
+            if (actual == cap && (actual == SIZE_MAX || !grow_value_array(&vals, &cap, actual + 1)))
+                goto failed;
+            toad_value_t arg = toad_env_eval_node(nodes[i], env);
+            if ((arg.type == TOAD_VAL_FUNCTION || arg.type == TOAD_VAL_COROUTINE) &&
+                arg.ownership == TOAD_VALUE_BORROWED)
+                arg = toad_value_retain(arg);
+            vals[actual++] = arg;
+            if (env && (env->flow != toad_FLOW_NORMAL || env->aborted)) goto failed;
+            if (i + 1 < last_rebind && !eval_preserve_borrowed(&vals[actual - 1], env)) goto failed;
         }
-        if (env && (env->flow != toad_FLOW_NORMAL || env->aborted)) break;
     }
     *out_count = actual;
     return vals;
+
+failed:
+    toad_values_destroy(vals, actual);
+    if (vals != buffer) free(vals);
+    if (env && env->flow == toad_FLOW_NORMAL && !env->aborted) {
+        env->aborted = 1;
+        snprintf(env->error_msg, sizeof(env->error_msg), "failed to allocate call arguments");
+    }
+    return NULL;
+}
+
+toad_value_t *eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *env, size_t *out_count) {
+    return eval_call_args(nodes, count, env, out_count, NULL);
 }
 
 toad_class_t *eval_current_class(toad_env_t *env) {
@@ -1949,21 +3594,107 @@ toad_func_t *eval_find_constructor_typed(toad_class_t *klass, size_t argc,
     return constructor ? constructor : eval_find_constructor(klass);
 }
 
+/* Syntax, reflection metadata and instance data have the same lifetime as
+ * their script owner. A retained value holds a small reference counted handle
+ * in the root pool. This keeps the handle valid while cross-references are
+ * dropped, even when an earlier object in a cycle was already destroyed. */
+static int attach_object(toad_env_t *scope, toad_value_t object) {
+    toad_value_t *slot = mem_alloc(&scope->arena, sizeof(*slot));
+    if (!slot) return 0;
+    mem_buffer_t *storage = mem_get_buffer(&scope->closure_root->arena, sizeof(scope));
+    if (!storage) return 0;
+    memcpy(mem_buffer_data(storage), &scope, sizeof(scope));
+    mem_set_used(storage, sizeof(scope));
+    toad_object_set_storage(object, storage);
+    *slot = object;
+    slot->storage = storage;
+    ((toad_var_table_t *)scope->vars)->object = slot;
+    return 1;
+}
+
+/* Lists are prepended within each class. Reverse the complete chain to
+ * evaluate base fields first and preserve declaration order within a class.
+ * Keep deep inheritance off the native call stack. */
+static int initialize_instance_fields(toad_instance_t *instance, toad_env_t *env) {
+    toad_func_t *local[8], **fields = local;
+    size_t count = 0;
+    for (toad_class_t *k = instance->klass; k; k = k->prototype) {
+        for (toad_func_t *fn = toad_class_initializers(k); fn; fn = fn->next) {
+            if (count == SIZE_MAX / sizeof(*fields)) {
+                throw_error(env, fn->data.script.body, "Too many field initializers");
+                return 0;
+            }
+            if (count < sizeof(local) / sizeof(*local)) local[count] = fn;
+            ++count;
+        }
+    }
+    if (count > sizeof(local) / sizeof(*local)) {
+        fields = malloc(count * sizeof(*fields));
+        if (!fields) {
+            throw_error(env, NULL, "Cannot allocate field initializer list");
+            return 0;
+        }
+        size_t i = 0;
+        for (toad_class_t *k = instance->klass; k; k = k->prototype)
+            for (toad_func_t *fn = toad_class_initializers(k); fn; fn = fn->next)
+                fields[i++] = fn;
+    }
+    int ok = 1;
+    while (count && ok) {
+        toad_func_t *fn = fields[--count];
+        toad_class_t *owner = NULL;
+        toad_class_get_instance_field_access(instance->klass, fn->name, &owner);
+        if (owner != fn->owner_class) continue;
+        toad_value_t value = eval_instance_script_method(instance, fn, 0, NULL, env);
+        ok = !env->aborted && env->flow == toad_FLOW_NORMAL;
+        if (ok) {
+            char error[256];
+            ok = toad_instance_set_field_checked(instance, fn->name, value, error, sizeof(error));
+            if (!ok) throw_error(env, fn->data.script.body, "%s", error);
+        }
+        toad_value_destroy(&value);
+    }
+    if (fields != local) free(fields);
+    return ok;
+}
+
+static toad_instance_t *new_script_instance(toad_env_t *env, toad_class_t *klass,
+                                            const toad_type_t *arguments) {
+    /* A native class still follows the native arena contract. */
+    if (!toad_object_storage(toad_val_class(klass))) {
+        toad_instance_t *instance = toad_instance_create(klass, &env->arena);
+        if (instance && (!toad_bind_instance_types(instance, arguments, env) ||
+                         !initialize_instance_fields(instance, env))) {
+            toad_instance_destroy(instance);
+            return NULL;
+        }
+        return instance;
+    }
+    toad_env_t *scope = new_capture_scope(env);
+    if (scope && toad_env_bind_local(scope, "@class", toad_val_class(klass), 1, TOAD_BIND_STORE)) {
+        toad_instance_t *instance = toad_instance_create(klass, &scope->arena);
+        if (instance && attach_object(scope, toad_val_instance(instance)))
+            return toad_bind_instance_types(instance, arguments, env) &&
+                   initialize_instance_fields(instance, env) ? instance : NULL;
+        if (instance) toad_instance_destroy(instance);
+    }
+    throw_error(env, NULL, "Cannot allocate instance of '%s'", klass->name);
+    return NULL;
+}
+
 static toad_func_t *eval_make_class_func(toad_node_t *method_node,
                                            toad_class_t *klass,
-                                           toad_env_t *class_closure,
-                                           toad_env_t *env) {
-    if (!method_node || !klass || !env) return NULL;
+                                           toad_env_t *class_closure) {
+    if (!method_node || !klass || !class_closure) return NULL;
 
     toad_func_t *method_func =
-        (toad_func_t *)mem_alloc(&env->arena, sizeof(toad_func_t));
+        (toad_func_t *)mem_alloc(&class_closure->arena, sizeof(toad_func_t));
     if (!method_func) return NULL;
 
     method_func->name = method_node->data.method.name;
     method_func->is_script = 1;
     method_func->owner_class = klass;
     method_func->closure_env = class_closure;
-    toad_env_retain(class_closure);
     method_func->is_static_method = method_node->data.method.is_static;
     method_func->access_level = method_node->data.method.access_level;
     method_func->is_override = method_node->data.method.is_override;
@@ -1975,11 +3706,10 @@ static toad_func_t *eval_make_class_func(toad_node_t *method_node,
     return method_func;
 }
 
-static toad_func_t *eval_lookup_parent_method_signature(toad_class_t *parent,
-                                                          toad_node_t *method_node,
-                                                          toad_class_t *owner_class,
-                                                          toad_env_t *class_closure) {
-    if (!parent || !method_node) return NULL;
+static int check_parent_method(toad_class_t *parent, toad_node_t *method_node,
+                               toad_class_t *owner_class, toad_env_t *class_closure,
+                               toad_env_t *env) {
+    if (!parent && !method_node->data.method.is_override) return 1;
 
     toad_func_t signature;
     memset(&signature, 0, sizeof(signature));
@@ -1991,14 +3721,36 @@ static toad_func_t *eval_lookup_parent_method_signature(toad_class_t *parent,
     signature.data.script.arg_params = method_node->data.method.arg_params;
     signature.data.script.arg_count = method_node->data.method.arg_count;
 
-    return toad_class_lookup_method_signature(parent, &signature);
+    toad_func_t *target = toad_class_lookup_method_signature(parent, &signature);
+    const char *name = signature.name;
+    if (toad_accessor_kind(name)) name += TOAD_ACCESSOR_PREFIX_SIZE;
+    if (method_node->data.method.is_override && !target &&
+        !toad_class_declares_abstract(parent, &signature)) {
+        throw_error(env, method_node, "Method '%s' is marked override but no parent method matches", name);
+        return 0;
+    }
+    if (target && target->is_final) {
+        throw_error(env, method_node, "Cannot override final method '%s'", name);
+        return 0;
+    }
+    return 1;
 }
 
-toad_value_t eval_class_value_instantiation(toad_class_t *klass,
-                                                     const char *class_name,
-                                                     toad_node_t **arg_nodes,
-                                                     size_t arg_count,
-                                                     toad_env_t *env) {
+/* Constructors can populate fields dynamically. Validate the final public
+ * shape only once the most derived constructor and its super calls return. */
+static toad_value_t checked_instance(toad_instance_t *instance, toad_env_t *env) {
+    toad_value_t value = toad_val_instance(instance);
+    for (toad_class_t *k = instance->klass; k; k = k->prototype) {
+        const toad_type_t *shape = toad_instance_contract(instance, k);
+        if (shape && !toad_check_value(shape, value, env, NULL, k->name))
+            return (toad_value_t){.type = TOAD_VAL_NULL};
+    }
+    return value;
+}
+
+toad_value_t eval_class_value_instantiation(toad_class_t *klass, const char *class_name,
+                                             toad_node_t **arg_nodes, size_t arg_count,
+                                             const toad_node_t *site, toad_env_t *env) {
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     if (!klass || !env) return zero;
 
@@ -2010,14 +3762,17 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass,
     }
 
     size_t actual_count = 0;
+    const toad_type_t *signature = site->annotation;
     toad_value_t *args = eval_expand_args(arg_nodes, arg_count, env, &actual_count);
-    if (env->flow != toad_FLOW_NORMAL || env->aborted) {
+    if (env->flow != toad_FLOW_NORMAL || env->aborted ||
+        (signature && !eval_checked_arguments(site, env, args, actual_count))) {
         toad_values_destroy(args, actual_count);
         free(args);
         return zero;
     }
 
-    toad_instance_t *instance = toad_instance_create(klass, &env->arena);
+    const toad_type_t *actuals = signature && signature->result ? signature->result->children : NULL;
+    toad_instance_t *instance = new_script_instance(env, klass, actuals);
     if (!instance) {
         toad_values_destroy(args, actual_count);
         free(args);
@@ -2026,26 +3781,8 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass,
 
     toad_func_t *constructor = eval_find_constructor_typed(klass, actual_count, args);
     if (constructor) {
-        toad_env_t ctor_env;
-        toad_env_init_child(&ctor_env, env);
-        ctor_env.eval_node = env->eval_node;
-        ctor_env.exec_script_body = env->exec_script_body;
-        ctor_env.try_fast_expr = env->try_fast_expr;
-        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
-        ctor_env.current_class = klass;
-        ctor_env.current_method_is_static = 0;
-        ctor_env.current_method_is_constructor = 1;
-        ctor_env.max_recursion = env->max_recursion;
-        ctor_env.curr_recursion = env->curr_recursion;
-        ctor_env.max_loop_iterations = env->max_loop_iterations;
-        ctor_env.curr_loop_iterations = env->curr_loop_iterations;
-        ctor_env.max_nodes = env->max_nodes;
-        ctor_env.curr_nodes = env->curr_nodes;
-        toad_env_set_local_borrowed(&ctor_env, "this", toad_val_instance(instance));
-
-        eval_script_function(constructor, actual_count, args, &ctor_env, env);
-
-        toad_env_free(&ctor_env);
+        toad_value_t result = eval_instance_script_method(instance, constructor, actual_count, args, env);
+        toad_value_destroy(&result);
 
         if (env->flow != toad_FLOW_NORMAL || env->aborted) {
             toad_values_destroy(args, actual_count);
@@ -2056,11 +3793,85 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass,
 
     toad_values_destroy(args, actual_count);
     free(args);
-    return toad_val_instance(instance);
+    return checked_instance(instance, env);
 }
 
-toad_value_t eval_class_instantiation(const char *class_name, toad_node_t **arg_nodes,
-                                               size_t arg_count, toad_env_t *env) {
+/* A resolver may escape the executor. Its private function retains a
+ * ticket and a branch tag, without retaining the creator's environment. */
+typedef struct {
+    toad_node_t param, body, ret, value, call, ticket, failure;
+    toad_node_t *parameter, *statement, *args[3];
+} promise_body_t;
+
+toad_value_t toad_promise_settler(toad_env_t *env, int64_t ticket, int reject) {
+    if (!eval_node_tick(env)) return toad_val_num(0);
+    toad_env_t *scope = new_capture_scope(env);
+    promise_body_t *fn = scope ? mem_alloc(&scope->arena, sizeof(*fn)) : NULL;
+    if (!fn) return throw_error(env, NULL, "Cannot create Promise callback");
+    *fn = (promise_body_t){0};
+    fn->param.type = fn->value.type = TOAD_NODE_VARIABLE;
+    fn->param.data.variable.name = fn->value.data.variable.name = "@value";
+    fn->parameter = &fn->param;
+    fn->statement = &fn->ret;
+    fn->body.type = TOAD_NODE_BLOCK;
+    fn->body.data.block.statements = &fn->statement;
+    fn->body.data.block.count = 1;
+    fn->ret.type = TOAD_NODE_FLOW;
+    fn->ret.data.flow.type = toad_TOKEN_RETURN;
+    toad_value_t result = {.type = TOAD_VAL_FUNCTION, .ownership = TOAD_VALUE_BORROWED};
+    result.data.function.arg_params = &fn->parameter;
+    result.data.function.arg_count = 1;
+    result.data.function.body = &fn->body;
+    result.data.function.closure_env = scope;
+    result.data.function.access_level = TOAD_ACCESS_PUBLIC;
+    fn->ticket.type = fn->failure.type = TOAD_NODE_INTEGER;
+    fn->ticket.data.integer = ticket;
+    fn->failure.data.integer = reject;
+    fn->args[0] = &fn->ticket;
+    fn->args[1] = &fn->failure;
+    fn->args[2] = &fn->value;
+    fn->call.type = TOAD_NODE_FUNCTION_CALL;
+    fn->call.data.function.name = TOAD_ASYNC_SETTLE_NAME;
+    fn->call.data.function.arg_count = sizeof(fn->args) / sizeof(fn->args[0]);
+    fn->call.data.function.args = fn->args;
+    fn->param.optional_parameter = 1;
+    fn->ret.data.flow.value = &fn->call;
+    return result;
+}
+
+/* Each admission may synchronously call an executor which creates other
+ * Promises. A nested call must restore the outer caller's borrowed site. */
+static toad_value_t call_promise(toad_env_t *env, const toad_node_t *site,
+                                  const char *name, size_t argc, toad_value_t *args) {
+    toad_var_table_t *vars = env->vars;
+    if (!vars) return throw_error(env, site, "Promise: missing caller scope");
+    const toad_node_t *saved = vars->promise_site;
+    vars->promise_site = site;
+    toad_value_t result = toad_call_internal(name, argc, args, env);
+    vars->promise_site = saved;
+    return result;
+}
+
+static toad_value_t construct_promise(const toad_node_t *site, toad_env_t *env) {
+    if (!toad_registered_function(env, TOAD_ASYNC_PROMISE_NAME, 0))
+        return throw_error(env, site, "Promise: task scheduler is unavailable");
+    if (site->type_args && site->type_args->next)
+        return throw_error(env, site, "Promise accepts one type argument");
+    size_t argc = 0;
+    toad_value_t buffer[TOAD_INLINE_ARGS];
+    toad_value_t *args = eval_call_args(site->data.new_expr.args, site->data.new_expr.arg_count,
+                                       env, &argc, buffer);
+    if (!args) return toad_val_num(0);
+    toad_value_t result = toad_val_num(0);
+    if (argc != 1) result = throw_error(env, site, "Promise expects one executor");
+    else result = call_promise(env, site, TOAD_ASYNC_PROMISE_NAME, argc, args);
+    toad_values_destroy(args, argc);
+    if (args != buffer) free(args);
+    return result;
+}
+
+toad_value_t eval_class_instantiation(const toad_node_t *site, toad_env_t *env) {
+    const char *class_name = site->data.new_expr.class_name;
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     if (!class_name || !env) return zero;
 
@@ -2070,41 +3881,118 @@ toad_value_t eval_class_instantiation(const char *class_name, toad_node_t **arg_
         klass = class_value.data.class_val.klass;
     }
     if (!klass) {
+        if (!strcmp(class_name, "Promise") && !toad_env_has(env, class_name))
+            return construct_promise(site, env);
         return throw_error(env, NULL, "Undefined class '%s'", class_name);
     }
 
-    return eval_class_value_instantiation(klass, class_name, arg_nodes, arg_count, env);
+    return eval_class_value_instantiation(klass, class_name, site->data.new_expr.args,
+                                          site->data.new_expr.arg_count, site, env);
 }
 
-toad_value_t eval_instance_script_method(toad_instance_t *instance,
-                                                  toad_func_t *method,
-                                                  size_t argc,
-                                                  toad_value_t *args,
-                                                  toad_env_t *env) {
-    toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
-    if (!instance || !method || !env) return zero;
+toad_value_t eval_script_function(toad_func_t *func, size_t argc, toad_value_t *args,
+                                   toad_env_t *parent_env, toad_env_t *caller_env) {
+    return eval_call_frame(func, argc, args, parent_env, caller_env, NULL, NULL, NULL);
+}
 
-    toad_env_t method_env;
-    toad_env_init_child(&method_env, env);
-    method_env.eval_node = env->eval_node;
-    method_env.exec_script_body = env->exec_script_body;
-    method_env.try_fast_expr = env->try_fast_expr;
-    method_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
-    method_env.current_class = method->owner_class;
-    method_env.current_method_is_static = 0;
-    method_env.current_method_is_constructor = 0;
-    method_env.max_recursion = env->max_recursion;
-    method_env.curr_recursion = env->curr_recursion;
-    method_env.max_loop_iterations = env->max_loop_iterations;
-    method_env.curr_loop_iterations = env->curr_loop_iterations;
-    method_env.max_nodes = env->max_nodes;
-    method_env.curr_nodes = env->curr_nodes;
-    toad_env_set_local_borrowed(&method_env, "this", toad_val_instance(instance));
+toad_value_t eval_instance_script_method(toad_instance_t *instance, toad_func_t *method,
+                                          size_t argc, toad_value_t *args, toad_env_t *env) {
+    if (!instance) return toad_val_num(0);
+    return eval_call_frame(method, argc, args, env, env, instance, NULL, NULL);
+}
 
-    toad_value_t result = eval_script_function(method, argc, args, &method_env, env);
-    toad_env_free(&method_env);
+/* A property can rebind the last script reference to its own receiver.
+ * Keep it alive while the accessor runs. The call frame owns its result. */
+static toad_value_t call_accessor(const toad_property_t *property, toad_instance_t *instance,
+                                  toad_value_t *input, toad_env_t *env, const toad_node_t *receiver) {
+    toad_func_t *method = input ? property->setter : property->getter;
+    toad_value_t owner = toad_value_retain(instance ? toad_val_instance(instance)
+                                                    : toad_val_class(method->owner_class));
+    toad_value_t result = instance
+        ? eval_instance_script_method(instance, method, input ? 1 : 0, input, env)
+        : eval_script_function(method, input ? 1 : 0, input, env, env);
+    if (!input && instance && !env->aborted && env->flow == toad_FLOW_NORMAL) {
+        /* Admission compares signatures without calling the getter. Validate
+         * its actual value while the class still owns the declared shape. */
+        const char *key = property->name;
+        const toad_type_t *required = toad_member_type(instance->klass, instance, key);
+        const toad_type_t *bound = NULL;
+        if (receiver && receiver->type == TOAD_NODE_VARIABLE) {
+            const char *name = receiver->data.variable.name;
+            bound = toad_env_annotation(env, name);
+            if (bound) {
+                toad_value_t current = toad_env_get(env, name);
+                if (current.type != TOAD_VAL_INSTANCE || current.data.instance_val.instance != instance)
+                    bound = NULL;
+                else if (!toad_project_element(env, receiver, name, &bound, current, key, 0, 0))
+                    bound = NULL;
+            }
+        }
+        const toad_type_t *contracts[] = {required, bound};
+        for (size_t i = 0; i < 2 && !env->aborted && env->flow == toad_FLOW_NORMAL; ++i) {
+            const toad_type_t *type = contracts[i];
+            if (!type || (type->optional && result.type == TOAD_VAL_NULL)) continue;
+            if (!toad_check_value(type, result, env, receiver, key) ||
+                !toad_materialize_elements(type, &result, env)) break;
+        }
+        if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+            toad_value_destroy(&result);
+            result = toad_val_num(0);
+        }
+    }
+    toad_value_destroy(&owner);
     return result;
 }
+
+toad_value_t toad_read_property(const toad_property_t *property, toad_instance_t *instance,
+                                toad_env_t *env, const toad_node_t *receiver) {
+    toad_func_t *method = property->getter;
+    if (!method) return throw_error(env, receiver, "Property '%s' is write-only", property->name);
+    if (!can_access_declared_field(env, method->owner_class, method->access_level, receiver,
+                                   property->name))
+        return throw_field_access_error(env, receiver, property->name, method->access_level);
+    return call_accessor(property, instance, NULL, env, receiver);
+}
+
+/* Select before the arguments. Returning true means a field or property
+ * handled this call, including a failed read. The caller owns the value. */
+int toad_select_callable_member(toad_value_t receiver, const char *name, const toad_node_t *site,
+                                toad_env_t *env, toad_value_t *callee) {
+    toad_instance_t *self = receiver.type == TOAD_VAL_INSTANCE ? receiver.data.instance_val.instance : NULL;
+    toad_class_t *klass = self ? self->klass : receiver.data.class_val.klass;
+    const toad_property_t *property = toad_class_property(klass, name, !self);
+    if (property) {
+        *callee = toad_read_property(property, self, env, site);
+        return 1;
+    }
+    if (!toad_callable_field(klass, self, name, callee)) return 0;
+    toad_class_t *owner = NULL;
+    int access = self ? toad_class_get_instance_field_access(klass, name, &owner)
+                      : toad_class_get_static_field_access(klass, name, &owner);
+    if (!can_access_declared_field(env, owner, access, site, name))
+        *callee = throw_field_access_error(env, site, name, access);
+    else *callee = toad_value_retain(*callee);
+    return 1;
+}
+
+int toad_write_property(const toad_property_t *property, toad_instance_t *instance,
+                        toad_value_t *input, toad_env_t *env, const toad_node_t *receiver) {
+    toad_func_t *method = property->setter;
+    if (!method) {
+        throw_error(env, receiver, "Property '%s' is read-only", property->name);
+        return 0;
+    }
+    if (!can_access_declared_field(env, method->owner_class, method->access_level, receiver,
+                                   property->name)) {
+        throw_field_access_error(env, receiver, property->name, method->access_level);
+        return 0;
+    }
+    toad_value_t result = call_accessor(property, instance, input, env, receiver);
+    toad_value_destroy(&result);
+    return !env->aborted && env->flow == toad_FLOW_NORMAL;
+}
+
+static int initializer_uses_receiver(const toad_node_t *node);
 
 toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
@@ -2125,21 +4013,42 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
         }
     }
 
-    toad_class_t *klass = toad_class_create(&env->arena, class_name,
-                                                node->data.class_def.constructor,
-                                                node->data.class_def.methods,
-                                                node->data.class_def.method_count);
-    if (!klass) return zero;
-    toad_class_set_abstract(klass, node->data.class_def.is_abstract);
-    toad_class_set_interface(klass, node->data.class_def.is_interface);
-    toad_env_t *class_closure = toad_env_snapshot(env);
+    toad_env_t *class_closure = toad_capture_function(env, node);
     if (!class_closure) return throw_error(env, node, "Cannot capture class scope");
     class_closure->is_class_closure = 1;
-    /* A class returned from an async body can outlive the body snapshot.
-     * Class clones retain this closure, so its arena owns the method syntax. */
-    const toad_node_t *definition = toad_node_copy(node, &class_closure->arena);
+    toad_class_t *klass = toad_class_create(&class_closure->arena, class_name,
+                                            node->data.class_def.constructor,
+                                            node->data.class_def.methods,
+                                            node->data.class_def.method_count);
+    if (!klass || !attach_object(class_closure, toad_val_class(klass))) {
+        if (klass) toad_class_destroy(klass);
+        return throw_error(env, node, "Cannot allocate class '%s'", class_name);
+    }
+    if (!var_local(class_closure->vars, class_name) &&
+        !toad_env_bind_local(class_closure, class_name, toad_val_class(klass), 1, TOAD_BIND_BORROW))
+        return throw_error(env, node, "Cannot bind class '%s'", class_name);
+    toad_class_set_abstract(klass, node->data.class_def.is_abstract);
+    toad_class_set_interface(klass, node->data.class_def.is_interface);
+    toad_node_t *definition = toad_node_copy(node, &class_closure->arena);
     if (!definition) return throw_error(env, node, "Cannot copy class definition");
+    toad_class_link_definition(klass, definition);
     node = definition;
+    toad_type_t *shape = toad_class_interfaces(node);
+    if (!node->data.class_def.is_interface && shape && shape->kind == TOAD_TYPE_RECORD)
+        toad_class_link_contract(klass, shape);
+
+    if (parent) {
+        const toad_node_t *parent_def = toad_class_type_definition(parent);
+        const toad_type_t *base = toad_class_base_type(node);
+        const toad_type_t *formal = parent_def ? parent_def->type_args : NULL;
+        const toad_type_t *actual = base ? base->children : NULL;
+        while (formal && actual) {
+            formal = formal->next;
+            actual = actual->next;
+        }
+        if (formal || actual)
+            return throw_error(env, node, "Wrong number of type arguments for '%s'", parent->name);
+    }
 
     if (parent && toad_class_is_final(parent)) {
         return throw_error(env, node, "Cannot extend final class '%s'",
@@ -2147,18 +4056,19 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
     }
 
     if (parent) {
+        if (!toad_env_bind_local(class_closure, "@base", toad_val_class(parent), 1, TOAD_BIND_STORE))
+            return throw_error(env, node, "Cannot retain parent class");
         toad_class_set_prototype(klass, parent);
     }
 
     if (node->data.class_def.constructor) {
         toad_node_t *ctor = node->data.class_def.constructor;
-        toad_func_t *ctor_func = (toad_func_t *)mem_alloc(&env->arena, sizeof(toad_func_t));
+        toad_func_t *ctor_func = (toad_func_t *)mem_alloc(&class_closure->arena, sizeof(toad_func_t));
         if (ctor_func) {
             ctor_func->name = "constructor";
             ctor_func->is_script = 1;
             ctor_func->owner_class = klass;
             ctor_func->closure_env = class_closure;
-            toad_env_retain(class_closure);
             ctor_func->is_static_method = 0;
             ctor_func->access_level = TOAD_ACCESS_PUBLIC;
             ctor_func->is_override = 0;
@@ -2175,15 +4085,31 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
     for (size_t i = 0; i < node->data.class_def.method_count; ++i) {
         toad_node_t *method_node = node->data.class_def.methods[i];
         if (method_node->type == TOAD_NODE_FIELD_DECL) {
-            toad_value_t field_value;
-            memset(&field_value, 0, sizeof(field_value));
-            if (method_node->data.field_decl.initializer) {
-                field_value = toad_env_eval_node(method_node->data.field_decl.initializer, env);
+            if (toad_class_property(parent, method_node->data.field_decl.name,
+                                    method_node->data.field_decl.is_static))
+                return throw_error(env, method_node, "Field '%s' conflicts with inherited accessor",
+                                   method_node->data.field_decl.name);
+            toad_node_t *initial = method_node->data.field_decl.initializer;
+            int deferred = !method_node->data.field_decl.is_static && initial &&
+                           (node->type_args || initial->type == TOAD_NODE_FUNCTION_EXPRESSION ||
+                            initializer_uses_receiver(initial));
+            if (deferred && !toad_class_add_initializer(klass, method_node, class_closure))
+                return throw_error(env, method_node, "Cannot retain field initializer '%s'",
+                                   method_node->data.field_decl.name);
+            toad_value_t field_value = {.type = TOAD_VAL_NULL};
+            if (initial && !deferred) {
+                field_value = toad_env_eval_node(initial, env);
                 if (env->flow != toad_FLOW_NORMAL || env->aborted) return zero;
-            } else {
-                field_value.type = TOAD_VAL_NULL;
             }
 
+            if (method_node->annotation && initial && !deferred &&
+                (!toad_check_value(method_node->annotation, field_value, env, method_node,
+                                   method_node->data.field_decl.name) ||
+                 !eval_preserve_borrowed(&field_value, env) ||
+                 !toad_materialize_elements(method_node->annotation, &field_value, env))) {
+                toad_value_destroy(&field_value);
+                return zero;
+            }
             if (method_node->data.field_decl.is_static) {
                 if (!toad_class_declare_static_field_typed(
                         klass, method_node->data.field_decl.name,
@@ -2195,13 +4121,19 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
                                        method_node->data.field_decl.name);
                 }
             } else {
-                toad_class_declare_instance_field_typed(
-                    klass, method_node->data.field_decl.name,
-                    method_node->data.field_decl.declared_type, field_value,
-                    method_node->data.field_decl.initializer != NULL,
-                    method_node->data.field_decl.access_level);
+                if (!toad_class_declare_instance_field_typed(
+                        klass, method_node->data.field_decl.name,
+                        method_node->data.field_decl.declared_type, field_value,
+                        initial && !deferred, method_node->data.field_decl.access_level)) {
+                    toad_value_destroy(&field_value);
+                    return throw_error(env, method_node, "Cannot declare instance field '%s'",
+                                       method_node->data.field_decl.name);
+                }
             }
             toad_value_destroy(&field_value);
+            if (!toad_class_link_field_type(klass, method_node))
+                return throw_error(env, method_node, "Cannot retain field type '%s'",
+                                   method_node->data.field_decl.name);
             continue;
         }
         if (method_node->type != TOAD_NODE_METHOD) continue;
@@ -2212,28 +4144,34 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
                 return throw_error(env, method_node, "Constructor cannot be abstract");
             }
             toad_func_t *ctor_func =
-                eval_make_class_func(method_node, klass, class_closure, env);
-            if (ctor_func) {
-                ctor_func->access_level = TOAD_ACCESS_PUBLIC;
-                ctor_func->is_static_method = 0;
-                toad_class_add_constructor(klass, ctor_func);
-            }
+                eval_make_class_func(method_node, klass, class_closure);
+            if (!ctor_func) return throw_error(env, method_node, "Cannot allocate constructor");
+            ctor_func->access_level = TOAD_ACCESS_PUBLIC;
+            ctor_func->is_static_method = 0;
+            toad_class_add_constructor(klass, ctor_func);
             continue;
         }
 
-        toad_func_t *parent_method =
-            eval_lookup_parent_method_signature(parent, method_node, klass, class_closure);
-        if (method_node->data.method.is_override && !parent_method) {
-            return throw_error(env, method_node,
-                               "Method '%s' is marked override but no parent method matches",
-                               method_node->data.method.name);
+        if (parent) {
+            const char *name = method_node->data.method.name;
+            int is_static = method_node->data.method.is_static;
+            if (toad_accessor_kind(name)) {
+                name += TOAD_ACCESSOR_PREFIX_SIZE;
+                toad_class_t *field_owner = NULL;
+                if (is_static) toad_class_get_static_field_access(parent, name, &field_owner);
+                else toad_class_get_instance_field_access(parent, name, &field_owner);
+                if (field_owner || toad_class_lookup_method(parent, name, is_static))
+                    return throw_error(env, method_node,
+                                       "Accessor '%s' conflicts with inherited member", name);
+            } else if (toad_class_property(parent, name, is_static)) {
+                return throw_error(env, method_node,
+                                   "Method '%s' conflicts with inherited accessor", name);
+            }
         }
-        if (parent_method && parent_method->is_final) {
-            return throw_error(env, method_node, "Cannot override final method '%s'",
-                               method_node->data.method.name);
-        }
+        if (!check_parent_method(parent, method_node, klass, class_closure, env)) return zero;
 
         if (method_node->data.method.is_abstract) {
+            if (method_node->optional_parameter) continue;
             toad_class_add_abstract_method_signature(
                 klass, method_node->data.method.name,
                 method_node->data.method.arg_params,
@@ -2244,11 +4182,12 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
         }
 
         toad_func_t *method_func =
-            eval_make_class_func(method_node, klass, class_closure, env);
-        if (!method_func) continue;
+            eval_make_class_func(method_node, klass, class_closure);
+        if (!method_func) return throw_error(env, method_node, "Cannot allocate method");
 
-        toad_class_add_method(klass, method_node->data.method.name, method_func,
-                                method_node->data.method.is_static);
+        if (!toad_class_register_method(klass, method_node->data.method.name, method_func,
+                                        method_node->data.method.is_static))
+            return throw_error(env, method_node, "Cannot register method '%s'", method_func->name);
     }
 
     for (size_t i = 0; i < node->data.class_def.interface_count; ++i) {
@@ -2266,6 +4205,10 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
             return throw_error(env, node, "Class '%s' is not an interface",
                                interface_name ? interface_name : "<unknown>");
         }
+        char dependency[48];
+        snprintf(dependency, sizeof(dependency), "@interface.%zu", i);
+        if (!toad_env_bind_local(class_closure, dependency, interface_value, 1, TOAD_BIND_STORE))
+            return throw_error(env, node, "Cannot retain interface '%s'", interface_name);
         toad_class_add_interface(klass, interface_class);
         toad_class_add_abstract_methods_from(klass, interface_class);
     }
@@ -2350,7 +4293,7 @@ TOAD_C_API toad_value_t toad_oop_instantiate_numeric(const char *class_name, siz
         return throw_error(env, NULL, "Cannot instantiate abstract class '%s'", class_name);
     }
 
-    toad_instance_t *instance = toad_instance_create(klass, &env->arena);
+    toad_instance_t *instance = new_script_instance(env, klass, NULL);
     if (!instance) return zero;
 
     toad_value_t *args = numeric_args_to_values(argc, argv);
@@ -2358,30 +4301,13 @@ TOAD_C_API toad_value_t toad_oop_instantiate_numeric(const char *class_name, siz
 
     toad_func_t *constructor = eval_find_constructor_typed(klass, argc, args);
     if (constructor) {
-        toad_env_t ctor_env;
-        toad_env_init_child(&ctor_env, env);
-        ctor_env.eval_node = env->eval_node;
-        ctor_env.exec_script_body = env->exec_script_body;
-        ctor_env.try_fast_expr = env->try_fast_expr;
-        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
-        ctor_env.current_class = klass;
-        ctor_env.current_method_is_static = 0;
-        ctor_env.current_method_is_constructor = 1;
-        ctor_env.max_recursion = env->max_recursion;
-        ctor_env.curr_recursion = env->curr_recursion;
-        ctor_env.max_loop_iterations = env->max_loop_iterations;
-        ctor_env.curr_loop_iterations = env->curr_loop_iterations;
-        ctor_env.max_nodes = env->max_nodes;
-        ctor_env.curr_nodes = env->curr_nodes;
-        toad_env_set_local_borrowed(&ctor_env, "this", toad_val_instance(instance));
-
-        eval_script_function(constructor, argc, args, &ctor_env, env);
-        toad_env_free(&ctor_env);
+        toad_value_t result = eval_instance_script_method(instance, constructor, argc, args, env);
+        toad_value_destroy(&result);
     }
 
     free(args);
     if (env->flow != toad_FLOW_NORMAL || env->aborted) return zero;
-    return toad_val_instance(instance);
+    return checked_instance(instance, env);
 }
 
 TOAD_C_API toad_value_t toad_oop_instantiate_class_value(toad_value_t class_value,
@@ -2403,34 +4329,17 @@ TOAD_C_API toad_value_t toad_oop_instantiate_class_value(toad_value_t class_valu
                            class_name ? class_name : "<class>");
     }
 
-    toad_instance_t *instance = toad_instance_create(klass, &env->arena);
+    toad_instance_t *instance = new_script_instance(env, klass, NULL);
     if (!instance) return zero;
 
     toad_func_t *constructor = eval_find_constructor_typed(klass, argc, args);
     if (constructor) {
-        toad_env_t ctor_env;
-        toad_env_init_child(&ctor_env, env);
-        ctor_env.eval_node = env->eval_node;
-        ctor_env.exec_script_body = env->exec_script_body;
-        ctor_env.try_fast_expr = env->try_fast_expr;
-        ctor_env.try_fast_expr_user_data = env->try_fast_expr_user_data;
-        ctor_env.current_class = klass;
-        ctor_env.current_method_is_static = 0;
-        ctor_env.current_method_is_constructor = 1;
-        ctor_env.max_recursion = env->max_recursion;
-        ctor_env.curr_recursion = env->curr_recursion;
-        ctor_env.max_loop_iterations = env->max_loop_iterations;
-        ctor_env.curr_loop_iterations = env->curr_loop_iterations;
-        ctor_env.max_nodes = env->max_nodes;
-        ctor_env.curr_nodes = env->curr_nodes;
-        toad_env_set_local_borrowed(&ctor_env, "this", toad_val_instance(instance));
-
-        eval_script_function(constructor, argc, args, &ctor_env, env);
-        toad_env_free(&ctor_env);
+        toad_value_t result = eval_instance_script_method(instance, constructor, argc, args, env);
+        toad_value_destroy(&result);
     }
 
     if (env->flow != toad_FLOW_NORMAL || env->aborted) return zero;
-    return toad_val_instance(instance);
+    return checked_instance(instance, env);
 }
 
 TOAD_C_API toad_value_t toad_oop_call_method_checked_numeric(
@@ -2454,6 +4363,15 @@ TOAD_C_API toad_value_t toad_oop_call_method_checked_values(
 
     toad_value_t object = toad_env_get(env, object_name);
     toad_value_t result = zero;
+    toad_value_t callee;
+    if ((object.type == TOAD_VAL_INSTANCE || object.type == TOAD_VAL_CLASS) &&
+        toad_select_callable_member(object, method_name, object_node, env, &callee)) {
+        if (!env->aborted && env->flow == toad_FLOW_NORMAL &&
+            !eval_callable_value(callee, method_name, argc, args, env, NULL, &result))
+            result = throw_error(env, object_node, "Property '%s' is not callable", method_name);
+        toad_value_destroy(&callee);
+        return result;
+    }
     if (object.type == TOAD_VAL_INSTANCE) {
         toad_instance_t *instance = object.data.instance_val.instance;
         toad_func_t *method =
@@ -2723,8 +4641,9 @@ TOAD_C_API toad_value_t toad_call_script_function(toad_func_t *func, size_t argc
     return eval_script_function(func, argc, args, env, env);
 }
 
-TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, size_t argc,
-                                                    toad_value_t *args, toad_env_t *env) {
+toad_value_t eval_function_value(toad_value_t function_value, size_t argc, toad_value_t *args,
+                                 toad_env_t *env, const mc_ctx_t *receiver,
+                                 const toad_node_t *site) {
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     if (function_value.type != TOAD_VAL_FUNCTION ||
         !function_value.data.function.body || !env) {
@@ -2745,7 +4664,12 @@ TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, si
 
     toad_env_t *parent_env =
         function_value.data.function.closure_env ? function_value.data.function.closure_env : env;
-    return eval_script_function(&func, argc, args, parent_env, env);
+    return eval_call_frame(&func, argc, args, parent_env, env, NULL, receiver, site);
+}
+
+TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, size_t argc,
+                                                 toad_value_t *args, toad_env_t *env) {
+    return eval_function_value(function_value, argc, args, env, NULL, NULL);
 }
 
 TOAD_C_API toad_value_t toad_oop_get_member_checked(const char *object_name,
@@ -2756,6 +4680,12 @@ TOAD_C_API toad_value_t toad_oop_get_member_checked(const char *object_name,
     if (!object_name || !member_name || !env) return zero;
 
     toad_value_t object = toad_env_get(env, object_name);
+    if (object.type == TOAD_VAL_INSTANCE || object.type == TOAD_VAL_CLASS) {
+        toad_instance_t *self = object.type == TOAD_VAL_INSTANCE ? object.data.instance_val.instance : NULL;
+        const toad_property_t *property = toad_class_property(
+            self ? self->klass : object.data.class_val.klass, member_name, !self);
+        if (property) return toad_read_property(property, self, env, object_node);
+    }
     if (object.type == TOAD_VAL_INSTANCE) {
         if (is_private_member_name(member_name) &&
             !can_access_private_member(env, object_node)) {
@@ -2807,16 +4737,7 @@ TOAD_C_API toad_value_t toad_oop_get_member_checked(const char *object_name,
             if (!can_access_method(env, method, object_node)) {
                 return throw_method_access_error(env, object_node, member_name, method);
             }
-            toad_value_t func_val = { .type = TOAD_VAL_FUNCTION };
-            func_val.data.function.arg_params = method->data.script.arg_params;
-            func_val.data.function.arg_count = method->data.script.arg_count;
-            func_val.data.function.body = method->data.script.body;
-            func_val.data.function.closure_env = method->closure_env;
-            toad_env_retain(method->closure_env);
-            func_val.data.function.owner_class = method->owner_class;
-            func_val.data.function.is_static_method = 1;
-            func_val.data.function.access_level = method->access_level;
-            return func_val;
+            return eval_static_method_value(method);
         }
         return throw_error(env, NULL, "Class has no static field or method '%s'", member_name);
     }
@@ -2830,6 +4751,12 @@ TOAD_C_API toad_value_t toad_oop_get_member_cached_checked(
     if (!object_name || !member_name || !env) return zero;
 
     toad_value_t object = toad_env_get(env, object_name);
+    if (object.type == TOAD_VAL_INSTANCE || object.type == TOAD_VAL_CLASS) {
+        toad_instance_t *self = object.type == TOAD_VAL_INSTANCE ? object.data.instance_val.instance : NULL;
+        const toad_property_t *property = toad_class_property(
+            self ? self->klass : object.data.class_val.klass, member_name, !self);
+        if (property) return toad_read_property(property, self, env, object_node);
+    }
 
     if (object.type == TOAD_VAL_INSTANCE) {
         if (is_private_member_name(member_name) &&
@@ -2922,16 +4849,7 @@ TOAD_C_API toad_value_t toad_oop_get_member_cached_checked(
             if (!can_access_method(env, method, object_node)) {
                 return throw_method_access_error(env, object_node, member_name, method);
             }
-            toad_value_t func_val = { .type = TOAD_VAL_FUNCTION };
-            func_val.data.function.arg_params = method->data.script.arg_params;
-            func_val.data.function.arg_count = method->data.script.arg_count;
-            func_val.data.function.body = method->data.script.body;
-            func_val.data.function.closure_env = method->closure_env;
-            toad_env_retain(method->closure_env);
-            func_val.data.function.owner_class = method->owner_class;
-            func_val.data.function.is_static_method = 1;
-            func_val.data.function.access_level = method->access_level;
-            return func_val;
+            return eval_static_method_value(method);
         }
         return throw_error(env, NULL, "Class has no static field or method '%s'", member_name);
     }
@@ -2947,151 +4865,66 @@ TOAD_C_API toad_value_t toad_oop_get_member(const char *object_name, const char 
 TOAD_C_API toad_value_t toad_oop_set_member_checked_numeric(
     const char *object_name, const char *member_name, double value,
     const toad_node_t *object_node, toad_env_t *env) {
-    toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
-    if (!object_name || !member_name || !env) return zero;
-
-    toad_value_t object = toad_env_get(env, object_name);
-
-    toad_value_t field_value = toad_val_num(value);
-    if (toad_value_is_object_like(&object)) {
-        toad_map_set(&object, member_name, field_value);
-        toad_env_set(env, object_name, object);
-        return field_value;
-    }
-    if (object.type == TOAD_VAL_INSTANCE) {
-        toad_instance_t *instance = object.data.instance_val.instance;
-        toad_class_t *field_owner = NULL;
-        int access = toad_class_get_instance_field_access(instance->klass, member_name,
-                                                            &field_owner);
-        if (!can_access_declared_field(env, field_owner, access, object_node, member_name)) {
-            return throw_field_access_error(env, object_node, member_name, access);
-        }
-
-        char field_error[256];
-        if (!toad_instance_set_field_checked(instance, member_name, field_value,
-                                               field_error, sizeof(field_error))) {
-            return throw_error(env, object_node, "%s", field_error);
-        }
-        return field_value;
-    }
-    if (object.type == TOAD_VAL_CLASS) {
-        toad_class_t *klass = object.data.class_val.klass;
-        toad_class_t *field_owner = NULL;
-        int access = toad_class_get_static_field_access(klass, member_name, &field_owner);
-        if (!can_access_declared_field(env, field_owner, access, object_node, member_name)) {
-            return throw_field_access_error(env, object_node, member_name, access);
-        }
-
-        {
-            char field_error[256];
-            if (!toad_class_set_static_field_checked(
-                    klass, member_name, field_value, field_error, sizeof(field_error)))
-                return throw_error(env, object_node, "%s", field_error);
-        }
-        return field_value;
-    }
-    return zero;
+    return toad_oop_set_member_cached_checked_numeric(object_name, member_name, value,
+                                                       NULL, object_node, env);
 }
 
 TOAD_C_API toad_value_t toad_oop_set_member_cached_checked_numeric(
     const char *object_name, const char *member_name, double value,
     toad_oop_field_cache_t *cache, const toad_node_t *object_node, toad_env_t *env) {
-    toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
+    toad_value_t zero = toad_val_num(0);
     if (!object_name || !member_name || !env) return zero;
-
     toad_value_t object = toad_env_get(env, object_name);
-
-    toad_value_t field_value = toad_val_num(value);
+    toad_value_t field = toad_val_num(value);
+    if (!toad_check_element(env, object_node, object_name, member_name, 0, field)) return zero;
     if (toad_value_is_object_like(&object)) {
-        toad_map_set(&object, member_name, field_value);
-        toad_env_set(env, object_name, object);
-        return field_value;
+        uint64_t revision;
+        if (toad_env_select_collection(env, object_name, &revision) != 1)
+            return throw_error(env, object_node, "Cannot write object '%s'", object_name);
+        toad_value_t *dest = toad_env_edit_collection(env, object_name, revision);
+        if (!dest || toad_map_set(dest, member_name, field) != 0)
+            return throw_error(env, object_node, "Cannot store field '%s'", member_name);
+        toad_note_collection_write(env, (uintptr_t)dest->data.map.htab, member_name, 0);
+        return field;
     }
-
-    if (object.type == TOAD_VAL_INSTANCE) {
-        toad_instance_t *instance = object.data.instance_val.instance;
-        if (cache && !cache->is_static && cache->owner == instance &&
-            cache->version == instance->field_version && cache->slot) {
-            if (!can_access_declared_field(env, cache->field_owner, cache->access_level,
-                                           object_node, member_name)) {
-                return throw_field_access_error(env, object_node, member_name,
-                                                cache->access_level);
-            }
-            char field_error[256];
-            if (!toad_instance_set_field_checked(instance, member_name, field_value,
-                                                   field_error, sizeof(field_error))) {
-                return throw_error(env, object_node, "%s", field_error);
-            }
-            return field_value;
-        }
-
-        toad_class_t *field_owner = NULL;
-        int access = toad_class_get_instance_field_access(instance->klass, member_name,
-                                                            &field_owner);
-        if (!can_access_declared_field(env, field_owner, access, object_node, member_name)) {
-            return throw_field_access_error(env, object_node, member_name, access);
-        }
-        {
-            char field_error[256];
-            if (!toad_instance_set_field_checked(instance, member_name, field_value,
-                                                   field_error, sizeof(field_error))) {
-                return throw_error(env, object_node, "%s", field_error);
-            }
-        }
-        toad_value_t *slot = toad_instance_get_field_slot(instance, member_name);
-        if (cache && slot) {
-            cache->owner = instance;
-            cache->field_owner = field_owner;
-            cache->version = instance->field_version;
-            cache->slot = slot;
-            cache->access_level = access;
-            cache->is_static = 0;
-        }
-        return field_value;
+    if (object.type != TOAD_VAL_CLASS && object.type != TOAD_VAL_INSTANCE) return zero;
+    int is_static = object.type == TOAD_VAL_CLASS;
+    toad_instance_t *instance = is_static ? NULL : object.data.instance_val.instance;
+    toad_class_t *klass = is_static ? object.data.class_val.klass : instance->klass;
+    void *owner = is_static ? (void *)klass : (void *)instance;
+    uint64_t version = is_static ? klass->static_field_version : instance->field_version;
+    toad_class_t *declaring = NULL;
+    int access;
+    if (cache && cache->owner == owner && cache->is_static == is_static &&
+        cache->version == version && cache->slot) {
+        declaring = cache->field_owner;
+        access = cache->access_level;
+    } else {
+        access = is_static ? toad_class_get_static_field_access(klass, member_name, &declaring)
+                           : toad_class_get_instance_field_access(klass, member_name, &declaring);
     }
-
-    if (object.type == TOAD_VAL_CLASS) {
-        toad_class_t *klass = object.data.class_val.klass;
-        if (cache && cache->is_static && cache->owner == klass &&
-            cache->version == klass->static_field_version && cache->slot) {
-            if (!can_access_declared_field(env, cache->field_owner, cache->access_level,
-                                           object_node, member_name)) {
-                return throw_field_access_error(env, object_node, member_name,
-                                                cache->access_level);
-            }
-            {
-                char field_error[256];
-                if (!toad_class_set_static_field_checked(
-                        klass, member_name, field_value, field_error, sizeof(field_error)))
-                    return throw_error(env, object_node, "%s", field_error);
-            }
-            return field_value;
-        }
-
-        toad_class_t *field_owner = NULL;
-        int access = toad_class_get_static_field_access(klass, member_name, &field_owner);
-        if (!can_access_declared_field(env, field_owner, access, object_node, member_name)) {
-            return throw_field_access_error(env, object_node, member_name, access);
-        }
-        {
-            char field_error[256];
-            if (!toad_class_set_static_field_checked(
-                    klass, member_name, field_value, field_error, sizeof(field_error)))
-                return throw_error(env, object_node, "%s", field_error);
-        }
-        toad_value_t *slot = toad_class_get_static_field_slot(klass, member_name, NULL);
-        if (cache && slot) {
-            cache->owner = klass;
-            cache->field_owner = field_owner;
-            cache->version = klass->static_field_version;
-            cache->slot = slot;
-            cache->access_level = access;
-            cache->is_static = 1;
-        }
-        return field_value;
+    if (!can_access_declared_field(env, declaring, access, object_node, member_name))
+        return throw_field_access_error(env, object_node, member_name, access);
+    if (!toad_check_class_write(declaring ? declaring : klass, member_name, instance, 1,
+                                object_node, env, &field))
+        return zero;
+    const toad_property_t *property = toad_class_property(klass, member_name, is_static);
+    if (property)
+        return toad_write_property(property, instance, &field, env, object_node) ? field : zero;
+    char error[256];
+    int ok = is_static ? toad_class_set_static_field_checked(klass, member_name, field, error, sizeof(error))
+                       : toad_instance_set_field_checked(instance, member_name, field, error, sizeof(error));
+    if (!ok) return throw_error(env, object_node, "%s", error);
+    if (cache) {
+        cache->owner = owner;
+        cache->field_owner = declaring;
+        cache->version = is_static ? klass->static_field_version : instance->field_version;
+        cache->slot = is_static ? toad_class_get_static_field_slot(klass, member_name, NULL)
+                                : toad_instance_get_field_slot(instance, member_name);
+        cache->access_level = access;
+        cache->is_static = is_static;
     }
-
-    return zero;
+    return field;
 }
 
 TOAD_C_API toad_value_t toad_oop_set_member_numeric(const char *object_name,
@@ -3119,14 +4952,6 @@ TOAD_C_API toad_value_t toad_oop_instanceof_name(const char *object_name,
 
 
 
-/* Helper: get mutable variable from env when obj_node is a VARIABLE */
-static int mc_get_var(mc_ctx_t *mc, toad_value_t *out, const char **name) {
-    if (!mc || !mc->obj_node || mc->obj_node->type != TOAD_NODE_VARIABLE) return 0;
-    *name = mc->obj_node->data.variable.name;
-    *out = toad_env_get(mc->env, *name);
-    return 1;
-}
-
 static toad_value_t *mc_prepare_call_args(mc_ctx_t *mc, toad_value_t *stack_args, size_t stack_cap) {
     size_t call_argc;
     if (!mc || !toad_size_add(mc->argc, 1, &call_argc)) return NULL;
@@ -3141,7 +4966,7 @@ static toad_value_t *mc_prepare_call_args(mc_ctx_t *mc, toad_value_t *stack_args
 
     call_args[0] = mc->obj;
     for (size_t i = 0; i < mc->argc; ++i) {
-        call_args[i + 1] = mc->args[i];
+        call_args[i + 1] = toad_value_borrow(mc->args[i]);
         if (call_args[i + 1].type == TOAD_VAL_INTEGER) {
             call_args[i + 1] = toad_val_num((double)call_args[i + 1].data.integer);
         }
@@ -3156,9 +4981,8 @@ static toad_value_t unknown_method_error(mc_ctx_t *mc, const char *type_name_str
                        (mc && mc->method) ? mc->method : "<null>");
 }
 
-static int eval_callable_value(toad_value_t callee, const char *name, size_t argc,
-                               toad_value_t *args, toad_env_t *env,
-                               toad_value_t *out) {
+int eval_callable_value(toad_value_t callee, const char *name, size_t argc,
+                        toad_value_t *args, toad_env_t *env, const toad_node_t *site, toad_value_t *out) {
     if (!out) return 0;
 
     if (callee.type == TOAD_VAL_CLASS) {
@@ -3166,13 +4990,12 @@ static int eval_callable_value(toad_value_t callee, const char *name, size_t arg
         return 1;
     }
     if (callee.type == TOAD_VAL_BOUND_METHOD) {
-        *out = eval_instance_script_method(callee.data.bound_method_val.instance,
-                                           callee.data.bound_method_val.method,
-                                           argc, args, env);
+        *out = eval_call_frame(callee.data.bound_method_val.method, argc, args, env, env,
+                               callee.data.bound_method_val.instance, NULL, site);
         return 1;
     }
     if (callee.type == TOAD_VAL_FUNCTION && callee.data.function.body) {
-        *out = toad_call_function_value(callee, argc, args, env);
+        *out = eval_function_value(callee, argc, args, env, NULL, site);
         return 1;
     }
 
@@ -3218,14 +5041,16 @@ static int rt_dispatch_provider_method(mc_ctx_t *mc, toad_value_t *out) {
 }
 
 extern toad_value_t toad_stream_member_call(toad_value_t stream, const char *method,
-                                                size_t argc, toad_value_t *args,
-                                                toad_env_t *env, mem_pool_t *arena);
+                                           size_t argc, toad_value_t *args,
+                                           toad_env_t *env);
 
-static toad_value_t rt_stream_make(toad_value_t source) {
+static toad_value_t rt_stream_make(mc_ctx_t *mc, toad_value_t source) {
     toad_value_t stream = toad_val_map();
-    toad_map_set(&stream, "__ts_stream_kind",
-                   toad_val_str(vstr_from_cstr("Toad.Stream.v1")));
-    toad_map_set(&stream, "source", source);
+    if (toad_map_set(&stream, "__ts_stream_kind", toad_val_str(vstr_from_cstr("Toad.Stream.v1"))) ||
+        toad_map_set(&stream, "source", source)) {
+        toad_value_destroy(&stream);
+        return throw_error(mc->env, mc->obj_node, "Failed to create stream");
+    }
     return stream;
 }
 
@@ -3244,80 +5069,118 @@ static int rt_stream_is_value(toad_value_t stream) {
            memcmp(kind.data.string.data, marker, marker_len) == 0;
 }
 
-static toad_value_t rt_stream_map_entries(toad_value_t source) {
-    toad_value_t values = toad_val_list_empty();
-    toad_map_iter_t it;
-    toad_value_t value;
-
-    if (!toad_value_is_object_like(&source)) return values;
-    it = toad_map_iter_begin(&source);
-    while (toad_map_iter_next(&it, NULL, &value)) {
-        toad_list_push(&values, value);
-    }
-    return values;
-}
-
-static toad_value_t rt_stream_string_lines(toad_value_t text, mem_pool_t *arena) {
-    toad_value_t lines = toad_val_list_empty();
-    size_t start = 0;
-
-    if (text.type != TOAD_VAL_STRING || !arena) return lines;
-    for (size_t i = 0; i <= text.data.string.len; ++i) {
-        if (i == text.data.string.len || text.data.string.data[i] == '\n') {
+static toad_value_t rt_stream_collect(mc_ctx_t *mc) {
+    toad_value_t items = toad_val_list_empty();
+    if (toad_value_is_object_like(&mc->obj)) {
+        toad_map_iter_t it = toad_map_iter_begin(&mc->obj);
+        toad_value_t value;
+        while (toad_map_iter_next(&it, NULL, &value)) {
+            if (toad_list_push(&items, value) != 0) goto failed;
+        }
+    } else {
+        vstr text = mc->obj.data.string;
+        size_t start = 0;
+        for (size_t i = 0;; ++i) {
+            if (i < text.len && text.data[i] != '\n') continue;
             size_t end = i;
-            char *buf;
-            if (end > start && text.data.string.data[end - 1] == '\r') end--;
-            buf = (char *)mem_alloc(arena, end - start + 1);
-            if (!buf) return lines;
-            memcpy(buf, text.data.string.data + start, end - start);
-            buf[end - start] = '\0';
-            toad_list_push(&lines, toad_val_str(vstr_from_buf(buf, end - start)));
+            if (end > start && text.data[end - 1] == '\r') --end;
+            vstr line = vstr_from_buf(text.data ? text.data + start : "", end - start);
+            if (toad_list_push(&items, toad_val_str(line)) != 0) goto failed;
+            if (i == text.len) break;
             start = i + 1;
         }
     }
-    return lines;
+    toad_value_t stream = rt_stream_make(mc, items);
+    toad_value_destroy(&items);
+    return stream;
+failed:
+    toad_value_destroy(&items);
+    return throw_error(mc->env, mc->obj_node, "Failed to collect stream input");
+}
+
+/* A later argument can alias the list or an earlier element. Snapshot a
+ * batch before growing the array, and roll back its visible length on error. */
+static int append_list(toad_value_t *list, const toad_value_t *args, size_t argc) {
+    if (argc == 1) return toad_list_push(list, args[0]) == 0;
+    toad_value_t batch = toad_val_list_empty();
+    size_t old = list->data.list.count;
+    for (size_t i = 0; i < argc; ++i) {
+        if (toad_list_push(&batch, args[i]) != 0) {
+            toad_value_destroy(&batch);
+            return 0;
+        }
+    }
+    for (size_t i = 0; i < argc; ++i) {
+        if (toad_list_push(list, batch.data.list.items[i]) != 0) {
+            while (list->data.list.count > old)
+                toad_value_destroy(&list->data.list.items[--list->data.list.count]);
+            toad_value_destroy(&batch);
+            return 0;
+        }
+    }
+    toad_value_destroy(&batch);
+    return 1;
+}
+
+static toad_value_t array_mutate(mc_ctx_t *mc, int push) {
+    toad_env_t *env = mc->env;
+    const toad_node_t *target = mc->obj_node;
+    if (!target || target->type != TOAD_NODE_VARIABLE || (!push && mc->argc))
+        return throw_error(env, target, "Expected a writable array and valid arguments");
+    const char *name = target->data.variable.name;
+    toad_env_t *owner = NULL;
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, &owner);
+    if (entry && entry->cell) owner = entry->cell->owner;
+    toad_var_entry_t *slot = binding_slot(entry);
+    if (!slot || (slot->value.type != TOAD_VAL_LIST && slot->value.type != TOAD_VAL_VECTOR))
+        return throw_error(env, target, "Array binding '%s' changed during call", name);
+    if (slot->is_constant || toad_ambient_read(target))
+        return throw_error(env, target, "Cannot reassign constant '%s'", name);
+    int vector = slot->value.type == TOAD_VAL_VECTOR;
+    size_t count = vector ? slot->value.data.vector.size : slot->value.data.list.count;
+    if (slot->contract && !toad_check_resize(env, target, name, slot->contract,
+                                              slot->value, mc->args, mc->argc, push))
+        return toad_val_num(0);
+    if (push && !mc->argc) return toad_val_num((double)count);
+    if (!push && !count) return (toad_value_t){.type = TOAD_VAL_NULL};
+    size_t length;
+    if (!toad_size_add(count, mc->argc, &length) || slot->revision == UINT64_MAX)
+        return throw_error(env, target, "Array size or revision overflow");
+    toad_value_t *array = toad_env_edit_collection(env, name, slot->revision);
+    if (!array) return throw_error(env, target, "Cannot edit array '%s'", name);
+    toad_value_t result;
+    if (push) {
+        int ok = vector ? toad_vector_extend(array, mc->args, mc->argc, &owner->arena, 1)
+                        : append_list(array, mc->args, mc->argc);
+        if (!ok) return throw_error(env, target, "Failed to append array elements");
+        result = toad_val_num((double)length);
+    } else if (vector) {
+        result = toad_val_num(array->data.vector.data[--array->data.vector.size]);
+        mem_set_used(array->storage, array->data.vector.size * sizeof(double));
+    } else {
+        toad_value_t *last = &array->data.list.items[count - 1];
+        if (toad_value_copy_to_env(toad_value_borrow(*last), env, &result) != 0) return toad_val_num(0);
+        toad_value_destroy(last);
+        --array->data.list.count;
+    }
+    ++slot->revision;
+    return result;
 }
 
 toad_value_t eval_list_method(mc_ctx_t *mc) {
+    toad_sequence_op_t op = toad_sequence_op(mc->method);
+    if (op != TOAD_SEQ_NONE) return eval_sequence_method(mc, op);
     const char *m = mc->method;
     toad_env_t *env = mc->env;
 
     if (strcmp(m, "stream") == 0)
-        return rt_stream_make(mc->obj);
+        return rt_stream_make(mc, mc->obj);
 
     if (strcmp(m, "length") == 0 || strcmp(m, "size") == 0)
         return toad_val_num((double)mc->obj.data.list.count);
 
-    if (mc->obj.type == TOAD_VAL_LIST && strcmp(m, "push") == 0 && mc->argc > 0) {
-        toad_value_t var; const char *vn;
-        if (mc_get_var(mc, &var, &vn) && var.type == TOAD_VAL_LIST) {
-            toad_list_push(&var, mc->args[0]);
-            toad_env_set(mc->env, vn, var);
-            return toad_val_num((double)var.data.list.count);
-        }
-    }
-
-    if (mc->obj.type == TOAD_VAL_LIST && strcmp(m, "pop") == 0 && mc->obj.data.list.count > 0) {
-        toad_value_t var; const char *vn;
-        if (mc_get_var(mc, &var, &vn) && var.type == TOAD_VAL_LIST && var.data.list.count > 0) {
-            toad_value_t popped = toad_value_clone_to_env(
-                toad_value_borrow(var.data.list.items[var.data.list.count - 1]),
-                mc->env);
-            if (mc->env->aborted) return toad_val_num(0.0);
-            var.data.list.count--;
-            toad_env_set(mc->env, vn, var);
-            return popped;
-        }
-    }
-
-    if (strcmp(m, "indexOf") == 0 && mc->argc > 0) {
-        for (size_t i = 0; i < mc->obj.data.list.count; ++i) {
-            toad_value_t item = mc->obj.data.list.items[i];
-            if (values_match(item, mc->args[0]))
-                return toad_val_num((double)i);
-        }
-        return toad_val_num(-1);
-    }
+    if (mc->obj.type == TOAD_VAL_LIST && (strcmp(m, "push") == 0 || strcmp(m, "pop") == 0))
+        return array_mutate(mc, strcmp(m, "push") == 0);
 
     if (strcmp(m, "contains") == 0 && mc->argc > 0) {
         for (size_t i = 0; i < mc->obj.data.list.count; ++i) {
@@ -3347,19 +5210,53 @@ toad_value_t eval_list_method(mc_ctx_t *mc) {
     return unknown_method_error(mc, mc->obj.type == TOAD_VAL_SET ? "set" : "list");
 }
 
+/* The argument may run arbitrary code. Only a still-selected mutable
+ * binding can be edited, and a record cannot lose a required field. */
+static toad_value_t delete_map_entry(mc_ctx_t *mc, const char *key) {
+    toad_env_t *env = mc->env;
+    const toad_node_t *site = mc->obj_node;
+    if (!site || (site->type != TOAD_NODE_VARIABLE && site->type != TOAD_NODE_THIS))
+        return throw_error(env, site, "delete requires a writable object binding");
+    const char *name = site->type == TOAD_NODE_THIS ? "this" : site->data.variable.name;
+    toad_var_entry_t *slot = binding_slot(toad_env_find_binding(env, name, NULL));
+    if (!slot || slot->uninitialized || !toad_value_is_object_like(&slot->value) ||
+        (mc->receiver_revision && slot->revision != mc->receiver_revision))
+        return throw_error(env, site, "Object binding '%s' changed during delete", name);
+    if (slot->is_constant || toad_ambient_read(site))
+        return throw_error(env, site, "Cannot delete a field of constant '%s'", name);
+    const toad_type_t *field = slot->contract;
+    if (field && !toad_project_element(env, site, name, &field, slot->value, key, 0, 1))
+        return toad_val_num(0);
+    if (field && !field->optional)
+        return throw_error(env, site, "Cannot delete required field '%s'", key);
+    if (!toad_map_has(&slot->value, key)) return toad_val_num(0);
+    if (slot->revision == UINT64_MAX)
+        return throw_error(env, site, "Binding revision overflow");
+    toad_value_t *value = toad_env_edit_collection(env, name, slot->revision);
+    if (!value || !toad_map_delete(value, key))
+        return throw_error(env, site, "Failed to delete field '%s'", key);
+    ++slot->revision;
+    return toad_val_num(1);
+}
+
 toad_value_t eval_map_method(mc_ctx_t *mc) {
+    const toad_node_t *site = mc->site;
     const char *m = mc->method;
 
     if (rt_stream_is_value(mc->obj))
-        return toad_stream_member_call(mc->obj, m, mc->argc, mc->args, mc->env, mc->arena);
+        return toad_stream_member_call(mc->obj, m, mc->argc, mc->args, mc->env);
 
     if (strcmp(m, "stream") == 0)
-        return rt_stream_make(rt_stream_map_entries(mc->obj));
+        return rt_stream_collect(mc);
 
     if (toad_map_has(&mc->obj, m)) {
         toad_value_t callee = toad_map_get(&mc->obj, m);
+        if (callee.type == TOAD_VAL_FUNCTION && callee.data.function.body &&
+            callee.data.function.body->type == TOAD_NODE_BLOCK &&
+            callee.data.function.body->data.block.bind_receiver)
+            return eval_function_value(callee, mc->argc, mc->args, mc->env, mc, site);
         toad_value_t result = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
-        if (eval_callable_value(callee, m, mc->argc, mc->args, mc->env, &result)) {
+        if (eval_callable_value(callee, m, mc->argc, mc->args, mc->env, site, &result)) {
             return result;
         }
     }
@@ -3374,58 +5271,27 @@ toad_value_t eval_map_method(mc_ctx_t *mc) {
     if (strcmp(m, "size") == 0 || strcmp(m, "length") == 0)
         return toad_val_num((double)toad_map_count(&mc->obj));
 
-    if (strcmp(m, "keys") == 0) {
-        toad_value_t list = toad_val_list_empty();
-        toad_map_iter_t it = toad_map_iter_begin(&mc->obj);
-        const char *key;
-        while (toad_map_iter_next(&it, &key, NULL)) {
-            if (toad_list_push(&list, toad_val_str(vstr_from_cstr(key))) != 0) {
-                toad_value_destroy(&list);
-                return toad_val_list_empty();
-            }
-        }
-        return list;
+    toad_sequence_op_t op = toad_sequence_op(m);
+    if (op == TOAD_SEQ_KEYS || op == TOAD_SEQ_VALUES || op == TOAD_SEQ_ENTRIES) {
+        if (mc->argc)
+            return throw_error(mc->env, mc->obj_node, "%s expects no arguments", m);
+        return toad_enumerate_own(mc->obj, op, mc->env);
     }
-
-    if (strcmp(m, "values") == 0) {
-        toad_value_t list = toad_val_list_empty();
-        toad_map_iter_t it = toad_map_iter_begin(&mc->obj);
-        toad_value_t val;
-        while (toad_map_iter_next(&it, NULL, &val)) {
-            if (toad_list_push(&list, val) != 0) {
-                toad_value_destroy(&list);
-                return toad_val_list_empty();
-            }
-        }
-        return list;
-    }
-
-    if (strcmp(m, "has") == 0 && mc->argc > 0 && mc->args[0].type == TOAD_VAL_STRING) {
-        char key_buf[256];
-        size_t klen = mc->args[0].data.string.len < 255 ? mc->args[0].data.string.len : 255;
-        memcpy(key_buf, mc->args[0].data.string.data, klen);
-        key_buf[klen] = '\0';
-        return toad_val_num(toad_map_has(&mc->obj, key_buf) ? 1.0 : 0.0);
-    }
-
-    if (strcmp(m, "delete") == 0 && mc->argc > 0 && mc->args[0].type == TOAD_VAL_STRING) {
-        toad_value_t var; const char *vn;
-        if (mc_get_var(mc, &var, &vn) && toad_value_is_object_like(&var)) {
-            char key_buf[256];
-            size_t klen = mc->args[0].data.string.len < 255 ? mc->args[0].data.string.len : 255;
-            memcpy(key_buf, mc->args[0].data.string.data, klen);
-            key_buf[klen] = '\0';
-            toad_value_t r = toad_val_num(toad_map_delete(&var, key_buf) ? 1.0 : 0.0);
-            toad_env_set(mc->env, vn, var);
-            return r;
-        }
+    if (!strcmp(m, "has") || !strcmp(m, "delete")) {
+        if (mc->argc != 1 || mc->args[0].type != TOAD_VAL_STRING)
+            return throw_error(mc->env, mc->obj_node, "%s expects a string key", m);
+        char *key = toad_copy_map_key(mc->obj_node, mc->env, mc->args[0].data.string);
+        if (!key) return toad_val_num(0);
+        toad_value_t result = !strcmp(m, "has")
+            ? toad_val_num(toad_map_has(&mc->obj, key)) : delete_map_entry(mc, key);
+        free(key);
+        return result;
     }
 
     return unknown_method_error(mc, "map");
 }
 
 toad_value_t eval_string_method(mc_ctx_t *mc) {
-    toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     const char *m = mc->method;
     toad_value_t stack_args[8];
 
@@ -3433,68 +5299,20 @@ toad_value_t eval_string_method(mc_ctx_t *mc) {
         return toad_val_num((double)mc->obj.data.string.len);
 
     if (strcmp(m, "stream") == 0)
-        return rt_stream_make(rt_stream_string_lines(mc->obj, mc->arena));
-
-    /* Dispatch to registry: string methods expect (this, ...args) */
-    size_t call_argc = mc->argc + 1;
-    toad_value_t *call_args = mc_prepare_call_args(mc, stack_args, 8);
-    if (!call_args) return zero;
+        return rt_stream_collect(mc);
 
     char full_name[128];
-    snprintf(full_name, sizeof(full_name), "string.%s", m);
-    toad_builtin_fn fn = toad_registry_find(full_name);
+    int written = snprintf(full_name, sizeof(full_name), "string.%s", m);
+    if (written < 0 || (size_t)written >= sizeof(full_name))
+        return unknown_method_error(mc, "string");
+    toad_builtin_fn fn = toad_find_builtin(full_name, mc->env);
+    if (!fn) fn = toad_string_intrinsic(m);
     if (!fn) fn = toad_registry_find(m);
-
-    toad_value_t result = zero;
-    int handled = 0;
-    if (fn) {
-        result = toad_call_builtin(fn, call_argc, call_args, mc->env);
-        handled = 1;
-    } else {
-        /* Inline implementations for essential methods when registry is empty */
-        if (strcmp(m, "indexOf") == 0 && mc->argc > 0 && mc->args[0].type == TOAD_VAL_STRING) {
-            result = toad_val_num(-1);
-            if (mc->args[0].data.string.len <= mc->obj.data.string.len) {
-                for (size_t i = 0; i <= mc->obj.data.string.len - mc->args[0].data.string.len; ++i) {
-                    if (strncmp(mc->obj.data.string.data + i, mc->args[0].data.string.data, mc->args[0].data.string.len) == 0) {
-                        result = toad_val_num((double)i); break;
-                    }
-                }
-            }
-            handled = 1;
-        } else if (strcmp(m, "substr") == 0 && mc->argc >= 1) {
-            int start = (int)val_to_double(mc->args[0]);
-            int len = (mc->argc >= 2) ? (int)val_to_double(mc->args[1]) : (int)(mc->obj.data.string.len - start);
-            if (start < 0) start = 0;
-            if (start >= (int)mc->obj.data.string.len) { start = 0; len = 0; }
-            if (start + len > (int)mc->obj.data.string.len) len = (int)mc->obj.data.string.len - start;
-            if (len < 0) len = 0;
-            char *buf = (char*)mem_alloc(mc->arena, len + 1);
-            memcpy(buf, mc->obj.data.string.data + start, len);
-            buf[len] = '\0';
-            vstr sv; sv.data = buf; sv.len = len;
-            result = toad_val_str(sv);
-            handled = 1;
-        } else if (strcmp(m, "toUpper") == 0) {
-            char *buf = (char*)mem_alloc(mc->arena, mc->obj.data.string.len + 1);
-            for (size_t i = 0; i < mc->obj.data.string.len; ++i)
-                buf[i] = (char)toupper((unsigned char)mc->obj.data.string.data[i]);
-            buf[mc->obj.data.string.len] = '\0';
-            vstr sv; sv.data = buf; sv.len = mc->obj.data.string.len;
-            result = toad_val_str(sv);
-            handled = 1;
-        } else if (strcmp(m, "toLower") == 0) {
-            char *buf = (char*)mem_alloc(mc->arena, mc->obj.data.string.len + 1);
-            for (size_t i = 0; i < mc->obj.data.string.len; ++i)
-                buf[i] = (char)tolower((unsigned char)mc->obj.data.string.data[i]);
-            buf[mc->obj.data.string.len] = '\0';
-            vstr sv; sv.data = buf; sv.len = mc->obj.data.string.len;
-            result = toad_val_str(sv);
-            handled = 1;
-        }
-    }
+    if (!fn) return unknown_method_error(mc, "string");
+    toad_value_t *call_args = mc_prepare_call_args(mc, stack_args, 8);
+    if (!call_args) return throw_error(mc->env, mc->obj_node, "Failed to allocate string arguments");
+    toad_value_t result = toad_call_builtin(fn, mc->argc + 1, call_args, mc->env);
     if (call_args != stack_args) free(call_args);
-    if (!handled) return unknown_method_error(mc, "string");
     return result;
 }
 
@@ -3505,31 +5323,21 @@ toad_value_t eval_bytes_method(mc_ctx_t *mc) {
     return unknown_method_error(mc, "bytes");
 }
 
+static toad_value_t runtime_string_value(mc_ctx_t *mc, const char *text) {
+    toad_value_t result = {.type = TOAD_VAL_NULL};
+    if (toad_value_copy_to_env(toad_val_str(vstr_from_cstr(text ? text : "")), mc->env,
+                               &result) != 0)
+        return throw_error(mc->env, mc->obj_node, "Failed to allocate string result");
+    return result;
+}
+
 toad_value_t eval_uuid_method(mc_ctx_t *mc) {
     char text[SALTS_UUID_STRING_SIZE];
-    char *buf;
-    size_t len;
-
     if (strcmp(mc->method, "toString") != 0 && strcmp(mc->method, "to_string") != 0)
         return unknown_method_error(mc, "uuid");
     if (uuid_format(mc->obj.data.uuid, text, sizeof(text)) != SALTS_OK)
-        return toad_val_num(0);
-    len = strlen(text);
-    buf = (char *)mem_alloc(mc->arena, len + 1);
-    if (!buf) return toad_val_num(0);
-    memcpy(buf, text, len + 1);
-    return toad_val_str(vstr_from_buf(buf, len));
-}
-
-static toad_value_t runtime_string_value(mem_pool_t *arena, const char *text) {
-    size_t len;
-    char *buf;
-    if (!text) text = "";
-    len = strlen(text);
-    buf = (char *)mem_alloc(arena, len + 1);
-    if (!buf) return toad_val_num(0);
-    memcpy(buf, text, len + 1);
-    return toad_val_str(vstr_from_buf(buf, len));
+        return throw_error(mc->env, mc->obj_node, "Failed to format UUID");
+    return runtime_string_value(mc, text);
 }
 
 int toad_datetime_member_get(toad_value_t value, const char *member, toad_value_t *out) {
@@ -3569,7 +5377,7 @@ toad_value_t eval_datetime_method(mc_ctx_t *mc) {
         ts = datetime_to_time(&mc->obj.data.datetime);
         if (ts == (time_t)-1 || datetime_format_rfc822(ts, buf, sizeof(buf)) < 0)
             return toad_val_str(vstr_from_cstr(""));
-        return runtime_string_value(mc->arena, buf);
+        return runtime_string_value(mc, buf);
     }
     return unknown_method_error(mc, "datetime");
 }
@@ -3615,7 +5423,7 @@ toad_value_t eval_offset_datetime_method(mc_ctx_t *mc) {
     if (strcmp(mc->method, "toString") == 0 || strcmp(mc->method, "to_string") == 0) {
         if (!runtime_offset_datetime_text(mc->obj.data.offset_datetime, buf, sizeof(buf)))
             return toad_val_str(vstr_from_cstr(""));
-        return runtime_string_value(mc->arena, buf);
+        return runtime_string_value(mc, buf);
     }
     return unknown_method_error(mc, "offset_datetime");
 }
@@ -3811,27 +5619,32 @@ int toad_typed_array_member_get(toad_value_t value, const char *member,
 }
 
 toad_value_t eval_typed_array_method(mc_ctx_t *mc) {
+    toad_sequence_op_t op = toad_sequence_op(mc->method);
+    if (op != TOAD_SEQ_NONE) return eval_sequence_method(mc, op);
     const char *m = mc->method;
     if (strcmp(m, "length") == 0 || strcmp(m, "size") == 0)
         return toad_val_int((int64_t)mc->obj.data.typed_array.count);
     if (strcmp(m, "kind") == 0)
-        return runtime_string_value(mc->arena,
+        return runtime_string_value(mc,
                                     runtime_typed_array_kind_name(mc->obj.data.typed_array.kind));
     if (strcmp(m, "toList") == 0 || strcmp(m, "to_list") == 0) {
         toad_value_t list = toad_val_list_empty();
-        for (size_t i = 0; i < mc->obj.data.typed_array.count; ++i)
-            toad_list_push(&list, toad_typed_array_get_value(mc->obj, i));
+        for (size_t i = 0; i < mc->obj.data.typed_array.count; ++i) {
+            if (toad_list_push(&list, toad_typed_array_get_value(mc->obj, i)) != 0) {
+                toad_value_destroy(&list);
+                return throw_error(mc->env, mc->obj_node, "Failed to convert typed array to list");
+            }
+        }
         return list;
     }
     if (strcmp(m, "toVector") == 0 || strcmp(m, "to_vector") == 0) {
-        size_t bytes;
-        if (!toad_size_mul(mc->obj.data.typed_array.count, sizeof(double), &bytes))
-            return toad_val_vec(NULL, 0);
-        double *data = (double *)mem_alloc(mc->arena, bytes);
-        if (!data && mc->obj.data.typed_array.count > 0) return toad_val_vec(NULL, 0);
-        for (size_t i = 0; i < mc->obj.data.typed_array.count; ++i)
-            data[i] = val_to_double(toad_typed_array_get_value(mc->obj, i));
-        return toad_val_vec(data, mc->obj.data.typed_array.count);
+        size_t count = mc->obj.data.typed_array.count;
+        toad_value_t vector;
+        if (!mc->env || toad_alloc_vector(&mc->env->arena, count, count, &vector) != 0)
+            return throw_error(mc->env, mc->obj_node, "Failed to convert typed array to vector");
+        for (size_t i = 0; i < count; ++i)
+            vector.data.vector.data[i] = val_to_double(toad_typed_array_get_value(mc->obj, i));
+        return vector;
     }
     return unknown_method_error(mc, "typed_array");
 }
@@ -3842,7 +5655,7 @@ toad_value_t eval_date_method(mc_ctx_t *mc) {
         return unknown_method_error(mc, "date");
     if (!runtime_date_text(mc->obj.data.date, buf, sizeof(buf)))
         return toad_val_str(vstr_from_cstr(""));
-    return runtime_string_value(mc->arena, buf);
+    return runtime_string_value(mc, buf);
 }
 
 toad_value_t eval_time_method(mc_ctx_t *mc) {
@@ -3851,7 +5664,7 @@ toad_value_t eval_time_method(mc_ctx_t *mc) {
         return unknown_method_error(mc, "time");
     if (!runtime_time_text(mc->obj.data.time, buf, sizeof(buf)))
         return toad_val_str(vstr_from_cstr(""));
-    return runtime_string_value(mc->arena, buf);
+    return runtime_string_value(mc, buf);
 }
 
 toad_value_t eval_duration_method(mc_ctx_t *mc) {
@@ -3863,7 +5676,7 @@ toad_value_t eval_duration_method(mc_ctx_t *mc) {
     if (strcmp(mc->method, "toString") == 0 || strcmp(mc->method, "to_string") == 0) {
         if (!runtime_duration_text(mc->obj.data.duration_ms, buf, sizeof(buf)))
             return toad_val_str(vstr_from_cstr(""));
-        return runtime_string_value(mc->arena, buf);
+        return runtime_string_value(mc, buf);
     }
     return unknown_method_error(mc, "duration");
 }
@@ -3877,12 +5690,14 @@ toad_value_t eval_decimal_method(mc_ctx_t *mc) {
     if (strcmp(mc->method, "toString") == 0 || strcmp(mc->method, "to_string") == 0) {
         if (!runtime_decimal_text(mc->obj.data.decimal, buf, sizeof(buf)))
             return toad_val_str(vstr_from_cstr(""));
-        return runtime_string_value(mc->arena, buf);
+        return runtime_string_value(mc, buf);
     }
     return unknown_method_error(mc, "decimal");
 }
 
 toad_value_t eval_vector_method(mc_ctx_t *mc) {
+    toad_sequence_op_t op = toad_sequence_op(mc->method);
+    if (op != TOAD_SEQ_NONE) return eval_sequence_method(mc, op);
     toad_value_t zero = { .type = TOAD_VAL_NUMBER, .data.number = 0.0 };
     const char *m = mc->method;
     toad_value_t stack_args[8];
@@ -3891,57 +5706,19 @@ toad_value_t eval_vector_method(mc_ctx_t *mc) {
         return toad_val_num((double)mc->obj.data.vector.size);
 
     if (strcmp(m, "stream") == 0)
-        return rt_stream_make(mc->obj);
+        return rt_stream_make(mc, mc->obj);
 
-    if (strcmp(m, "push") == 0 && mc->argc > 0 &&
-        (mc->args[0].type == TOAD_VAL_NUMBER || mc->args[0].type == TOAD_VAL_INTEGER)) {
-        toad_value_t var; const char *vn;
-        if (mc_get_var(mc, &var, &vn) && var.type == TOAD_VAL_VECTOR) {
-            size_t new_sz;
-            size_t bytes;
-            if (!toad_size_add(var.data.vector.size, 1, &new_sz) ||
-                !toad_size_mul(new_sz, sizeof(double), &bytes)) return zero;
-            double *new_data = (double*)mem_alloc(mc->arena, bytes);
-            if (!new_data) return zero;
-            if (var.data.vector.data)
-                memcpy(new_data, var.data.vector.data, var.data.vector.size * sizeof(double));
-            new_data[new_sz - 1] = val_to_double(mc->args[0]);
-            var.data.vector.data = new_data;
-            var.data.vector.size = new_sz;
-            toad_env_set(mc->env, vn, var);
-            return toad_val_num((double)new_sz);
-        }
-    }
-
-    if (strcmp(m, "pop") == 0 && mc->obj.data.vector.size > 0) {
-        toad_value_t var; const char *vn;
-        if (mc_get_var(mc, &var, &vn) && var.type == TOAD_VAL_VECTOR && var.data.vector.size > 0) {
-            toad_value_t popped = toad_val_num(var.data.vector.data[var.data.vector.size - 1]);
-            var.data.vector.size--;
-            toad_env_set(mc->env, vn, var);
-            return popped;
-        }
-    }
-
-    if (strcmp(m, "indexOf") == 0 && mc->argc > 0 &&
-        (mc->args[0].type == TOAD_VAL_NUMBER || mc->args[0].type == TOAD_VAL_INTEGER)) {
-        double search_val = val_to_double(mc->args[0]);
-        for (size_t i = 0; i < mc->obj.data.vector.size; ++i) {
-            if (fabs(mc->obj.data.vector.data[i] - search_val) < 1e-9)
-                return toad_val_num((double)i);
-        }
-        return toad_val_num(-1);
-    }
+    if (strcmp(m, "push") == 0 || strcmp(m, "pop") == 0)
+        return array_mutate(mc, strcmp(m, "push") == 0);
 
     if (strcmp(m, "reverse") == 0) {
-        size_t bytes;
-        if (!toad_size_mul(mc->obj.data.vector.size, sizeof(double), &bytes)) return zero;
-        double *data = mc->obj.data.vector.size
-            ? (double*)mem_alloc(mc->arena, bytes) : NULL;
-        if (mc->obj.data.vector.size && !data) return zero;
-        for (size_t i = 0; i < mc->obj.data.vector.size; ++i)
-            data[i] = mc->obj.data.vector.data[mc->obj.data.vector.size - 1 - i];
-        return toad_val_vec(data, mc->obj.data.vector.size);
+        size_t count = mc->obj.data.vector.size;
+        toad_value_t result;
+        if (toad_alloc_vector(&mc->env->arena, count, count, &result) != 0)
+            return throw_error(mc->env, mc->obj_node, "Cannot allocate reversed vector");
+        for (size_t i = 0; i < count; ++i)
+            result.data.vector.data[i] = mc->obj.data.vector.data[count - 1 - i];
+        return result;
     }
 
     /* Registry dispatch: try multiple namespace prefixes */
@@ -3999,6 +5776,38 @@ toad_value_t eval_vector_method(mc_ctx_t *mc) {
     return result;
 }
 
+/* The Promise may settle after both the caller and its compiled plan
+ * have gone away. Copy only the call location and concrete types. */
+int toad_capture_promise_site(toad_env_t *caller, toad_env_t *task, toad_node_t **out) {
+    const toad_var_table_t *vars = caller->vars;
+    const toad_node_t *site = vars ? vars->promise_site : NULL;
+    *out = NULL;
+    if (!site || !site->type_args) return 1;
+    toad_node_t *copy = mem_alloc(&task->arena, sizeof(*copy));
+    if (!copy) return 0;
+    *copy = (toad_node_t){.type = TOAD_NODE_FUNCTION_CALL, .line = site->line,
+                          .column = site->column, .arena = &task->arena};
+    copy->type_args = toad_copy_type_arguments(site->type_args, caller, &task->arena);
+    if (!copy->type_args) return 0;
+    *out = copy;
+    return 1;
+}
+
+toad_value_t eval_async_method(mc_ctx_t *mc) {
+    if (!vstr_eq(mc->obj.data.enum_val.type_name, vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE)))
+        return unknown_method_error(mc, "enum");
+    const char *name = NULL;
+    if (strcmp(mc->method, "then") == 0) name = TOAD_ASYNC_THEN_NAME;
+    if (strcmp(mc->method, "catch") == 0) name = TOAD_ASYNC_CATCH_NAME;
+    if (strcmp(mc->method, "finally") == 0) name = TOAD_ASYNC_FINALLY_NAME;
+    if (!name) return unknown_method_error(mc, "Promise");
+    if (mc->argc > 2)
+        return throw_error(mc->env, mc->obj_node, "Too many Promise callbacks");
+    toad_value_t args[3] = {mc->obj};
+    for (size_t i = 0; i < mc->argc; ++i) args[i + 1] = toad_value_borrow(mc->args[i]);
+    return call_promise(mc->env, mc->site, name, mc->argc + 1, args);
+}
+
 TOAD_C_API toad_value_t toad_member_call_checked_values(
     const char *object_name, const char *method_name, const toad_node_t *object_node,
     size_t argc, toad_value_t *args, toad_env_t *env) {
@@ -4012,7 +5821,6 @@ TOAD_C_API toad_value_t toad_member_call_checked_values(
         .argc = argc,
         .obj_node = (toad_node_t *)object_node,
         .env = env,
-        .arena = &env->arena,
     };
 
     switch (mc.obj.type) {
@@ -4031,6 +5839,8 @@ TOAD_C_API toad_value_t toad_member_call_checked_values(
         case TOAD_VAL_TYPED_ARRAY: return eval_typed_array_method(&mc);
         case TOAD_VAL_STRING: return eval_string_method(&mc);
         case TOAD_VAL_VECTOR: return eval_vector_method(&mc);
+        case TOAD_VAL_ENUM: return eval_async_method(&mc);
+        case TOAD_VAL_COROUTINE: return eval_generator_method(&mc);
         case TOAD_VAL_INSTANCE:
         case TOAD_VAL_CLASS:
             return toad_oop_call_method_checked_values(object_name, method_name,
@@ -4112,9 +5922,12 @@ typedef struct {
     size_t count;
     size_t capacity;
     mem_pool_t *arena;
+    int receiver_only;
+    int receiver;
+    int failed;
 } toad_free_var_collector_t;
 
-static int toad_collector_add(toad_free_var_collector_t *c, const char *name) {
+static int collect_name(toad_free_var_collector_t *c, const char *name) {
     char **new_names;
     size_t i;
     if (!c || !name || !*name) return 1;
@@ -4143,26 +5956,62 @@ static int toad_collector_add(toad_free_var_collector_t *c, const char *name) {
     return 1;
 }
 
+static void toad_collector_add(toad_free_var_collector_t *c, const char *name) {
+    if (c->receiver_only) {
+        if (name && !strcmp(name, "this")) c->receiver = 1;
+    } else if (!c->failed && !collect_name(c, name)) c->failed = 1;
+}
+
+static void toad_collect_free_vars_node(const toad_node_t *node,
+                                        toad_free_var_collector_t *c);
+
+static int initializer_uses_receiver(const toad_node_t *node) {
+    toad_free_var_collector_t collector = {.receiver_only = 1};
+    toad_collect_free_vars_node(node, &collector);
+    return collector.receiver;
+}
+
+static void toad_collect_default_refs(toad_node_t *const *params, size_t count,
+                                     toad_free_var_collector_t *c) {
+    for (size_t i = 0; i < count; ++i) {
+        toad_node_t *binding = params[i];
+        if (!binding) continue;
+        if (binding->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT) {
+            toad_collect_free_vars_node(binding->data.destructuring.value, c);
+            binding = binding->data.destructuring.targets;
+        }
+        if (binding->type == TOAD_NODE_ASSIGNMENT)
+            toad_collect_free_vars_node(binding->data.assignment.value, c);
+        else if (binding->type == TOAD_NODE_VECTOR)
+            toad_collect_default_refs(binding->data.vector.elements, binding->data.vector.count, c);
+        else if (binding->type == TOAD_NODE_MAP_LITERAL)
+            toad_collect_default_refs(binding->data.map_literal.values,
+                                      binding->data.map_literal.count, c);
+    }
+}
+
 static void toad_collect_free_vars_node(const toad_node_t *node,
                                           toad_free_var_collector_t *c) {
     size_t i;
-    if (!node) return;
+    if (!node || c->failed || c->receiver) return;
     switch (node->type) {
         case TOAD_NODE_VARIABLE:
-            (void)toad_collector_add(c, node->data.variable.name);
+            toad_collector_add(c, node->data.variable.name);
             break;
         case TOAD_NODE_BINARY_OP:
             toad_collect_free_vars_node(node->data.binary.left, c);
             toad_collect_free_vars_node(node->data.binary.right, c);
             break;
+        case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL:
+            toad_collect_free_vars_node(node->data.function.callee, c);
             /* The callee name is a free-variable reference (e.g. a(1)). */
-            (void)toad_collector_add(c, node->data.function.name);
+            toad_collector_add(c, node->data.function.name);
             for (i = 0; i < node->data.function.arg_count; ++i)
                 toad_collect_free_vars_node(node->data.function.args[i], c);
             break;
         case TOAD_NODE_ASSIGNMENT:
-            /* target name is a local write; the value may reference free vars */
+            toad_collector_add(c, node->data.assignment.name);
             toad_collect_free_vars_node(node->data.assignment.value, c);
             break;
         case TOAD_NODE_IF:
@@ -4191,7 +6040,9 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
             for (i = 0; i < node->data.vector.count; ++i)
                 toad_collect_free_vars_node(node->data.vector.elements[i], c);
             break;
+        case TOAD_NODE_INDEX_SET:
         case TOAD_NODE_INDEX:
+            toad_collect_free_vars_node(node->data.index_access.value, c);
             toad_collect_free_vars_node(node->data.index_access.array, c);
             toad_collect_free_vars_node(node->data.index_access.index, c);
             break;
@@ -4202,15 +6053,16 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
             break;
         case TOAD_NODE_FUNCTION_DEFINITION:
         case TOAD_NODE_FUNCTION_EXPRESSION:
+            /* Nested functions can refer to outer bindings in their defaults
+             * even when neither function's body mentions those bindings. */
+            toad_collect_free_vars_node(node->data.func_def.body, c);
+            toad_collect_default_refs(node->data.func_def.arg_params,
+                                      node->data.func_def.arg_count, c);
+            break;
         case TOAD_NODE_GENERATOR_FUNCTION:
-            /* Recurse into the body but not the parameter list: nested bodies
-             * may reference outer free variables, and over-capturing is safe. */
-            if (node->type == TOAD_NODE_FUNCTION_DEFINITION)
-                toad_collect_free_vars_node(node->data.func_def.body, c);
-            else if (node->type == TOAD_NODE_FUNCTION_EXPRESSION)
-                toad_collect_free_vars_node(node->data.func_def.body, c);
-            else
-                toad_collect_free_vars_node(node->data.generator_def.body, c);
+            toad_collect_free_vars_node(node->data.generator_def.body, c);
+            toad_collect_default_refs(node->data.generator_def.arg_params,
+                                      node->data.generator_def.arg_count, c);
             break;
         case TOAD_NODE_MEMBER_CALL:
             toad_collect_free_vars_node(node->data.member_call.object, c);
@@ -4222,8 +6074,10 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
             break;
         case TOAD_NODE_SWITCH:
             toad_collect_free_vars_node(node->data.switch_stmt.value, c);
-            for (i = 0; i < node->data.switch_stmt.case_count; ++i)
-                toad_collect_free_vars_node(node->data.switch_stmt.cases[i], c);
+            for (i = 0; i < node->data.switch_stmt.case_count; ++i) {
+                toad_collect_free_vars_node(node->data.switch_stmt.cases[i * 2], c);
+                toad_collect_free_vars_node(node->data.switch_stmt.cases[i * 2 + 1], c);
+            }
             toad_collect_free_vars_node(node->data.switch_stmt.default_case, c);
             break;
         case TOAD_NODE_DO_WHILE:
@@ -4252,6 +6106,7 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
         case TOAD_NODE_TRY_CATCH:
             toad_collect_free_vars_node(node->data.try_catch.try_body, c);
             toad_collect_free_vars_node(node->data.try_catch.catch_body, c);
+            toad_collect_free_vars_node(node->data.try_catch.finally_body, c);
             break;
         case TOAD_NODE_THROW:
             toad_collect_free_vars_node(node->data.throw_stmt.value, c);
@@ -4267,22 +6122,31 @@ static void toad_collect_free_vars_node(const toad_node_t *node,
                 toad_collect_free_vars_node(node->data.class_def.static_methods[i], c);
             break;
         case TOAD_NODE_METHOD:
+            toad_collect_default_refs(node->data.method.arg_params, node->data.method.arg_count, c);
             toad_collect_free_vars_node(node->data.method.body, c);
             break;
         case TOAD_NODE_FIELD_DECL:
             toad_collect_free_vars_node(node->data.field_decl.initializer, c);
             break;
+        case TOAD_NODE_THIS:
+            toad_collector_add(c, "this");
+            break;
         case TOAD_NODE_NEW:
+            toad_collector_add(c, node->data.new_expr.class_name);
             for (i = 0; i < node->data.new_expr.arg_count; ++i)
                 toad_collect_free_vars_node(node->data.new_expr.args[i], c);
             break;
         case TOAD_NODE_SUPER:
+            toad_collector_add(c, "this");
             for (i = 0; i < node->data.super_expr.arg_count; ++i)
                 toad_collect_free_vars_node(node->data.super_expr.args[i], c);
             break;
         case TOAD_NODE_INSTANCEOF:
             toad_collect_free_vars_node(node->data.instanceof_expr.object, c);
             toad_collect_free_vars_node(node->data.instanceof_expr.class_expr, c);
+            break;
+        case TOAD_NODE_TYPE_ASSERTION:
+            toad_collect_free_vars_node(node->data.type_assertion.expression, c);
             break;
         case TOAD_NODE_SPREAD:
             toad_collect_free_vars_node(node->data.spread.child, c);
@@ -4308,29 +6172,35 @@ char **toad_collect_closure_free_vars(const toad_node_t *body,
     memset(&c, 0, sizeof(c));
     c.arena = arena;
     toad_collect_free_vars_node(body, &c);
-    if (c.count == 0) {
-        result = (char **)mem_alloc(arena, sizeof(char *));
-        if (result) result[0] = NULL;
-        return result;
+    if (c.failed) return NULL;
+    for (i = 0; i < c.count; ++i) {
+        int is_param = 0;
+        for (j = 0; j < arg_count; ++j) {
+            toad_node_t *binding = arg_params[j];
+            const char *name = NULL;
+            if (binding && binding->type == TOAD_NODE_VARIABLE)
+                name = binding->data.variable.name;
+            else if (binding && binding->type == TOAD_NODE_ASSIGNMENT)
+                name = binding->data.assignment.name;
+            if (name && strcmp(c.names[i], name) == 0) {
+                is_param = 1;
+                break;
+            }
+        }
+        if (!is_param) c.names[out++] = c.names[i];
     }
+    c.count = out;
+    /* Defaults run before their parameter is bound and can reference captures
+     * that the body never mentions. Earlier parameters shadow these captures. */
+    toad_collect_default_refs(arg_params, arg_count, &c);
+    if (c.failed) return NULL;
     size_t result_count;
     size_t result_bytes;
     if (!toad_size_add(c.count, 1, &result_count) ||
         !toad_size_mul(result_count, sizeof(char *), &result_bytes)) return NULL;
     result = (char **)mem_alloc(arena, result_bytes);
     if (!result) return NULL;
-    for (i = 0; i < c.count; ++i) {
-        int is_param = 0;
-        for (j = 0; j < arg_count; ++j) {
-            if (arg_params[j] && arg_params[j]->type == TOAD_NODE_VARIABLE &&
-                arg_params[j]->data.variable.name &&
-                strcmp(c.names[i], arg_params[j]->data.variable.name) == 0) {
-                is_param = 1;
-                break;
-            }
-        }
-        if (!is_param) result[out++] = c.names[i];
-    }
-    result[out] = NULL;
+    if (c.count) memcpy(result, c.names, c.count * sizeof(*result));
+    result[c.count] = NULL;
     return result;
 }

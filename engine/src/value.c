@@ -3,7 +3,7 @@
  * @brief Ownership operations for view-backed scalar values.
  */
 
-#include <toad/module.h>
+#include "internal.h"
 #include <cstl.h>
 
 #include <stdint.h>
@@ -68,6 +68,9 @@ static int toad_value_uses_managed_payload(toad_value_type_t type) {
         case TOAD_VAL_FLAGS:
         case TOAD_VAL_VECTOR:
         case TOAD_VAL_TYPED_ARRAY:
+        case TOAD_VAL_CLASS:
+        case TOAD_VAL_INSTANCE:
+        case TOAD_VAL_BOUND_METHOD:
             return 1;
         default:
             return 0;
@@ -75,6 +78,11 @@ static int toad_value_uses_managed_payload(toad_value_type_t type) {
 }
 
 toad_value_t toad_value_retain(toad_value_t value) {
+    if (value.type == TOAD_VAL_COROUTINE) {
+        toad_generator_retain(value.data.coroutine.coro);
+        value.ownership = TOAD_VALUE_OWNED;
+        return value;
+    }
     /* A function value is a reference holder: retaining the value must retain
      * the captured scope so copies stay alive independently of the source. */
     if (value.type == TOAD_VAL_FUNCTION) {
@@ -82,7 +90,10 @@ toad_value_t toad_value_retain(toad_value_t value) {
         value.ownership = TOAD_VALUE_OWNED;
         return value;
     }
-    if (!toad_value_uses_managed_payload(value.type)) {
+    if (toad_is_oop_value(value.type) && !value.storage)
+        value.storage = toad_object_storage(value);
+    if (!toad_value_uses_managed_payload(value.type) ||
+        (toad_is_oop_value(value.type) && !value.storage)) {
         value.storage = NULL;
         value.storage_aux = NULL;
         value.ownership = TOAD_VALUE_BORROWED;
@@ -95,6 +106,7 @@ toad_value_t toad_value_retain(toad_value_t value) {
 }
 
 toad_value_t toad_value_borrow(toad_value_t value) {
+    if (value.type == TOAD_VAL_TYPED_ARRAY) value.data.typed_array.heap_owned = 0;
     if (!toad_value_uses_managed_payload(value.type)) {
         value.storage = NULL;
         value.storage_aux = NULL;
@@ -224,6 +236,7 @@ int toad_value_copy_to_pool(toad_value_t value, mem_pool_t *pool,
                     return -1;
                 }
             }
+            if (toad_map_is_enum(&value)) toad_map_freeze_enum(&copied);
             break;
         }
         default:
@@ -262,6 +275,29 @@ static mem_pool_t *toad_list_pool(toad_value_t *list) {
     }
     list->data.list.value_pool = pool;
     return pool;
+}
+
+/* Vector capacity belongs to the managed buffer. Expose only initialized
+ * elements through the value so aliases keep their original length. */
+int toad_alloc_vector(mem_pool_t *pool, size_t length, size_t capacity, toad_value_t *out) {
+    if (!pool || !out || capacity < length || capacity > SIZE_MAX / sizeof(double)) return -1;
+    mem_buffer_t *buffer = capacity ? mem_get_buffer(pool, capacity * sizeof(double)) : NULL;
+    if (capacity && !buffer) return -1;
+    *out = toad_val_vec(buffer ? (double *)mem_buffer_data(buffer) : NULL, length);
+    out->storage = buffer;
+    out->ownership = TOAD_VALUE_OWNED;
+    if (buffer) mem_set_used(buffer, length * sizeof(double));
+    return 0;
+}
+
+int toad_list_set(toad_value_t *list, size_t index, toad_value_t value) {
+    if (!list || list->type != TOAD_VAL_LIST || index >= list->data.list.count) return -1;
+    mem_pool_t *pool = toad_list_pool(list);
+    toad_value_t copy;
+    if (!pool || toad_value_copy_to_pool(value, pool, &copy) != 0) return -1;
+    toad_value_destroy(&list->data.list.items[index]);
+    list->data.list.items[index] = copy;
+    return 0;
 }
 
 int toad_list_push(toad_value_t *list, toad_value_t item) {
@@ -337,7 +373,12 @@ void toad_value_destroy(toad_value_t *value) {
         value->type = TOAD_VAL_NULL;
         return;
     }
-    toad_value_release_storage(value);
+    if (value->type == TOAD_VAL_COROUTINE) {
+        if (value->ownership == TOAD_VALUE_OWNED)
+            toad_generator_release(value->data.coroutine.coro);
+        *value = (toad_value_t){.type = TOAD_VAL_NULL};
+        return;
+    }
     if (value->type == TOAD_VAL_FUNCTION) {
         if (value->ownership == TOAD_VALUE_OWNED && value->data.function.closure_env) {
             toad_env_release(value->data.function.closure_env);
@@ -347,6 +388,7 @@ void toad_value_destroy(toad_value_t *value) {
         value->type = TOAD_VAL_NULL;
         return;
     }
+    toad_value_release_storage(value);
     if (value->type == TOAD_VAL_MAP || value->type == TOAD_VAL_OBJECT) {
         toad_map_free(value);
     } else if (value->type == TOAD_VAL_LIST || value->type == TOAD_VAL_SET) {

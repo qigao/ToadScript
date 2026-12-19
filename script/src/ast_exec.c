@@ -11,6 +11,7 @@
 #include "task.h"
 #include "worker_mod.h"
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -44,17 +45,20 @@ double ts_ast_numeric_value(toad_value_t value) {
 
 static toad_value_t ts_ast_cflow_fail(toad_script_ctx_t *ctx, toad_env_t *env,
                                       const char *message, int *handled) {
+  *handled = 1;
+  /* The evaluator already owns this exception. Its catch or exit boundary
+   * decides whether the script run failed. */
+  if (env->flow == toad_FLOW_THROW) return toad_val_num(0.0);
+
   const char *text = (message && message[0]) ? message : "CFlow stream execution failed";
   env->aborted = 1;
   snprintf(env->error_msg, sizeof(env->error_msg), "%s", text);
   if (ctx->error_code == TOAD_SCRIPT_ERROR_NONE) ctx->error_code = TOAD_SCRIPT_ERROR_RUNTIME;
   if (ctx->error_msg[0] == '\0') snprintf(ctx->error_msg, sizeof(ctx->error_msg), "%s", text);
-  *handled = 1;
   return toad_val_num(0.0);
 }
 
-/* Only explicit stream pipelines use the CFlow fast path; ordinary pipe
- * primitives (filter/map over vectors) keep the legacy engine semantics. */
+/* Only explicit stream pipelines are candidates for the CFlow runtime. */
 static int ts_ast_is_stream_expr(const toad_node_t *node, const toad_env_t *env,
                                  unsigned depth) {
   if (!node || depth > 64u) return 0;
@@ -94,49 +98,34 @@ static int ts_ast_is_stream_expr(const toad_node_t *node, const toad_env_t *env,
 }
 
 /* Statement/expression fast path used by the engine AST evaluator: admitted
- * CFlow stream pipelines run through the CFlow runtime before the legacy
- * evaluator handles them, preserving eager materialization and error rules. */
+ * stream pipelines run through CFlow. The engine handles ordinary AST
+ * evaluation and dispatches registered stream provider methods. */
 static toad_value_t ts_ast_try_cflow_expr(const toad_node_t *node, toad_env_t *env,
                                           int *handled) {
   toad_script_ctx_t *ctx = env ? (toad_script_ctx_t *)env->try_fast_expr_user_data : NULL;
+  *handled = 0;
+  if (!ctx || !node || toad_conditional_update(node->update)) return toad_val_num(0.0);
+  const int binds = node->type == TOAD_NODE_ASSIGNMENT || node->type == TOAD_NODE_CONSTANT_DECL;
+  const toad_node_t *expr = binds ? node->data.assignment.value : node;
+  if (!expr || (expr->type != TOAD_NODE_MEMBER_CALL && expr->type != TOAD_NODE_FUNCTION_CALL) ||
+      !ts_ast_is_stream_expr(expr, env, 0u))
+    return toad_val_num(0.0);
+
   char cflow_error[256] = {0};
   toad_value_t result = {.type = TOAD_VAL_NULL};
   ts_cflow_runtime_status_t status;
-  *handled = 0;
-  if (!ctx || !node || !env) return toad_val_num(0.0);
-
-  if (node->type == TOAD_NODE_ASSIGNMENT || node->type == TOAD_NODE_CONSTANT_DECL) {
-    const toad_node_t *rhs = node->data.assignment.value;
-    const char *name = node->data.assignment.name;
-    if (!rhs || !name) return toad_val_num(0.0);
-    if (!ts_ast_is_stream_expr(rhs, env, 0u)) return toad_val_num(0.0);
-    status = ts_cflow_runtime_try_scalar_terminal(ctx, rhs, &result, cflow_error,
-                                                  sizeof(cflow_error));
-    if (status == TS_CFLOW_RUNTIME_NOT_APPLICABLE)
-      status = ts_cflow_runtime_try_materialized_stream(ctx, rhs, &result, cflow_error,
-                                                        sizeof(cflow_error));
-    if (status == TS_CFLOW_RUNTIME_NOT_APPLICABLE) return toad_val_num(0.0);
-    if (status == TS_CFLOW_RUNTIME_ERROR)
-      return ts_ast_cflow_fail(ctx, env, cflow_error, handled);
-    if (node->type == TOAD_NODE_CONSTANT_DECL)
-      toad_env_set_constant(env, name, result);
-    else
-      toad_env_set(env, name, result);
-    *handled = 1;
-    return toad_env_get(env, name);
-  }
-
-  if (node->type == TOAD_NODE_MEMBER_CALL || node->type == TOAD_NODE_FUNCTION_CALL) {
-    if (!ts_ast_is_stream_expr(node, env, 0u)) return toad_val_num(0.0);
-    status = ts_cflow_runtime_try_scalar_terminal(ctx, node, &result, cflow_error,
-                                                  sizeof(cflow_error));
-    if (status == TS_CFLOW_RUNTIME_NOT_APPLICABLE) return toad_val_num(0.0);
-    if (status == TS_CFLOW_RUNTIME_ERROR)
-      return ts_ast_cflow_fail(ctx, env, cflow_error, handled);
-    *handled = 1;
-    return result;
-  }
-  return toad_val_num(0.0);
+  status = ts_cflow_runtime_try_scalar_terminal(ctx, env, expr, &result, cflow_error,
+                                                sizeof(cflow_error));
+  if (status == TS_CFLOW_RUNTIME_NOT_APPLICABLE)
+    status = ts_cflow_runtime_try_materialized_stream(ctx, env, expr, &result, cflow_error,
+                                                      sizeof(cflow_error));
+  if (status == TS_CFLOW_RUNTIME_NOT_APPLICABLE) return toad_val_num(0.0);
+  if (status == TS_CFLOW_RUNTIME_ERROR)
+    return ts_ast_cflow_fail(ctx, env, cflow_error, handled);
+  *handled = 1;
+  /* CFlow owns the whole pipeline's execution budget. The AST engine owns
+   * declaration scope, TDZ, value contracts and the single binding commit. */
+  return binds ? eval_store_assignment(node, env, result) : result;
 }
 
 void ts_ast_install_fast_expr_hook(toad_env_t *env, toad_script_ctx_t *ctx) {
@@ -152,27 +141,31 @@ toad_value_t ts_script_await_value(toad_script_ctx_t *ctx, toad_env_t *env,
   return toad_value_retain(value);
 }
 
-/* The context retains every compiled script AST for as long as its script
- * functions and closures can reference those nodes. */
-static int ts_ast_track_compiled(toad_script_ctx_t *ctx, toad_node_t *ast) {
-  if (!ctx || !ast) return 0;
-  for (size_t i = 0; i < ctx->compiled_ast_count; ++i) {
-    if (ctx->compiled_asts[i] == ast) return 1;
-  }
-  if (ctx->compiled_ast_count >= ctx->compiled_ast_capacity) {
-    size_t new_cap = ctx->compiled_ast_capacity == 0 ? 16 : ctx->compiled_ast_capacity * 2;
-    toad_node_t **new_asts =
-        (toad_node_t **)realloc(ctx->compiled_asts, new_cap * sizeof(toad_node_t *));
-    if (!new_asts) return 0;
-    ctx->compiled_asts = new_asts;
-    ctx->compiled_ast_capacity = new_cap;
-  }
-  ctx->compiled_asts[ctx->compiled_ast_count++] = ast;
-  return 1;
+static void ts_ast_release(toad_script_ctx_t *ctx, ts_ast_program_t *program) {
+  if (!program || --program->refs) return;
+  ctx->ast_bytes -= program->bytes;
+  toad_free(program->root);
+  free(program->source);
+  free(program);
 }
 
-static void ts_ast_reset_env_state(toad_script_ctx_t *ctx) {
+static void ts_ast_share(toad_script_ctx_t *ctx, ts_ast_program_t **slot,
+                         ts_ast_program_t *program) {
+  if (*slot == program) return;
+  ++program->refs;
+  ts_ast_release(ctx, *slot);
+  *slot = program;
+}
+
+void ts_ast_programs_destroy(toad_script_ctx_t *ctx) {
+  for (size_t i = 0; i < TS_JIT_CACHE_SIZE; ++i)
+    ts_ast_release(ctx, ctx->jit_cache[i].program);
+  ts_ast_release(ctx, ctx->prepared);
+}
+
+void ts_ast_reset_env_state(toad_script_ctx_t *ctx) {
   toad_env_t *env = &ctx->env;
+  toad_value_destroy(&env->error_value);
   env->aborted = 0;
   env->flow = toad_FLOW_NORMAL;
   env->curr_nodes = 0;
@@ -217,26 +210,43 @@ static int ts_ast_compile_prepared_locked(toad_script_ctx_t *ctx, const char *sc
   }
   if (ctx->jit_stats_enabled) start_time = ts_ast_time_us();
 
+  ts_ast_program_t *current = ctx->prepared;
+  if (!ast && current && current->source && strcmp(current->source, script) == 0)
+    ast = current->root;
   if (!ast) {
-    if (ts_script_prepare_expr(ctx, script) != 0) return -1;
-    ast = ctx->expr;
+    ast = toad_script_parse_with_error(ctx, script);
+    if (!ast) return -1;
   }
-  if (!ast) {
-    ctx->error_code = TOAD_SCRIPT_ERROR_ARGUMENT;
-    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "compile error: script is NULL");
-    return -1;
-  }
+  int reuse = current && current->root == ast;
   if (toad_validate(ast, &ctx->env, ctx->error_msg, sizeof(ctx->error_msg)) != 0) {
+    if (!reuse && !provided_ast) toad_free(ast);
     ctx->error_code = TOAD_SCRIPT_ERROR_VALIDATE;
     return -1;
   }
-  if (!ts_ast_track_compiled(ctx, ast)) {
-    ctx->error_code = TOAD_SCRIPT_ERROR_OOM;
-    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "compile error: out of memory");
-    return -1;
+  if (!reuse) {
+    /* The source and its arena are charged once, even when a cache slot and
+     * the current execution refer to the same program. Commit only on success. */
+    size_t arena = ast->arena ? mem_pool_total_allocated(ast->arena) : 0;
+    size_t length = script ? strlen(script) + 1 : 0;
+    ts_ast_program_t *program = NULL;
+    if (arena <= SIZE_MAX - sizeof(*program) &&
+        length <= SIZE_MAX - sizeof(*program) - arena &&
+        ctx->ast_bytes <= SIZE_MAX - sizeof(*program) - arena - length)
+      program = calloc(1, sizeof(*program));
+    if (!program || (script && !(program->source = strdup(script)))) {
+      free(program);
+      if (!provided_ast) toad_free(ast);
+      ctx->error_code = TOAD_SCRIPT_ERROR_OOM;
+      snprintf(ctx->error_msg, sizeof(ctx->error_msg), "compile error: out of memory");
+      return -1;
+    }
+    program->root = ast;
+    program->refs = 1;
+    program->bytes = sizeof(*program) + arena + length;
+    ts_ast_release(ctx, current);
+    ctx->prepared = program;
+    ctx->ast_bytes += program->bytes;
   }
-  if (ctx->expr == ast) ctx->expr_in_compiled_asts = 1;
-  ctx->prepared_ast = ast;
   if (ctx->jit_stats_enabled) {
     ctx->jit_stats.compile_count++;
     ctx->jit_stats.total_compile_time_us += ts_ast_time_us() - start_time;
@@ -244,23 +254,102 @@ static int ts_ast_compile_prepared_locked(toad_script_ctx_t *ctx, const char *sc
   return 0;
 }
 
-static int ts_ast_run_prepared_locked(toad_script_ctx_t *ctx, toad_value_t *out_value) {
-  toad_value_t result;
-  int rc;
+/* Ordinary programs use the engine's lexical prepass. Host modules install
+ * all definitions before evaluating their initializer and skip export metadata. */
+toad_value_t ts_ast_eval_program(const toad_node_t *root, toad_env_t *env, int host_module) {
+  if (!host_module || root->type != TOAD_NODE_BLOCK) return toad_eval(root, env);
+  toad_value_t result = toad_val_num(0.0);
+  for (size_t i = 0; i < root->data.block.count; ++i) {
+    const toad_node_t *stmt = root->data.block.statements[i];
+    if (!stmt || stmt->type != TOAD_NODE_FUNCTION_DEFINITION) continue;
+    toad_value_t definition = toad_eval(stmt, env);
+    toad_value_destroy(&definition);
+    if (env->aborted || env->flow != toad_FLOW_NORMAL) return result;
+  }
+  for (size_t i = 0; i < root->data.block.count; ++i) {
+    const toad_node_t *stmt = root->data.block.statements[i];
+    if (!stmt) continue;
+    if (stmt->type == TOAD_NODE_FUNCTION_CALL && stmt->data.function.name &&
+        strcmp(stmt->data.function.name, "export") == 0) continue;
+    toad_value_destroy(&result);
+    result = stmt->type == TOAD_NODE_FUNCTION_DEFINITION
+                 ? toad_val_num(0.0) : toad_eval(stmt, env);
+    if (env->aborted || env->flow != toad_FLOW_NORMAL) break;
+  }
+  return result;
+}
 
-  if (!ctx->prepared_ast) {
+/* A borrowed plan or module owns its arena outside the prepared/cache slots.
+ * Charge it only for the duration of the synchronous evaluation. */
+static int ts_ast_charge_borrow(toad_script_ctx_t *ctx, size_t bytes) {
+  if (bytes > SIZE_MAX - ctx->ast_bytes) {
+    ctx->error_code = TOAD_SCRIPT_ERROR_OOM;
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg), "AST memory accounting overflow");
+    return -1;
+  }
+  ctx->ast_bytes += bytes;
+  return 0;
+}
+
+static toad_value_t ts_ast_eval_active(toad_script_ctx_t *ctx, ts_ast_program_t *program,
+                                       toad_env_t *env) {
+  ts_ast_program_t *outer = ctx->active_program;
+  ctx->active_program = program;
+  toad_value_t result = ts_ast_eval_program(program->root, env, 0);
+  ctx->active_program = outer;
+  return result;
+}
+
+int ts_ast_eval_module_locked(toad_script_ctx_t *ctx, toad_node_t *ast, toad_env_t *env) {
+  ts_ast_program_t module = {.root = ast, .bytes = mem_pool_total_allocated(ast->arena)};
+  if (ts_ast_charge_borrow(ctx, module.bytes) != 0) return -1;
+  int rc = ts_memory_check_quota(ctx);
+  if (!rc) {
+    toad_value_t result = ts_ast_eval_active(ctx, &module, env);
+    toad_value_destroy(&result);
+  }
+  ctx->ast_bytes -= module.bytes;
+  return rc;
+}
+
+static int ts_ast_run_program_locked(toad_script_ctx_t *ctx, ts_ast_program_t *program,
+                                     toad_value_t *out_value) {
+  if (ctx->memory_exhausted) {
+    ctx->error_code = TOAD_SCRIPT_ERROR_STATE;
+    snprintf(ctx->error_msg, sizeof(ctx->error_msg),
+             "memory policy: context is exhausted and must be recreated");
+    return -1;
+  }
+  ts_ast_reset_env_state(ctx);
+  if (ts_memory_check_quota(ctx) != 0) return -1;
+  toad_value_t result = ts_ast_eval_active(ctx, program, &ctx->env);
+  int rc = ts_ast_finish_env_state(ctx);
+  if (rc == 0 && out_value) *out_value = result;
+  else toad_value_destroy(&result);
+  return rc;
+}
+
+int ts_ast_run_compiled_locked(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled) {
+  ts_ast_program_t *program = &compiled->program;
+  if (ts_ast_charge_borrow(ctx, program->bytes) != 0) return -1;
+  int rc = ts_ast_run_program_locked(ctx, program, NULL);
+  if (!ctx->memory_exhausted) rc = ts_memory_finish_run(ctx, rc);
+  ctx->ast_bytes -= program->bytes;
+  return rc;
+}
+
+static int ts_ast_run_prepared_locked(toad_script_ctx_t *ctx, toad_value_t *out_value) {
+  ts_ast_program_t *running = ctx->prepared;
+  if (!running) {
     ctx->error_code = TOAD_SCRIPT_ERROR_STATE;
     snprintf(ctx->error_msg, sizeof(ctx->error_msg), "exec error: no compiled module");
     return -1;
   }
-  ts_ast_reset_env_state(ctx);
-  result = toad_eval(ctx->prepared_ast, &ctx->env);
-  rc = ts_ast_finish_env_state(ctx);
-  if (out_value) {
-    *out_value = result;
-  } else {
-    toad_value_destroy(&result);
-  }
+  /* A native callback can replace the prepared slot reentrantly. */
+  ++running->refs;
+  int rc = ts_ast_run_program_locked(ctx, running, out_value);
+  ts_ast_release(ctx, ctx->prepared);
+  ctx->prepared = running;
   return rc;
 }
 
@@ -327,10 +416,10 @@ static int ts_ast_exec_entry(toad_script_ctx_t *ctx, double *result_out) {
   ctx->error_code = TOAD_SCRIPT_ERROR_NONE;
   ctx->error_msg[0] = '\0';
   rc = ts_ast_run_prepared_locked(ctx, result_out ? &result : NULL);
-  if (rc == 0 && result_out) {
-    *result_out = ts_ast_numeric_value(result);
-    toad_value_destroy(&result);
-  }
+  double numeric = ts_ast_numeric_value(result);
+  toad_value_destroy(&result);
+  if (!ctx->memory_exhausted) rc = ts_memory_finish_run(ctx, rc);
+  if (rc == 0 && result_out) *result_out = numeric;
   ts_env_unlock(ctx);
   return rc;
 }
@@ -388,34 +477,20 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
   hash = ts_ast_hash_script(script);
   slot = (uint32_t)(hash % TS_JIT_CACHE_SIZE);
   env_epoch = ctx->env.structure_epoch;
-  if (ctx->jit_cache[slot].hash == hash && ctx->jit_cache[slot].env_epoch == env_epoch &&
-      ctx->jit_cache[slot].script && strcmp(ctx->jit_cache[slot].script, script) == 0 &&
-      ctx->jit_cache[slot].fn_ptr) {
-    ctx->jit_cache[slot].access_count++;
+  ts_ast_program_t *cached = ctx->jit_cache[slot].program;
+  if (cached && ctx->jit_cache[slot].hash == hash &&
+      ctx->jit_cache[slot].env_epoch == env_epoch && strcmp(cached->source, script) == 0) {
     if (ctx->jit_stats_enabled) ctx->jit_stats.cache_hit_count++;
-    ctx->prepared_ast = (toad_node_t *)ctx->jit_cache[slot].fn_ptr;
+    ts_ast_share(ctx, &ctx->prepared, cached);
   } else {
     if (ctx->jit_stats_enabled) ctx->jit_stats.cache_miss_count++;
     if (ts_ast_compile_prepared_locked(ctx, script, NULL) != 0) {
       ts_env_unlock(ctx);
       return -1;
     }
-    free(ctx->jit_cache[slot].script);
-    ctx->jit_cache[slot].script = strdup(script);
-    if (!ctx->jit_cache[slot].script) {
-      ctx->jit_cache[slot].hash = 0;
-      ctx->jit_cache[slot].env_epoch = 0;
-      ctx->jit_cache[slot].fn_ptr = NULL;
-      ctx->jit_cache[slot].access_count = 0;
-      ctx->error_code = TOAD_SCRIPT_ERROR_OOM;
-      snprintf(ctx->error_msg, sizeof(ctx->error_msg), "out of memory");
-      ts_env_unlock(ctx);
-      return -1;
-    }
+    ts_ast_share(ctx, &ctx->jit_cache[slot].program, ctx->prepared);
     ctx->jit_cache[slot].hash = hash;
     ctx->jit_cache[slot].env_epoch = env_epoch;
-    ctx->jit_cache[slot].fn_ptr = ctx->prepared_ast;
-    ctx->jit_cache[slot].access_count = 1;
   }
 
   if (ctx->jit_stats_enabled) {

@@ -24,7 +24,7 @@ static void ts_cflow_destroy_kernel_bindings(
 static void ts_cflow_release_owned_lowering(
     ts_cflow_lowered_pipeline_t *out) {
   if (!out) return;
-  /* Graph/Plan-visible callable snapshots borrow MIR kernel owner pointers.
+  /* Graph/Plan-visible callable snapshots borrow AST kernel owner pointers.
    * Release the graph before destroying those owners. */
   cflow_graph_destroy(&out->graph);
   ts_cflow_destroy_kernel_bindings(out);
@@ -56,7 +56,7 @@ static bool ts_cflow_reserve_kernel_binding(
   grown = (ts_cflow_ast_kernel_binding_t *)realloc(
       out->kernel_bindings, capacity * sizeof(*grown));
   if (!grown) {
-    if (error) *error = "out of memory retaining CFlow MIR kernels";
+    if (error) *error = "out of memory retaining CFlow AST kernels";
     return false;
   }
   memset(grown + out->kernel_binding_capacity, 0,
@@ -64,6 +64,13 @@ static bool ts_cflow_reserve_kernel_binding(
   out->kernel_bindings = grown;
   out->kernel_binding_capacity = capacity;
   return true;
+}
+
+bool ts_cflow_is_stream_namespace(toad_env_t *env, const toad_node_t *receiver) {
+  return receiver && receiver->type == TOAD_NODE_VARIABLE &&
+         receiver->data.variable.name &&
+         strcmp(receiver->data.variable.name, "stream") == 0 &&
+         !toad_env_has(env, receiver->data.variable.name);
 }
 
 static bool ts_cflow_numeric_literal_value(const toad_node_t *node,
@@ -158,15 +165,15 @@ static bool ts_cflow_runtime_materialized_stream_source(
 }
 
 static bool ts_cflow_runtime_numeric_collection_source(
-    toad_script_ctx_t *runtime_ctx, const toad_node_t *node) {
+    toad_env_t *env, const toad_node_t *node) {
   toad_value_t value;
   toad_value_t source;
 
-  if (!runtime_ctx || !node || node->type != TOAD_NODE_VARIABLE ||
+  if (!env || !node || node->type != TOAD_NODE_VARIABLE ||
       !node->data.variable.name)
     return false;
 
-  value = toad_env_get(&runtime_ctx->env, node->data.variable.name);
+  value = toad_env_get(env, node->data.variable.name);
   if (ts_cflow_runtime_numeric_collection_value(&value)) return true;
   return ts_cflow_runtime_materialized_stream_source(&value, &source);
 }
@@ -331,7 +338,7 @@ static bool ts_cflow_try_append_plugin_function(
 }
 
 static bool ts_cflow_append_callable(
-    toad_script_ctx_t *runtime_ctx, bool executable_mode,
+    toad_script_ctx_t *runtime_ctx, toad_env_t *env, bool executable_mode,
     ts_cflow_lowered_pipeline_t *out, const toad_node_t *lambda,
     ts_cmeta_lambda_role_t role, cflow_op op,
     const toad_node_t *reduce_seed_expr, const char **error) {
@@ -343,6 +350,11 @@ static bool ts_cflow_append_callable(
   double reduce_seed = 0.0;
   bool plugin_matched = false;
 
+  if (lambda && lambda->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+      !ts_cmeta_check_lambda_types(lambda, role, false, error)) {
+    out->invalid_contract = true;
+    return false;
+  }
   if (runtime_ctx && role == TS_CMETA_LAMBDA_MAP) {
     if (ts_cflow_try_append_plugin_function(
             runtime_ctx, out, lambda, role, op,
@@ -372,15 +384,15 @@ static bool ts_cflow_append_callable(
             "executable CFlow reduce requires a numeric literal seed";
       return false;
     }
-    if (!runtime_ctx) {
+    if (!runtime_ctx || !env) {
       if (error) *error = "executable CFlow lowering requires a runtime context";
       return false;
     }
     if (!ts_cflow_reserve_kernel_binding(out, error)) return false;
-    if (!ts_cflow_ast_kernel_bind(runtime_ctx, lambda, role, &binding,
+    if (!ts_cflow_ast_kernel_bind(env, lambda, role, &binding,
                                   &kernel_error)) {
       if (error) *error = kernel_error ? kernel_error
-                                       : "MIR kernel binding failed";
+                                       : "AST kernel binding failed";
       return false;
     }
     callable = binding.callable;
@@ -400,7 +412,7 @@ static bool ts_cflow_append_callable(
   return true;
 }
 
-static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
+static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx, toad_env_t *env,
                                 bool executable_mode,
                                 const toad_node_t *expr,
                                 ts_cflow_lowered_pipeline_t *out,
@@ -413,7 +425,7 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
   }
 
   if (ts_cflow_vector_source(expr) ||
-      ts_cflow_runtime_numeric_collection_source(runtime_ctx, expr)) {
+      ts_cflow_runtime_numeric_collection_source(env, expr)) {
     cflow_graph_init(&out->graph, &cmeta_type_double);
     if (out->graph.error) {
       if (error) *error = out->graph.error;
@@ -434,20 +446,17 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
         if (error) *error = "stream() pipeline source takes no arguments";
         return false;
       }
-      return ts_cflow_lower_node(runtime_ctx, executable_mode, object, out, error);
+      return ts_cflow_lower_node(runtime_ctx, env, executable_mode, object, out, error);
     }
 
     /* stream.of(vector) is represented by the parser as a module-style
      * member call on the 'stream' namespace. */
-    if (strcmp(name, "of") == 0 && object &&
-        object->type == TOAD_NODE_VARIABLE &&
-        object->data.variable.name &&
-        strcmp(object->data.variable.name, "stream") == 0) {
+    if (strcmp(name, "of") == 0 && ts_cflow_is_stream_namespace(env, object)) {
       if (expr->data.member_call.arg_count != 1u) {
         if (error) *error = "stream.of() requires exactly one source";
         return false;
       }
-      return ts_cflow_lower_node(runtime_ctx, executable_mode, expr->data.member_call.args[0], out, error);
+      return ts_cflow_lower_node(runtime_ctx, env, executable_mode, expr->data.member_call.args[0], out, error);
     }
 
     if (strcmp(name, "filter") == 0) {
@@ -455,10 +464,10 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
         if (error) *error = "stream filter requires one predicate";
         return false;
       }
-      if (!ts_cflow_lower_node(runtime_ctx, executable_mode, object, out, error))
+      if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, object, out, error))
         return false;
       return ts_cflow_append_callable(
-          runtime_ctx, executable_mode, out,
+          runtime_ctx, env, executable_mode, out,
           expr->data.member_call.args[0], TS_CMETA_LAMBDA_FILTER,
           CFLOW_OP_FILTER, NULL, error);
     }
@@ -468,10 +477,10 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
         if (error) *error = "stream map requires one mapper";
         return false;
       }
-      if (!ts_cflow_lower_node(runtime_ctx, executable_mode, object, out, error))
+      if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, object, out, error))
         return false;
       return ts_cflow_append_callable(
-          runtime_ctx, executable_mode, out,
+          runtime_ctx, env, executable_mode, out,
           expr->data.member_call.args[0], TS_CMETA_LAMBDA_MAP,
           CFLOW_OP_MAP, NULL, error);
     }
@@ -481,12 +490,12 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
         if (error) *error = "stream reduce requires seed and reducer";
         return false;
       }
-      if (!ts_cflow_lower_node(runtime_ctx, executable_mode, object, out, error))
+      if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, object, out, error))
         return false;
       out->reduce_seed_expr = expr->data.member_call.args[0];
       out->has_reduce_seed = true;
       return ts_cflow_append_callable(
-          runtime_ctx, executable_mode, out,
+          runtime_ctx, env, executable_mode, out,
           expr->data.member_call.args[1], TS_CMETA_LAMBDA_REDUCE,
           CFLOW_OP_REDUCE, expr->data.member_call.args[0], error);
     }
@@ -510,10 +519,10 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
       if (error) *error = "filter pipeline node requires source and predicate";
       return false;
     }
-    if (!ts_cflow_lower_node(runtime_ctx, executable_mode, expr->data.function.args[0], out, error))
+    if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, expr->data.function.args[0], out, error))
       return false;
     return ts_cflow_append_callable(
-        runtime_ctx, executable_mode, out,
+        runtime_ctx, env, executable_mode, out,
         expr->data.function.args[1], TS_CMETA_LAMBDA_FILTER,
         CFLOW_OP_FILTER, NULL, error);
   }
@@ -523,10 +532,10 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
       if (error) *error = "map pipeline node requires source and mapper";
       return false;
     }
-    if (!ts_cflow_lower_node(runtime_ctx, executable_mode, expr->data.function.args[0], out, error))
+    if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, expr->data.function.args[0], out, error))
       return false;
     return ts_cflow_append_callable(
-        runtime_ctx, executable_mode, out,
+        runtime_ctx, env, executable_mode, out,
         expr->data.function.args[1], TS_CMETA_LAMBDA_MAP,
         CFLOW_OP_MAP, NULL, error);
   }
@@ -537,12 +546,12 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
           "reduce pipeline node requires source, seed and reducer";
       return false;
     }
-    if (!ts_cflow_lower_node(runtime_ctx, executable_mode, expr->data.function.args[0], out, error))
+    if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, expr->data.function.args[0], out, error))
       return false;
     out->reduce_seed_expr = expr->data.function.args[1];
     out->has_reduce_seed = true;
     return ts_cflow_append_callable(
-        runtime_ctx, executable_mode, out,
+        runtime_ctx, env, executable_mode, out,
         expr->data.function.args[2], TS_CMETA_LAMBDA_REDUCE,
         CFLOW_OP_REDUCE, expr->data.function.args[1], error);
   }
@@ -552,7 +561,7 @@ static bool ts_cflow_lower_node(toad_script_ctx_t *runtime_ctx,
 }
 
 static bool ts_cflow_lower_pipeline_impl(
-    toad_script_ctx_t *runtime_ctx, bool executable_mode,
+    toad_script_ctx_t *runtime_ctx, toad_env_t *env, bool executable_mode,
     const toad_node_t *expr, ts_cflow_lowered_pipeline_t *out,
     const char **error) {
   const char *validation_error = NULL;
@@ -566,12 +575,12 @@ static bool ts_cflow_lower_pipeline_impl(
   memset(out, 0, sizeof(*out));
   out->graph.root = CMETA_INVALID_ID;
 
-  if (executable_mode && !runtime_ctx) {
+  if (executable_mode && (!runtime_ctx || !env)) {
     if (error) *error = "executable CFlow lowering requires a runtime context";
     return false;
   }
 
-  if (!ts_cflow_lower_node(runtime_ctx, executable_mode, expr, out, error)) {
+  if (!ts_cflow_lower_node(runtime_ctx, env, executable_mode, expr, out, error)) {
     ts_cflow_release_owned_lowering(out);
     return false;
   }
@@ -588,24 +597,24 @@ static bool ts_cflow_lower_pipeline_impl(
 bool ts_cflow_lower_pipeline(const toad_node_t *expr,
                              ts_cflow_lowered_pipeline_t *out,
                              const char **error) {
-  return ts_cflow_lower_pipeline_impl(NULL, false, expr, out, error);
+  return ts_cflow_lower_pipeline_impl(NULL, NULL, false, expr, out, error);
 }
 
 bool ts_cflow_lower_pipeline_runtime_analysis(
-    toad_script_ctx_t *runtime_ctx, const toad_node_t *expr,
+    toad_script_ctx_t *runtime_ctx, toad_env_t *env, const toad_node_t *expr,
     ts_cflow_lowered_pipeline_t *out, const char **error) {
-  if (!runtime_ctx) {
+  if (!runtime_ctx || !env) {
     if (error) *error = "runtime CFlow analysis requires a context";
     return false;
   }
-  return ts_cflow_lower_pipeline_impl(runtime_ctx, false, expr, out, error);
+  return ts_cflow_lower_pipeline_impl(runtime_ctx, env, false, expr, out, error);
 }
 
-bool ts_cflow_lower_pipeline_executable(toad_script_ctx_t *runtime_ctx,
+bool ts_cflow_lower_pipeline_executable(toad_script_ctx_t *runtime_ctx, toad_env_t *env,
                                         const toad_node_t *expr,
                                         ts_cflow_lowered_pipeline_t *out,
                                         const char **error) {
-  return ts_cflow_lower_pipeline_impl(runtime_ctx, true, expr, out, error);
+  return ts_cflow_lower_pipeline_impl(runtime_ctx, env, true, expr, out, error);
 }
 
 void ts_cflow_lowered_pipeline_destroy(ts_cflow_lowered_pipeline_t *pipeline) {

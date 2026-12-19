@@ -16,6 +16,7 @@ static toad_func_entry_t *g_registry = NULL;
 static size_t g_registry_count = 0;
 static size_t g_registry_cap = 0;
 static int g_registry_ready = 0;
+static int g_core_registered = 0;
 static sync_once_t g_registry_once = SALTS_ONCE_INIT;
 static sync_mutex_t g_registry_mutex;
 
@@ -162,8 +163,10 @@ static toad_value_t *normalize_numeric_args(toad_value_t *args, size_t argc, toa
 
     toad_value_t *normalized = stack_args;
     if (argc > stack_cap) {
-        normalized = (toad_value_t *)malloc(argc * sizeof(toad_value_t));
-        if (!normalized) return args;
+        size_t bytes;
+        if (!toad_size_mul(argc, sizeof(*normalized), &bytes)) return NULL;
+        normalized = (toad_value_t *)malloc(bytes);
+        if (!normalized) return NULL;
         if (needs_free) *needs_free = 1;
     }
 
@@ -181,7 +184,7 @@ static int builtin_needs_raw_args(const char *name) {
     const char *entry = name ? strrchr(name, '.') : NULL;
     if (!name) return 0;
     entry = entry ? entry + 1 : name;
-    return strcmp(entry, "typeof") == 0 ||
+    return strcmp(name, "Array.of") == 0 || strcmp(entry, "typeof") == 0 ||
            strcmp(entry, "is_int64") == 0 ||
            strcmp(entry, "is_bool") == 0 ||
            strcmp(entry, "is_bytes") == 0 ||
@@ -278,7 +281,7 @@ static int is_global_compat_namespace(const char *module_name, size_t module_nam
 }
 
 static void registry_add_module_locked(const toad_module_t *mod) {
-    if (!mod) return;
+    if (!mod || (g_core_registered && mod == toad_module_core())) return;
     for (size_t i = 0; i < mod->count; ++i) {
         if (g_registry_count >= g_registry_cap) {
             size_t new_cap = g_registry_cap == 0 ? REGISTRY_INITIAL_CAP : g_registry_cap * 2;
@@ -289,14 +292,15 @@ static void registry_add_module_locked(const toad_module_t *mod) {
         }
         g_registry[g_registry_count++] = mod->entries[i];
     }
+    if (mod == toad_module_core()) g_core_registered = 1;
     g_registry_ready = 0; // Need re-sort
 }
 
 static void registry_init_locked(void) {
     if (g_registry_ready) return;
 
-    /* Register core module by default */
-    registry_add_module_locked(toad_module_core());
+    /* A later registration invalidates sort order, not core membership. */
+    if (!g_core_registered) registry_add_module_locked(toad_module_core());
 
     qsort(g_registry, g_registry_count, sizeof(toad_func_entry_t), entry_cmp);
     g_registry_ready = 1;
@@ -364,8 +368,8 @@ int toad_find_builtin_reflection(const char *name, toad_env_t *env,
     return toad_find_builtin_entry(name, env, &entry) && toad_func_entry_reflect(&entry, out);
 }
 
-toad_value_t toad_call_builtin(toad_builtin_fn fn, size_t argc,
-                                   toad_value_t *args, toad_env_t *env) {
+static toad_value_t call_builtin_at(toad_builtin_fn fn, size_t argc, toad_value_t *args,
+                                     toad_env_t *env, const toad_node_t *site) {
     mem_pool_t scratch;
     toad_value_t raw;
     toad_value_t promoted;
@@ -379,61 +383,67 @@ toad_value_t toad_call_builtin(toad_builtin_fn fn, size_t argc,
         }
         return promoted;
     }
-    raw = fn(argc, args, env, &scratch);
+    raw = site && (site->type_args || toad_sequence_contract(site))
+        ? eval_typed_builtin(fn, argc, args, env, &scratch, site)
+        : fn(argc, args, env, &scratch);
     promoted = toad_value_clone_to_env(raw, env);
     toad_value_destroy(&raw);
     mem_destroy(&scratch);
     return promoted;
 }
 
+toad_value_t toad_call_builtin(toad_builtin_fn fn, size_t argc,
+                               toad_value_t *args, toad_env_t *env) {
+    return call_builtin_at(fn, argc, args, env, NULL);
+}
+
+/* A closure captures bindings. Its root continues to own registered
+ * functions and can publish a newer definition between programs. */
+toad_func_t *toad_registered_function(toad_env_t *env, const char *name, int script_only) {
+    if (!name) return NULL;
+    int followed_root = 0;
+    while (env) {
+        for (toad_func_t *f = env->funcs; f; f = f->next) {
+            if (script_only && (!f->is_script || !f->data.script.body)) continue;
+            if (f->name && !strcmp(f->name, name)) return f;
+        }
+        if (env->parent) env = env->parent;
+        else if (!followed_root && env->closure_root != env) {
+            followed_root = 1;
+            env = env->closure_root;
+        } else break;
+    }
+    return NULL;
+}
+
 toad_value_t toad_call_internal(const char *name, size_t argc,
                                     toad_value_t *args, toad_env_t *env) {
+    return eval_named_call(name, argc, args, env, NULL);
+}
+
+toad_value_t eval_named_call(const char *name, size_t argc, toad_value_t *args,
+                             toad_env_t *env, const toad_node_t *site) {
     toad_value_t stack_args[8];
     int normalized_needs_free = 0;
     toad_value_t *normalized_args = normalize_numeric_args(args, argc, stack_args, 8, &normalized_needs_free);
+    if (argc && !normalized_args)
+        return throw_error(env, NULL, "Cannot prepare function arguments");
     toad_value_t *builtin_args = builtin_needs_raw_args(name) ? args : normalized_args;
 
-    /* 1. Check native/script functions in environment. Closure snapshots
-     * capture variables only; their root environment remains the owner of
-     * registered native and script functions. */
-    if (env) {
-        toad_env_t *curr_env_iter = env;
-        int followed_root = 0;
-        while (curr_env_iter) {
-            toad_func_t *f = curr_env_iter->funcs;
-            while (f) {
-                if (strcmp(f->name, name) == 0) {
-                    if (f->is_script) {
-                        toad_value_t result = eval_script_function(f, argc, args, env, env);
-                        if (normalized_needs_free) free(normalized_args);
-                        return result;
-                    } else {
-                        toad_value_t *native_args =
-                            (f->data.native.flags &
-                             TOAD_NATIVE_PRESERVE_VALUE_TYPES)
-                                ? args
-                                : normalized_args;
-                        toad_value_t raw =
-                            f->data.native.fn(argc, native_args, env,
-                                              f->data.native.user_data);
-                        toad_value_t result = toad_value_clone_to_env(raw, env);
-                        toad_value_destroy(&raw);
-                        if (normalized_needs_free) free(normalized_args);
-                        return result;
-                    }
-                }
-                f = f->next;
-            }
-            if (curr_env_iter->parent) {
-                curr_env_iter = curr_env_iter->parent;
-            } else if (!followed_root && curr_env_iter->closure_root &&
-                       curr_env_iter->closure_root != curr_env_iter) {
-                followed_root = 1;
-                curr_env_iter = curr_env_iter->closure_root;
-            } else {
-                curr_env_iter = NULL;
-            }
+    toad_func_t *f = toad_registered_function(env, name, 0);
+    if (f) {
+        toad_value_t result;
+        if (f->is_script) {
+            result = eval_call_frame(f, argc, args, env, env, NULL, NULL, site);
+        } else {
+            toad_value_t *native_args = (f->data.native.flags & TOAD_NATIVE_PRESERVE_VALUE_TYPES)
+                                          ? args : normalized_args;
+            toad_value_t raw = f->data.native.fn(argc, native_args, env, f->data.native.user_data);
+            result = toad_value_clone_to_env(raw, env);
+            toad_value_destroy(&raw);
         }
+        if (normalized_needs_free) free(normalized_args);
+        return result;
     }
 
     /* 1.25 Check if name is a variable holding a function value */
@@ -451,7 +461,7 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
             return result;
         }
         if (callee.type == TOAD_VAL_FUNCTION && callee.data.function.body) {
-            toad_value_t result = toad_call_function_value(callee, argc, args, env);
+            toad_value_t result = eval_function_value(callee, argc, args, env, NULL, site);
             if (normalized_needs_free) free(normalized_args);
             return result;
         }
@@ -462,7 +472,7 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
         /* Try non-namespaced first */
         toad_builtin_fn mod_fn = mod_cache_find(env, name);
         if (mod_fn) {
-            toad_value_t result = toad_call_builtin(mod_fn, argc, builtin_args, env);
+            toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
             if (normalized_needs_free) free(normalized_args);
             return result;
         }
@@ -472,7 +482,7 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
         if (dot) {
             mod_fn = mod_find_in_named_module(env, name, (size_t)(dot - name), dot + 1);
             if (mod_fn) {
-                toad_value_t result = toad_call_builtin(mod_fn, argc, builtin_args, env);
+                toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
                 if (normalized_needs_free) free(normalized_args);
                 return result;
             }
@@ -483,7 +493,7 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
     /* Try full name first (e.g., "vec.reverse") */
     toad_builtin_fn mod_fn = toad_registry_find(name);
     if (mod_fn) {
-        toad_value_t result = toad_call_builtin(mod_fn, argc, builtin_args, env);
+        toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
         if (normalized_needs_free) free(normalized_args);
         return result;
     }
@@ -494,7 +504,7 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
     if (final_dot && is_global_compat_namespace(name, (size_t)(final_dot - name))) {
         mod_fn = toad_registry_find(final_dot + 1);
         if (mod_fn) {
-            toad_value_t result = toad_call_builtin(mod_fn, argc, builtin_args, env);
+            toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
             if (normalized_needs_free) free(normalized_args);
             return result;
         }

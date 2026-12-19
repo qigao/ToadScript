@@ -1,3 +1,4 @@
+#include "../src/internal.h"
 #include "tinytest.h"
 #include <toad/engine.h>
 #include "../src/graph/cflow_lower.h"
@@ -119,7 +120,7 @@ spec("Toad CFlow pipeline lowering") {
     toad_free(root);
   }
 
-  it("binds map filter lambdas to MIR kernels for executable lowering") {
+  it("binds map filter lambdas to AST kernels for executable lowering") {
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
     toad_node_t *root = NULL;
     toad_node_t *expr = ts_test_single_expr(
@@ -137,7 +138,7 @@ spec("Toad CFlow pipeline lowering") {
     check_not_null(ctx);
     check_not_null(expr);
     check_true(ts_cflow_lower_pipeline_executable(
-        ctx, expr, &lowered, &error));
+        ctx, &ctx->env, expr, &lowered, &error));
     check_null(error);
     check_true(lowered.executable);
     check((lowered.kernel_binding_count) == ((size_t)2u));
@@ -290,7 +291,7 @@ spec("Toad CFlow pipeline lowering") {
     }
   }
 
-  it("executes typed LineSlice length MAP through MIR and CFlow") {
+  it("executes typed LineSlice length MAP through the CFlow text kernel") {
     toad_node_t *lambda_root = NULL;
     toad_node_t *lambda =
         ts_test_single_expr("line => line.length()", &lambda_root);
@@ -399,7 +400,7 @@ spec("Toad CFlow pipeline lowering") {
     toad_free(trim_root);
   }
 
-  it("executes typed LineSlice nonempty FILTER through MIR and CFlow") {
+  it("executes typed LineSlice nonempty FILTER through the CFlow text kernel") {
     toad_node_t *lambda_root = NULL;
     toad_node_t *lambda =
         ts_test_single_expr("line => line.length() > 0", &lambda_root);
@@ -530,7 +531,7 @@ spec("Toad CFlow pipeline lowering") {
     check_not_null(vector_expr);
 
     check_equal(ts_cflow_runtime_try_scalar_terminal(
-                    ctx, count_expr, &count_result,
+                    ctx, &ctx->env, count_expr, &count_result,
                     runtime_error, sizeof(runtime_error)),
                 TS_CFLOW_RUNTIME_HANDLED);
     check_equal(count_result.type, TOAD_VAL_NUMBER);
@@ -538,7 +539,7 @@ spec("Toad CFlow pipeline lowering") {
     check_equal(runtime_error[0], '\0');
 
     check_equal(ts_cflow_runtime_try_scalar_terminal(
-                    ctx, vector_expr, &vector_result,
+                    ctx, &ctx->env, vector_expr, &vector_result,
                     runtime_error, sizeof(runtime_error)),
                 TS_CFLOW_RUNTIME_HANDLED);
     check_equal(vector_result.type, TOAD_VAL_VECTOR);
@@ -560,7 +561,7 @@ spec("Toad CFlow pipeline lowering") {
           &bound_root);
       check_not_null(bound_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, bound_expr, &bound_result,
+                      ctx, &ctx->env, bound_expr, &bound_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(bound_result.type, TOAD_VAL_NUMBER);
@@ -582,7 +583,7 @@ spec("Toad CFlow pipeline lowering") {
           &list_root);
       check_not_null(list_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, list_expr, &list_result,
+                      ctx, &ctx->env, list_expr, &list_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(list_result.type, TOAD_VAL_NUMBER);
@@ -600,7 +601,7 @@ spec("Toad CFlow pipeline lowering") {
 
       check_not_null(text_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, text_expr, &text_result,
+                      ctx, &ctx->env, text_expr, &text_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(text_result.type, TOAD_VAL_LIST);
@@ -623,7 +624,7 @@ spec("Toad CFlow pipeline lowering") {
 
       check_not_null(split_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, split_expr, &split_result,
+                      ctx, &ctx->env, split_expr, &split_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(split_result.type, TOAD_VAL_LIST);
@@ -646,7 +647,7 @@ spec("Toad CFlow pipeline lowering") {
 
       check_not_null(length_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, length_expr, &length_result,
+                      ctx, &ctx->env, length_expr, &length_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(length_result.type, TOAD_VAL_VECTOR);
@@ -669,7 +670,7 @@ spec("Toad CFlow pipeline lowering") {
 
       check_not_null(filter_expr);
       check_equal(ts_cflow_runtime_try_scalar_terminal(
-                      ctx, filter_expr, &filter_result,
+                      ctx, &ctx->env, filter_expr, &filter_result,
                       runtime_error, sizeof(runtime_error)),
                   TS_CFLOW_RUNTIME_HANDLED);
       check_equal(filter_result.type, TOAD_VAL_LIST);
@@ -693,7 +694,7 @@ spec("Toad CFlow pipeline lowering") {
     toad_script_free(ctx);
   }
 
-  it("executes seeded reduce through a MIR kernel and CFlow plan") {
+  it("executes seeded reduce through an AST kernel and CFlow plan") {
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
     toad_node_t *root = NULL;
     toad_node_t *expr = ts_test_single_expr(
@@ -711,7 +712,7 @@ spec("Toad CFlow pipeline lowering") {
     check_not_null(ctx);
     check_not_null(expr);
     check_true(ts_cflow_lower_pipeline_executable(
-        ctx, expr, &lowered, &error));
+        ctx, &ctx->env, expr, &lowered, &error));
     check_null(error);
     check_true(lowered.executable);
     check_true(lowered.has_reduce_seed);
@@ -757,7 +758,7 @@ spec("Toad CFlow pipeline lowering") {
     check_not_null(ctx);
     check_not_null(expr);
     check_true(ts_cflow_lower_pipeline_executable(
-        ctx, expr, &lowered, &error));
+        ctx, &ctx->env, expr, &lowered, &error));
     check_null(error);
     check_true(cflow_plan_compile_surface(&plan, &lowered.graph, NULL));
     check_true(cflow_plan_eval_array(&plan, NULL, 0u, &result));
@@ -783,7 +784,7 @@ spec("Toad CFlow pipeline lowering") {
     check_not_null(ctx);
     check_not_null(expr);
     check_false(ts_cflow_lower_pipeline_executable(
-        ctx, expr, &lowered, &error));
+        ctx, &ctx->env, expr, &lowered, &error));
     check_not_null(error);
     check_false(lowered.executable);
     check((lowered.kernel_binding_count) == ((size_t)0u));

@@ -1,6 +1,7 @@
 #include "../src/internal.h"
 #include "tinytest.h"
 #include <toad/script.h>
+#include <toad/engine.h>
 #include "../src/host/api_internal.h"
 #include <math.h>
 #include <stdio.h>
@@ -31,8 +32,410 @@ static toad_script_status_t legacy_host_conflict(
 }
 
 
+static toad_value_t retained_closure_bytes(size_t argc, toad_value_t *args,
+                                           toad_env_t *env, void *user_data) {
+  (void)argc;
+  (void)args;
+  (void)user_data;
+  return toad_val_num((double)toad_env_closure_chain_bytes(env));
+}
+
 spec("toad_script_ast_core") {
-  describe("compile_mir") {
+  describe("Language execution") {
+    static toad_script_ctx_t *ctx;
+
+    before_each() { ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT); }
+    after_each() { toad_script_free(ctx); }
+
+    it("preserves bindings and exception payloads when an operand throws") {
+      check_equal(toad_script_run(ctx,
+          "function fail(){throw 7;} x=5; caught=0;"
+          "try {x=fail();} catch(e){caught=e;}"
+          "try {const y=fail();} catch(e){} y=9;"
+          "try {throw fail();} catch(e){caught=e;}"), 0);
+      check_equal(toad_script_get_num(ctx, "x"), 5.0);
+      check_equal(toad_script_get_num(ctx, "y"), 9.0);
+      check_equal(toad_script_get_num(ctx, "caught"), 7.0);
+    }
+
+    it("evaluates the member receiver before arguments and stops on a receiver error") {
+      check_equal(toad_script_run(ctx,
+          "trace=0; caught=0;"
+          "function receiver(){trace=trace*10+1; return \"abc\";}"
+          "function arg(){trace=trace*10+2; return \"b\";}"
+          "function fail(){throw 7;}"
+          "index=receiver().index_of(arg());"
+          "try {fail().index_of(arg());} catch(e){caught=e;}"), 0);
+      check_equal(toad_script_get_num(ctx, "trace"), 12.0);
+      check_equal(toad_script_get_num(ctx, "index"), 1.0);
+      check_equal(toad_script_get_num(ctx, "caught"), 7.0);
+    }
+
+    it("keeps the selected receiver alive when an argument rebinds it") {
+      check_equal(toad_script_run(ctx,
+          "text=\"abc\"; xs=list(1,2);"
+          "function new_text(){text=\"zzz\"; return \"b\";}"
+          "function new_list(){xs=list(9); return 2;}"
+          "index=text.index_of(new_text()); present=xs.contains(new_list());"
+          "new_count=xs.length();"), 0);
+      check_equal(toad_script_get_num(ctx, "index"), 1.0);
+      check_equal(toad_script_get_num(ctx, "present"), 1.0);
+      check_equal(toad_script_get_num(ctx, "new_count"), 1.0);
+    }
+
+    it("appends a snapshot of the list itself and keeps copied bindings independent") {
+      check_equal(toad_script_run(ctx,
+          "xs=list(1,2,3,4); other=xs; n=xs.push(xs);"
+          "before=xs[4]; xs.push(map{answer:42});"
+          "saved=before.length(); original=other.length();"
+          "read=()=>xs.length(); captured=read(); item=xs[5].answer;"), 0);
+      check_equal(toad_script_get_num(ctx, "n"), 5.0);
+      check_equal(toad_script_get_num(ctx, "saved"), 4.0);
+      check_equal(toad_script_get_num(ctx, "original"), 4.0);
+      check_equal(toad_script_get_num(ctx, "captured"), 6.0);
+      check_equal(toad_script_get_num(ctx, "item"), 42.0);
+    }
+
+    it("resolves the list binding after push arguments finish") {
+      check_equal(toad_script_run(ctx,
+          "xs=list(1,2); function replace(){xs=list(8);return 9;}"
+          "n=xs.push(replace()); first=xs[0]; last=xs[1];"
+          "function fail(){throw 7;} caught=0;"
+          "try {xs.push(fail());} catch(e){caught=e;} size=xs.length();"), 0);
+      check_equal(toad_script_get_num(ctx, "n"), 2.0);
+      check_equal(toad_script_get_num(ctx, "first"), 8.0);
+      check_equal(toad_script_get_num(ctx, "last"), 9.0);
+      check_equal(toad_script_get_num(ctx, "caught"), 7.0);
+      check_equal(toad_script_get_num(ctx, "size"), 2.0);
+    }
+
+    it("reports failed list writes to a constant binding") {
+      check_equal(toad_script_run(ctx,
+          "const xs=list(1); errors=0;"
+          "try {xs.push(2);} catch(e){errors+=1;}"
+          "try {xs.pop();} catch(e){errors+=1;} size=xs.length();"), 0);
+      check_equal(toad_script_get_num(ctx, "errors"), 2.0);
+      check_equal(toad_script_get_num(ctx, "size"), 1.0);
+    }
+
+    it("keeps earlier list arguments stable across append and expansion") {
+      check_equal(toad_script_run(ctx,
+          "function first(values,n){return values[0];}"
+          "xs=list(1,2,3,4); previous=first(xs,xs.push(5));"
+          "size=xs.length();"), 0);
+      check_equal(toad_script_get_num(ctx, "previous"), 1.0);
+      check_equal(toad_script_get_num(ctx, "size"), 5.0);
+    }
+
+    it("iterates the original list when the loop body appends to it") {
+      check_equal(toad_script_run(ctx,
+          "xs=list(1,2,3,4); sum=0;"
+          "for (x in xs) { sum+=x; xs.push(x); } size=xs.length();"), 0);
+      check_equal(toad_script_get_num(ctx, "sum"), 10.0);
+      check_equal(toad_script_get_num(ctx, "size"), 8.0);
+    }
+
+    it("reads the selected list when the index expression grows or replaces it") {
+      check_equal(toad_script_run(ctx,
+          "xs=list(map{v:42},2,3,4);"
+          "function grow(){xs.push(5); return 0;}"
+          "function replace(){xs=list(9); return 0;}"
+          "first=xs[grow()]; n=xs.length(); second=xs[replace()];"
+          "a=first.v; b=second.v; c=xs[0];"), 0);
+      check_equal(toad_script_get_num(ctx, "n"), 5.0);
+      check_equal(toad_script_get_num(ctx, "a"), 42.0);
+      check_equal(toad_script_get_num(ctx, "b"), 42.0);
+      check_equal(toad_script_get_num(ctx, "c"), 9.0);
+    }
+
+    it("propagates index exceptions and rejects positions beyond the collection") {
+      check_equal(toad_script_run(ctx,
+          "xs=list(42); value=7; caught=0; errors=0;"
+          "function fail(){throw 17;}"
+          "try {value=xs[fail()];} catch(e){caught=e;}"
+          "try {value=xs[4294967296];} catch(e){errors+=1;}"
+          "try {value=xs[inf];} catch(e){errors+=1;}"
+          "try {value=xs[nan];} catch(e){errors+=1;}"), 0);
+      check_equal(toad_script_get_num(ctx, "caught"), 17.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 3.0);
+      check_equal(toad_script_get_num(ctx, "value"), 7.0);
+    }
+
+    it("consumes switch break without breaking the enclosing loop") {
+      const char *source =
+          "total=0; for(i=0;i<3;i+=1){"
+          "  switch(i){case 1: break; default: total+=1;} total+=10;"
+          "} switch(1){default: break;} after=1;";
+      check_equal(toad_script_compile_ast(ctx, source), 0);
+      check_equal(toad_script_exec_ast(ctx), 0);
+      check_equal(toad_script_get_num(ctx, "total"), 32.0);
+      check_equal(toad_script_get_num(ctx, "after"), 1.0);
+    }
+
+    it("uses earlier parameters and captures while evaluating default arguments") {
+      check_equal(toad_script_run(ctx,
+          "function f(a,b=a+1){return b;}"
+          "function make(n){return function(x=n){return x;};}"
+          "function nested(n){return ()=>()=>((x=n)=>x);}"
+          "function same(){const x=8; return function(x=x){return x;};}"
+          "g=make(7); earlier=f(5); captured=g(); supplied=g(9);"
+          "h=nested(11); i=h(); j=i(); deep=j();"
+          "k=same(); same_name=k(); supplied_same_name=k(12);"), 0);
+      check_equal(toad_script_get_num(ctx, "earlier"), 6.0);
+      check_equal(toad_script_get_num(ctx, "captured"), 7.0);
+      check_equal(toad_script_get_num(ctx, "supplied"), 9.0);
+      check_equal(toad_script_get_num(ctx, "deep"), 11.0);
+      check_equal(toad_script_get_num(ctx, "same_name"), 8.0);
+      check_equal(toad_script_get_num(ctx, "supplied_same_name"), 12.0);
+    }
+
+    it("does not bind later defaults or run the body after a default throws") {
+      check_equal(toad_script_run(ctx,
+          "trace=0; caught=0; function fail(){throw 7;}"
+          "function f(a=fail(),b=trace+=1){trace+=10; return b;}"
+          "try {f();} catch(e){caught=e;}"), 0);
+      check_equal(toad_script_get_num(ctx, "trace"), 0.0);
+      check_equal(toad_script_get_num(ctx, "caught"), 7.0);
+    }
+
+    it("declares const in the current scope and rejects reassignment") {
+      check_equal(toad_script_run(ctx,
+          "x=1; caught=0;"
+          "function f(){const x=2; try {x=3;} catch(e){caught+=1;} return x;}"
+          "local=f(); const c=4; try {c=5;} catch(e){caught+=1;}"
+          "left=9; try {[left,c]=[10,11];} catch(e){caught+=1;}"), 0);
+      check_equal(toad_script_get_num(ctx, "x"), 1.0);
+      check_equal(toad_script_get_num(ctx, "local"), 2.0);
+      check_equal(toad_script_get_num(ctx, "c"), 4.0);
+      check_equal(toad_script_get_num(ctx, "left"), 9.0);
+      check_equal(toad_script_get_num(ctx, "caught"), 3.0);
+    }
+
+    it("applies the same float operators to literals and variables") {
+      check_equal(toad_script_run(ctx,
+          "a=1.0; b=1.0000000005; d=1e-16;"
+          "literal=1.0==1.0000000005; bound=a==b; errors=0;"
+          "try {1.0/1e-16;} catch(e){errors+=1;}"
+          "try {1.0/d;} catch(e){errors+=1;}"), 0);
+      check_equal(toad_script_get_num(ctx, "literal"), 1.0);
+      check_equal(toad_script_get_num(ctx, "bound"), 1.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 2.0);
+    }
+
+    it("resolves forward calls and commits named redefinitions in source order") {
+      check_equal(toad_script_run(ctx,
+          "forward=f(); function f(){return 1;} first=f();"
+          "function f(){return 2;} second=f();"), 0);
+      check_equal(toad_script_get_num(ctx, "forward"), 1.0);
+      check_equal(toad_script_get_num(ctx, "first"), 1.0);
+      check_equal(toad_script_get_num(ctx, "second"), 2.0);
+      check_equal(toad_script_run(ctx, "before=f(); function f(){return 3;} after=f();"), 0);
+      check_equal(toad_script_get_num(ctx, "before"), 2.0);
+      check_equal(toad_script_get_num(ctx, "after"), 3.0);
+    }
+
+    it("parses assignments and arrows on either side of a conditional") {
+      check_equal(toad_script_run(ctx,
+          "n=0; result=0 ? n=2 : n=7;"
+          "f=0 ? x=>x+1 : x=>x+2; answer=f(5);"
+          "set=()=>n=8; assigned=set();"), 0);
+      check_equal(toad_script_get_num(ctx, "result"), 7.0);
+      check_equal(toad_script_get_num(ctx, "answer"), 7.0);
+      check_equal(toad_script_get_num(ctx, "assigned"), 8.0);
+    }
+
+    it("preserves the minimum signed integer as an int64 literal") {
+      check_equal(toad_script_run(ctx,
+          "min=-9223372036854775808; integer=is_int64(min);"
+          "below=min < -9223372036854775807; truth=!!-9223372036854775808;"), 0);
+      check_equal(toad_script_get_num(ctx, "integer"), 1.0);
+      check_equal(toad_script_get_num(ctx, "below"), 1.0);
+      check_equal(toad_script_get_num(ctx, "truth"), 1.0);
+    }
+  }
+
+  describe("AST lifecycle") {
+    it("hoists top-level functions and executes ordinary statements once") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      toad_script_bind_num(ctx, "calls", 0);
+      const char *source = "calls=calls+1; answer=inc(41); function inc(x){return x+1;}";
+      check_equal(toad_script_run(ctx, source), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_run_jit(ctx, source), 0);
+      check_equal(toad_script_get_num(ctx, "calls"), 2.0);
+      toad_script_free(ctx);
+    }
+
+    it("keeps earlier closures and named function values across source replacement") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_equal(toad_script_run(ctx,
+          "function inc(x){return x+1;} old=inc; delta=2; add=x=>x+delta;"), 0);
+      for (int i = 0; i < 256; ++i) {
+        char source[96];
+        snprintf(source, sizeof(source), "function inc(x){return x+%d;}", i);
+        check_equal(toad_script_run(ctx, source), 0);
+      }
+      check_equal(toad_script_run(ctx, "a=old(1); b=add(1); c=inc(1);"), 0);
+      check_equal(toad_script_get_num(ctx, "a"), 2.0);
+      check_equal(toad_script_get_num(ctx, "b"), 3.0);
+      check_equal(toad_script_get_num(ctx, "c"), 256.0);
+      toad_script_free(ctx);
+    }
+
+    it("bounds the retained bytes of a repeatedly executed definition") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      const char *source = "function record(x){return map {value:x};} v=record(42);";
+      toad_script_memory_stats_t first, last;
+      check_equal(toad_script_run(ctx, source), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &first), 0);
+      for (int i = 0; i < 512; ++i)
+        check_equal(toad_script_run(ctx, source), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &last), 0);
+      check_equal(last.context_bytes, first.context_bytes);
+      check_equal(toad_script_run(ctx, "answer=v.value;"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("reclaims superseded definitions and captures during one run") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_bind_func(ctx, "closure_bytes", retained_closure_bytes, NULL);
+      check_equal(toad_script_run(ctx,
+          "function record(x){return map {value:x};}"
+          "function capture(x){return y=>x+y;}"
+          "for(i=0;i<1024;i=i+1){"
+          "  function next(x){return x+1;}"
+          "  saved=capture(i); record(i); record(i);"
+          "  if(i==7){first=closure_bytes();}"
+          "}"
+          "last=closure_bytes(); answer=next(41); captured=saved(1);"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "captured"), 1024.0);
+      check_true(toad_script_get_num(ctx, "first") > 0.0);
+      check_equal(toad_script_get_num(ctx, "last"), toad_script_get_num(ctx, "first"));
+      toad_script_free(ctx);
+    }
+
+    it("bounds temporary class instances and recursive callbacks inside one execution") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_bind_func(ctx, "closure_bytes", retained_closure_bytes, NULL);
+      check_equal(toad_script_run(ctx,
+          "class Record{value:number;constructor(n:number){this.value=n;}"
+          "read(){return this.value;}}"
+          "function make(n){let f=k=>k===0?n:f(k-1);return f;}"
+          "saved=[];for(i=0;i<4096;i++){"
+          "item=new Record(i);callback=make(i);"
+          "if(i===42){saved.push(item.read,callback);}"
+          "if(i===511){early=closure_bytes();}"
+          "if(i===4095){late=closure_bytes();}}"
+          "a=saved[0]();b=saved[1](3);c=callback(5);d=item.read();"), 0);
+      check_equal(toad_script_get_num(ctx,"a"),42.0);
+      check_equal(toad_script_get_num(ctx,"b"),42.0);
+      check_equal(toad_script_get_num(ctx,"c"),4095.0);
+      check_equal(toad_script_get_num(ctx,"d"),4095.0);
+      check_true(toad_script_get_num(ctx,"early") > 0.0);
+      check_true(toad_script_get_num(ctx,"late") <= 2 * toad_script_get_num(ctx,"early"));
+      toad_script_free(ctx);
+    }
+
+    it("reclaims replaced list storage and preserves push and pop after a return") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_equal(toad_script_run(ctx, "function items(){return list(1,2,3,4);}"), 0);
+      toad_script_memory_stats_t first, last;
+      check_equal(toad_script_run(ctx, "xs=items();"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &first), 0);
+      for (int i = 0; i < 128; ++i)
+        check_equal(toad_script_run(ctx, "xs=items();"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &last), 0);
+      check_equal(last.context_bytes, first.context_bytes);
+      check_equal(toad_script_run(ctx, "len=xs.push(42); last=xs.pop();"), 0);
+      check_equal(toad_script_get_num(ctx, "len"), 5.0);
+      check_equal(toad_script_get_num(ctx, "last"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("keeps returned closures alive without accumulating previous results") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_equal(toad_script_run(ctx, "function make(x){return y=>x+y;}"), 0);
+      toad_script_memory_stats_t first, last;
+      check_equal(toad_script_run(ctx, "add=make(40);"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &first), 0);
+      for (int i = 0; i < 64; ++i)
+        check_equal(toad_script_run(ctx, "add=make(40);"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &last), 0);
+      check_equal(last.context_bytes, first.context_bytes);
+      check_equal(toad_script_run(ctx, "answer=add(2);"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("pins the selected callee and earlier arguments across rebinding") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_equal(toad_script_run(ctx,
+          "function invoke(fn,other){return fn(1);}"
+          "function replace(){f=x=>x+10;return 1;}"
+          "f=x=>x+1; a=f(replace());"
+          "f=x=>x+2; b=invoke(f,replace()); c=f(1);"), 0);
+      check_equal(toad_script_get_num(ctx, "a"), 2.0);
+      check_equal(toad_script_get_num(ctx, "b"), 3.0);
+      check_equal(toad_script_get_num(ctx, "c"), 11.0);
+      toad_script_free(ctx);
+    }
+
+    it("counts cached programs once and drops replaced slots") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      for (int i = 0; i < TS_JIT_CACHE_SIZE * 4; ++i) {
+        char source[48];
+        snprintf(source, sizeof(source), "x=%d;", i);
+        check_equal(toad_script_run_jit(ctx, source), 0);
+        check_equal(toad_script_run_jit(ctx, source), 0);
+        check_equal(toad_script_get_num(ctx, "x"), (double)i);
+      }
+      size_t bytes = 0;
+      for (size_t i = 0; i < TS_JIT_CACHE_SIZE; ++i)
+        if (ctx->jit_cache[i].program) bytes += ctx->jit_cache[i].program->bytes;
+      check_equal(ctx->ast_bytes, bytes);
+      check_equal(toad_script_run(ctx, "x=;"), -1);
+      check_equal(ctx->ast_bytes, bytes);
+      check_equal(toad_script_exec_ast(ctx), 0);
+      check_equal(toad_script_get_num(ctx, "x"), (double)(TS_JIT_CACHE_SIZE * 4 - 1));
+      toad_script_free(ctx);
+    }
+
+    it("rejects a syntax tree over quota before script side effects") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_memory_stats_t before;
+      toad_script_memory_policy_t policy;
+      check_equal(toad_script_get_memory_stats(ctx, &before), 0);
+      check_equal(toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_SANDBOX, &policy), 0);
+      policy.max_external_value_bytes = policy.max_task_bytes = 1;
+      policy.max_context_bytes = before.context_bytes + 1;
+      check_equal(toad_script_set_memory_policy(ctx, &policy), 0);
+      check_equal(toad_script_run(ctx, "effect=42;"), -1);
+      check_equal(toad_script_get_error_code(ctx), TOAD_SCRIPT_ERROR_OOM);
+      check_equal(toad_script_get_num(ctx, "effect"), 0.0);
+      check_equal(toad_script_run(ctx, "effect=1;"), -1);
+      check_equal(toad_script_get_error_code(ctx), TOAD_SCRIPT_ERROR_STATE);
+      toad_script_free(ctx);
+    }
+
+    it("charges the current syntax tree and releases superseded trees") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_memory_stats_t before, first, last;
+      check_equal(toad_script_get_memory_stats(ctx, &before), 0);
+      check_equal(toad_script_run(ctx, "1+2;"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &first), 0);
+      check_true(first.context_bytes > before.context_bytes);
+      for (int i = 0; i < 128; ++i)
+        check_equal(toad_script_run(ctx, i % 2 ? "1+2;" : "3+4;"), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &last), 0);
+      check_equal(last.context_bytes, first.context_bytes);
+      toad_script_free(ctx);
+    }
+  }
+
+  describe("prepare AST") {
 
     it("should compile a simple assignment") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
@@ -136,7 +539,7 @@ spec("toad_script_ast_core") {
 
     it("matches interpreter assignment capture only when an outer binding exists") {
       static const char *const local_script =
-          "function next(){x=x+1;return x;};first=next();second=next();";
+          "function next(){var x=0;x=x+1;return x;};first=next();second=next();";
       static const char *const outer_script =
           "x=0;function next(){x=x+1;return x;};first=next();second=next();";
       for (int with_outer = 0; with_outer <= 1; ++with_outer) {
@@ -349,7 +752,7 @@ spec("toad_script_ast_core") {
     }
   }
 
-  describe("exec_jit") {
+  describe("execute prepared AST") {
 
     it("should execute a pre-compiled module") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
@@ -377,8 +780,8 @@ spec("toad_script_ast_core") {
     }
   }
 
-  describe("mir interpreter") {
-    it("should compile and execute a MIR interpreted module") {
+  describe("AST interpreter") {
+    it("should compile and execute a prepared AST module") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
@@ -389,7 +792,7 @@ spec("toad_script_ast_core") {
       toad_script_free(ctx);
     }
 
-    it("should run a script through the MIR interpreter") {
+    it("should run a script through the AST interpreter") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 
@@ -400,7 +803,7 @@ spec("toad_script_ast_core") {
       toad_script_free(ctx);
     }
 
-    it("should match public MIR interpreter entrypoint results") {
+    it("should match public AST interpreter entrypoint results") {
       toad_script_ctx_t *ctx_run = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_mir = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
@@ -419,7 +822,7 @@ spec("toad_script_ast_core") {
       toad_script_free(ctx_mir);
     }
 
-    it("should return -1 when no MIR interpreted module is compiled") {
+    it("should return -1 when no prepared AST module is compiled") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
 

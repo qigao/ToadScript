@@ -30,7 +30,7 @@ Worker threads before destroying the executor.
 ## Language-level async
 
 The parser lowers `async function` to a parameter-binding function that submits
-its body as a callback through an internal call. Both MIR modes use the
+its body as a callback through an internal call. The AST evaluator uses the
 managed-value path for the resulting `AsyncHandle`. The callback carries a
 retained closure snapshot with its syntax and captured bindings. The Task slot
 owns the callback from admission through completion and retains the result and
@@ -46,8 +46,8 @@ cancellation and drain protocol.
 
 The earlier syntax discarded the modifier and ran the body synchronously.
 Use an ordinary `function` for synchronous calls or await the handle at the result
-boundary. The MIR tests cover admission, nested awaits, cancellation, managed
-results, and exception propagation. A rollback must restore the parser, MIR
+boundary. The task and AST tests cover admission, nested awaits, cancellation, managed
+results, and exception propagation. A rollback must restore the parser, AST
 dispatch, Task registry and associated tests together.
 
 ## Data and ownership protocol
@@ -96,5 +96,5 @@ external timer wheel or CoroNet event loop to outlive context teardown.
 
 Cover admission limits, callback completion, timer firing, cancellation before
 and during await, join completion-before-suspend, executor shutdown drain, and
-interpreter/JIT equivalence. Run the focused Toad task, timer, basics,
-and JIT suites with the `tests` preset.
+equivalence across AST entry points. Run the focused Toad task, timer,
+basics and AST suites with the `tests` preset.

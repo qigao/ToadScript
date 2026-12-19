@@ -1,4 +1,6 @@
 #include "tinytest.h"
+#include "../src/internal.h"
+#include <toad/module.h>
 #include <toad/script.h>
 #include <threads/threads.h>
 
@@ -24,6 +26,23 @@ suite("Toad Executor timers") {
     check_equal(toad_script_run(ctx, "timer.after(10, () => { fired = 1; });"), 0);
     wait_for_timers(ctx);
     check_equal(toad_script_timer_active_count(ctx), (size_t)0);
+    toad_script_free(ctx);
+  }
+
+  it("preserves an outstanding script exception when a timer also throws") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    check_equal(toad_script_run(ctx,
+        "fired=0;timer.after(5,()=>{fired++;throw {code:7};});"
+        "throw {code:42};"), -1);
+    wait_for_timers(ctx);
+    check_equal(toad_script_timer_active_count(ctx), (size_t)0);
+    check_equal(toad_script_get_num(ctx, "fired"), 1.0);
+    check_equal(ctx->env.flow, toad_FLOW_THROW);
+    toad_value_t code = toad_map_get(&ctx->env.error_value, "code");
+    check_equal(code.type, TOAD_VAL_INTEGER);
+    check_equal(code.data.integer, (int64_t)42);
+    check_equal(toad_script_run(ctx,"recovered=42;"),0);
     toad_script_free(ctx);
   }
 

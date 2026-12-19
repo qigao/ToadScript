@@ -14,7 +14,7 @@ Toad AST
   -> CFlow Surface Graph
   -> normalize / optimize
   -> compiled CFlow Plan
-  -> MIR scalar kernels inside admitted nodes
+  -> AST kernels and typed adapters inside admitted nodes
 ```
 
 The qualification gate deliberately separates semantic evidence from timing
@@ -51,15 +51,12 @@ Optimized Graph:
 
 The test then proves:
 
-- the legacy Engine terminal returns the same result count;
+- the CFlow runtime terminal returns the expected result count;
 - normalized direct execution and optimized compiled Plan return identical
   values;
 - the optimized Plan records both MAP callbacks;
-- one compiled Plan can be executed repeatedly without rebuilding MIR kernel
+- one compiled Plan can be executed repeatedly without rebuilding AST kernel
   bindings.
-
-This is structural evidence that CFlow is not merely an adapter around the
-legacy stream evaluator.
 
 ## Lifetime / sanitizer gate
 
@@ -74,7 +71,7 @@ The lifetime checks include:
 Run the same cases with an instrumented Linux preset to check:
 
 - CMeta callable captures;
-- MIR kernel ownership;
+- AST kernel ownership;
 - Graph -> optimized Graph cloning;
 - compiled Plan lifetime;
 - repeated Plan results;
@@ -85,39 +82,41 @@ Run the same cases with an instrumented Linux preset to check:
 Run `slate test --preset benchmarks --label benchmark --filter bench_script_cflow`
 to record the measurements and result checks.
 
-For the same already-parsed `filter -> map -> count` AST it records three
-paths:
+For the same parsed `filter -> map -> count` AST the benchmark records two
+paths.
 
-1. `legacy_eager` — direct Engine stream evaluator;
-2. `current_runtime` — current Toad CFlow cutover, including
-   admission/lowering/MIR binding/Plan compilation on each call;
-3. `cached_plan` — lower/bind/compile once, then repeatedly execute the
-   pre-decoded CFlow Plan.
+1. `current_runtime` includes admission, lowering, binding, and Plan compilation
+   on each call.
+2. `cached_plan` lowers, binds, and compiles once, then repeatedly executes the
+   compiled CFlow Plan.
 
 The benchmark covers:
 
 - 16 elements — fixed lowering/compilation overhead dominates;
 - 4,096 elements — medium in-memory pipeline;
-- 8,192 elements — large in-memory pipeline within the default Engine 100,000-node execution budget;
-- 4,096-element MAP + seeded REDUCE.
+- 8,192 elements — large in-memory pipeline;
+- 4,096-element MAP + seeded REDUCE;
+- 4,096 file lines through the runtime text pipeline.
 
-Each run emits machine-readable lines:
+Each run emits machine-readable lines.
 
 ```text
 CFLOW_BENCH scenario=... elements=... path=... us_per_eval=... iterations=...
 CFLOW_PLAN  scenario=... elements=... graph_nodes=... instructions=...
-            map_callbacks=... runtime_over_cached=... legacy_over_cached=...
+            map_callbacks=... runtime_over_cached=...
+CFLOW_FILE_BASELINE scenario=... source_lines=... path=current_runtime us_per_eval=... iterations=...
 ```
 
 These numbers are telemetry, not a brittle hosted-runner pass/fail threshold.
 A material regression must be explained before changing the documented
 baseline.
 
-## Performance baseline
+## Historical performance baseline
 
 The first green qualification telemetry is GitHub Actions run #169 on
-2026-09-29 (Ubuntu 24.04 hosted runner). These measurements are machine-specific
-and remain non-gating; correctness and graph structure are the stable gates.
+2026-09-29 (Ubuntu 24.04 hosted runner). The historical results include the
+removed Engine evaluator and predate the AST kernel backend. Correctness and
+graph structure are the release gates.
 
 ```text
 CFLOW_BENCH scenario=filter_map_count elements=16 path=legacy_eager us_per_eval=62.927 iterations=300
@@ -149,36 +148,12 @@ includes lowering/binding/Plan construction, while cached Plan execution
 measures reuse of already-bound kernels. The file/text case remains an eager
 ordering baseline and is not evidence for reactive/backpressure semantics.
 
-## Rollout and fallback policy
+## Admission and failure policy
 
-There is **no silent post-admission fallback**.
-
-```text
-before CFlow admission:
-    unsupported shape/effect/type -> legacy facade may own execution
-
-after CFlow admission:
-    lowering/kernel/Plan/runtime failure -> explicit Toad error
-    never retry through legacy evaluator
-```
-
-This matters for ownership, side effects, diagnostics and exactly-once source
-evaluation. Running the same admitted syntax twice through different runtimes
-would be semantically unsafe.
-
-Rollback is therefore a control-plane change:
-
-- narrow or disable the relevant admission rule;
-- keep the unsupported shape on the legacy path before source evaluation;
-- do not catch a CFlow execution failure and retry it in Engine.
-
-Legacy execution code is removed only after:
-
-- parity tests are green;
-- sanitizer coverage is green;
-- optimized structure is verified;
-- benchmark telemetry is reviewed;
-- unsupported-shape diagnostics are stable.
+CFlow admits supported shapes before evaluating text inputs and executing
+callbacks. Once admitted, lowering, kernel, Plan, and execution failures
+propagate directly. The Engine dispatches registered provider methods and raises
+an error for unsupported built-in pipelines.
 
 ## File/text baseline before Reactive work
 

@@ -1,5 +1,6 @@
 #include "worker_codec.h"
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 
 #include <stdlib.h>
 #include <string.h>
@@ -86,20 +87,66 @@ static int ast_list(worker_ast_budget_t *budget, toad_node_t *const *items, size
   return 1;
 }
 
+static int ast_type_path(worker_ast_budget_t *budget, const toad_type_t *type, uint32_t depth,
+                         const toad_type_path_t *outer) {
+  for (; type; type = type->next) {
+    if (!budget->nodes || depth > budget->max_depth ||
+        !ast_charge(budget, 1, sizeof(*type)) ||
+        !AST_KEY_FIELD(budget, type->kind) || !AST_KEY_FIELD(budget, type->optional) ||
+        !AST_KEY_FIELD(budget, type->qualifiers) ||
+        !ast_name(budget, type->name) || !ast_name(budget, type->key ? type->key : "")) return 0;
+    --budget->nodes;
+    if (type->kind == TOAD_TYPE_LITERAL) {
+      if (!strcmp(type->name, "string")) {
+        vstr text = type->literal.text;
+        if (text.len == SIZE_MAX || (!text.data && text.len) ||
+            !ast_charge(budget, text.len + 1, 1) || !AST_KEY_FIELD(budget, text.len) ||
+            !ast_key_write(budget, text.data, text.len)) return 0;
+      } else if (!strcmp(type->name, "number")) {
+        if (!AST_KEY_FIELD(budget, type->literal.number)) return 0;
+      } else if (!AST_KEY_FIELD(budget, type->literal.integer)) return 0;
+    }
+    toad_type_path_t path = {type, NULL, outer};
+    if (!ast_type_path(budget, type->children, depth + 1, &path)) return 0;
+    if (toad_type_reference(type)) {
+      /* Cache keys encode an ancestor distance, never an arena address.
+       * A projected subtree may reach its definition here for the first time. */
+      if (!type->result) return 0;
+      uint32_t distance = 1;
+      const toad_type_path_t *p = &path;
+      for (; p && p->source != type->result; p = p->outer) ++distance;
+      if (!p) distance = 0;
+      if (!AST_KEY_FIELD(budget, distance)) return 0;
+      if (distance) continue;
+    }
+    if (!ast_type_path(budget, type->result, depth + 1, &path)) return 0;
+  }
+  int end = -1;
+  return AST_KEY_FIELD(budget, end);
+}
+
+static int ast_type(worker_ast_budget_t *budget, const toad_type_t *type, uint32_t depth) {
+  return ast_type_path(budget, type, depth, NULL);
+}
+
 static int ast_node(worker_ast_budget_t *budget, const toad_node_t *node, uint32_t depth) {
   int type = node ? (int)node->type : -1;
   if (!AST_KEY_FIELD(budget, type)) return 0;
   if (!node) return 1;
   if (!budget->nodes || depth > budget->max_depth ||
       !ast_charge(budget, 1, sizeof(*node)) ||
+      !AST_KEY_FIELD(budget, node->optional_chain) || !AST_KEY_FIELD(budget, node->update) ||
       !AST_KEY_FIELD(budget, node->line) || !AST_KEY_FIELD(budget, node->column)) return 0;
   --budget->nodes;
   ++depth;
+  if (!AST_KEY_FIELD(budget, node->optional_parameter) ||
+      !ast_type(budget, node->annotation, depth) ||
+      !ast_type(budget, node->type_args, depth)) return 0;
   switch (node->type) {
     case TOAD_NODE_INTEGER:
       return AST_KEY_FIELD(budget, node->data.integer);
     case TOAD_NODE_NUMBER:
-      return AST_KEY_FIELD(budget, node->data.number);
+      return AST_KEY_FIELD(budget, node->inferred_type) && AST_KEY_FIELD(budget, node->data.number);
     case TOAD_NODE_NULL:
       return 1;
     case TOAD_NODE_STRING:
@@ -108,18 +155,27 @@ static int ast_node(worker_ast_budget_t *budget, const toad_node_t *node, uint32
              ast_charge(budget, node->data.string.value.len + 1, 1) &&
              AST_KEY_FIELD(budget, node->data.string.value.len) &&
              ast_key_write(budget, node->data.string.value.data, node->data.string.value.len);
+    case TOAD_NODE_TYPE_ALIAS:
     case TOAD_NODE_VARIABLE:
       return ast_name(budget, node->data.variable.name);
     case TOAD_NODE_CONSTANT_DECL:
     case TOAD_NODE_ASSIGNMENT:
-      return ast_name(budget, node->data.assignment.name) &&
+      return AST_KEY_FIELD(budget, node->data.assignment.declaration) &&
+             ast_name(budget, node->data.assignment.name) &&
              ast_node(budget, node->data.assignment.value, depth);
     case TOAD_NODE_BLOCK:
-      return ast_list(budget, node->data.block.statements, node->data.block.count, depth);
+      return AST_KEY_FIELD(budget, node->data.block.bind_receiver) &&
+             AST_KEY_FIELD(budget, node->data.block.is_generator) &&
+             AST_KEY_FIELD(budget, node->data.block.is_async_body) &&
+             ast_list(budget, node->data.block.statements, node->data.block.count, depth);
+    case TOAD_NODE_GENERATOR_FUNCTION:
     case TOAD_NODE_FUNCTION_DEFINITION:
       return ast_name(budget, node->data.func_def.name) &&
              ast_list(budget, node->data.func_def.arg_params, node->data.func_def.arg_count, depth) &&
              ast_node(budget, node->data.func_def.body, depth);
+    case TOAD_NODE_INVOKE:
+      return node->data.function.callee && ast_node(budget, node->data.function.callee, depth) &&
+             ast_list(budget, node->data.function.args, node->data.function.arg_count, depth);
     case TOAD_NODE_FUNCTION_CALL:
       return ast_name(budget, node->data.function.name) &&
              ast_list(budget, node->data.function.args, node->data.function.arg_count, depth);
@@ -146,7 +202,9 @@ static int ast_node(worker_ast_budget_t *budget, const toad_node_t *node, uint32
              ast_node(budget, node->data.for_loop.post, depth) &&
              ast_node(budget, node->data.for_loop.body, depth);
     case TOAD_NODE_FOR_IN:
-      return ast_name(budget, node->data.for_in.var_name) &&
+      return AST_KEY_FIELD(budget, node->data.for_in.declaration) &&
+             AST_KEY_FIELD(budget, node->data.for_in.of_values) &&
+             ast_name(budget, node->data.for_in.var_name) &&
              ast_node(budget, node->data.for_in.collection, depth) &&
              ast_node(budget, node->data.for_in.body, depth);
     case TOAD_NODE_VECTOR:
@@ -160,8 +218,11 @@ static int ast_node(worker_ast_budget_t *budget, const toad_node_t *node, uint32
         if (!ast_name(budget, node->data.map_literal.keys[i])) return 0;
       }
       return 1;
+    case TOAD_NODE_INDEX_SET:
     case TOAD_NODE_INDEX:
-      return ast_node(budget, node->data.index_access.array, depth) &&
+      return AST_KEY_FIELD(budget, node->data.index_access.op) &&
+             ast_node(budget, node->data.index_access.value, depth) &&
+             ast_node(budget, node->data.index_access.array, depth) &&
              ast_node(budget, node->data.index_access.index, depth);
     case TOAD_NODE_SLICE:
       return ast_node(budget, node->data.slice.array, depth) &&
@@ -175,14 +236,23 @@ static int ast_node(worker_ast_budget_t *budget, const toad_node_t *node, uint32
       return ast_name(budget, node->data.member_set.member) &&
              ast_node(budget, node->data.member_set.object, depth) &&
              ast_node(budget, node->data.member_set.value, depth);
+    case TOAD_NODE_TYPE_ASSERTION:
+      return node->data.type_assertion.expression &&
+             (unsigned)node->data.type_assertion.kind <= TOAD_ASSERT_NON_NULL &&
+             (node->data.type_assertion.kind >= TOAD_ASSERT_CONST || node->annotation) &&
+             AST_KEY_FIELD(budget, node->data.type_assertion.kind) &&
+             ast_node(budget, node->data.type_assertion.expression, depth);
     case TOAD_NODE_SPREAD:
       return ast_node(budget, node->data.spread.child, depth);
+    case TOAD_NODE_YIELD:
+      return ast_node(budget, node->data.yield_expr.value, depth);
     case TOAD_NODE_THROW:
       return ast_node(budget, node->data.throw_stmt.value, depth);
     case TOAD_NODE_TRY_CATCH:
-      return ast_name(budget, node->data.try_catch.catch_var) &&
+      return ast_name(budget, node->data.try_catch.catch_var ? node->data.try_catch.catch_var : "") &&
              ast_node(budget, node->data.try_catch.try_body, depth) &&
-             ast_node(budget, node->data.try_catch.catch_body, depth);
+             ast_node(budget, node->data.try_catch.catch_body, depth) &&
+             ast_node(budget, node->data.try_catch.finally_body, depth);
     default:
       return 0;
   }

@@ -2,7 +2,7 @@
 
 本指南将帮助你在 5 分钟内编写并运行你的第一个 Toad 程序。
 
-Toad 是一个 TypeScript/JavaScript-like 语法的嵌入式脚本引擎。脚本会 lowering 到 MIR，同一份 IR 可以通过 MIR 解释器执行，也可以通过 MIR JIT 生成原生代码执行；parser/data-bind、数学、矩阵、时间序列、TA 和金融模块用于宿主应用内的轻量数据分析。
+Toad 是一个 TypeScript/JavaScript-like 语法的嵌入式脚本引擎。原生运行时直接解释通过验证的 AST。处理重复输入时可以[复用编译计划](../jit-quick-reference.md)。parser/data-bind、数学、矩阵、时间序列、TA 和金融模块用于宿主应用内的轻量数据分析。
 
 ---
 
@@ -241,12 +241,10 @@ print("最新 SMA: " + average[len(average) - 1]);
 ### 常用模块
 
 ```javascript
-import("mapper");       // 基于 class 的 JSON/YAML/XML 映射
 import("ta");           // 技术分析，调用命名空间为 ta.*
 import("fin");          // 金融与策略函数，调用命名空间为 strategy.*
 import("ts");           // 时间序列函数，调用命名空间为 ts.*
 import("net");          // HTTP/WebSocket
-import("db");           // TurboDB::Orm；driver/module 由用户配置显式选择
 ```
 
 数学、字符串、向量、table、文件 I/O 和日期时间函数均为内置能力，不需要

@@ -2,7 +2,7 @@
 # Engine / Toad Language Grammar Reference
 
 A TypeScript/JavaScript-like scripting language with a re2c lexer and a recursive-descent frontend that uses Pratt parsing for expressions.
-Used as the language frontend for **Toad** (`toad_script_ctx_t`), a high-performance embeddable scripting engine that lowers scripts to MIR and supports both MIR interpreter and MIR JIT execution from the same IR.
+**Toad** (`toad_script_ctx_t`) validates the parsed program and executes its AST. The browser WebAssembly target accepts a separate [numeric subset](../README.md#compile-numeric-toad-functions-for-browsers).
 
 Toad is intentionally smaller than TypeScript/JavaScript. It focuses on host embedding, data binding, text processing, math/matrix computation, time-series analysis, technical indicators, and finance-oriented scripting.
 
@@ -156,19 +156,21 @@ datetime("Sat, 04 Mar 2006 13:27:54 GMT").year // → 2006
 
 | Type | Operators |
 |------|-----------|
-| Arithmetic | `+`, `-`, `*`, `/`, `%` (mod), `^` (power) |
-| Comparison | `==`, `!=`, `<`, `<=`, `>`, `>=` |
-| Logic | `and`, `or`, `not`, `&&`, `||`, `!` |
-| Assignment | `=`, `+=`, `-=`, `*=`, `/=` |
+| Arithmetic | `+`, `-`, `*`, `/`, `%` (mod), `**` and `^` (power) |
+| Comparison | `==`, `!=`, `===`, `!==`, `<`, `<=`, `>`, `>=` |
+| Logic | `and`, `or`, `not`, `&&`, `\|\|`, `!` |
+| Assignment | `=`, `+=`, `-=`, `*=`, `/=`, `%=`, `**=`, `^=`, `??=`, `&&=`, `\|\|=` |
+| Update | Prefix or postfix `++` and `--` |
 | Vector | `[]` (indexing), `[a..b]` (slicing) |
 | Range | `..` (start..end) |
 | Member | `.` (namespace or method access) |
-| Optional Chaining | `?.` (safe member access, returns null if LHS is null) |
+| Optional Chaining | `?.name`, `?.[index]`, `?.(arguments)` |
 | Nullish Coalescing | `??` (use RHS only when LHS is `null`; preserves the selected value) |
 | Pipe | `\|>` (pipe LHS as first argument to RHS function) |
 | Spread | `...` (spread elements) |
 | Ternary | `? :` (conditional expression) |
 | Arrow | `=>` (arrow function definition) |
+| Checked expressions | `value as T`, `value satisfies T`, `literal as const` and postfix `value!` |
 
 ---
 
@@ -178,34 +180,127 @@ datetime("Sat, 04 Mar 2006 13:27:54 GMT").year // → 2006
 | Layer | How registered | Examples |
 |---|---|---|
 | **Global registry** | `toad_module_t` sorted array — always available | `sin`, `sum`, `read_file`, `now`, `date`, `os_name` |
-| **Toad plugins** | `import("name")` 或 `toad_script_load_plugin(ctx, "name")` 动态加载 | `csv.*`, `json.*`, `mapper.*`, `ta.*`, `ts.*`, `vec.*`, `http.*`, `strategy.*` |
+| **Toad plugins** | `import("name")` or `toad_script_load_plugin(ctx, "name")` | `ta.*`, `ts.*`, `http.*`, `strategy.*` |
 ---
 
 ## Variables & Assignment
 
-Variables are dynamically typed. Use `var` or `let` for explicit declaration (interchangeable). `const` creates a read-only variable.
-
-```js
-var x = 10;
-let y = [1, 2, 3];
-const PI = 3.14159;
-
-x += 5;      // compound assignment (variables and simple member targets such as obj.x / this.x)
-obj.x += 1;  // member compound assignment
-```
+`var` is function-scoped. `let` and `const` are block-scoped and cannot be
+read or written before initialization. A constant needs an initializer.
+A declaration list can mix simple bindings and patterns. Initializers execute
+from left to right. All lexical names are reserved at block entry, including
+later names in the same list. An export includes every declared name.
+A traditional `for` permits expression lists in the initializer and update
+positions, or a declaration list in the initializer. These commas do not
+introduce a comma operator in ordinary expressions. The initializer and
+each iteration have independent captured `let` bindings.
 
 ### Destructuring Assignment
 
-You can extract values from vectors and maps using a concise destructuring syntax:
+```js
+let [first, , third, ...tail] = [10, 20, 30, 40];
+const {price: cost, fee = 2, ...info} = {price: 40, symbol: "ABC"};
+let total = cost + fee;
+```
+
+Patterns can nest. Defaults apply to absent entries. An explicit `null`
+counts as present. Ordinary assignments validate the targets before
+committing staged writes.
+
+### Types and functions
 
 ```js
-// Extracted into variables
-var [a, b] = [10, 20];
-const map{name, age} = map{name: "Alice", age: 30};
-
-// Destructuring an existing variable
-[x, y] = vec.range(0, 2);
+interface Point { x: number; y?: number }
+type Pair<T> = [T, T];
+function add(p: Point): number { return p.x + (p.y ?? 0); }
+let pair: Pair<number> = [40, 2];
+let answer: number = add({x: pair[0], y: pair[1]});
 ```
+
+Use `type`, `interface`, unions, literal tags, callable types, arrays, tuples
+and generic constraints to describe values. The checker uses assignments,
+branch guards and reachable exits to narrow unions. Unknown inputs cross
+explicit type contracts at runtime. See [type checking](language-guide.md#type-annotations-and-inference).
+
+### Type expressions and enums
+
+```js
+interface Cell<T> { readonly value: T }
+interface Line extends Cell<number> { fee?: number }
+enum Stage { Start = 40, Middle, Done }
+type Patch<T> = Partial<T>;
+let line: Line = {value: Stage.Start};
+let change: Patch<Line> = {fee: 2};
+let field: keyof Line = "value";
+let total: Line["value"] = line.value + (change.fee ?? 0);
+let state: Stage.Done = total as Stage.Done;
+```
+
+- `T[]`, `Array<T>`, `readonly T[]`, `ReadonlyArray<T>` and
+  `readonly [A, B]` describe sequences. `T[number]` selects an element
+  type. `T[0]` selects a specific tuple position. Tuple labels are optional.
+  Optional positions follow required ones, as in `[id: number, tag?: string]`.
+  Reading an absent optional position gives `null`.
+  A trailing rest array permits more elements after the fixed prefix,
+  as in `[tag: string, ...values: int64[]]`.
+- `keyof T`, `typeof binding` in a type and `T["key"]` select the keys,
+  binding type and property type respectively. The record utilities are
+  `Partial`, `Required`, `Pick`, `Omit`, `Readonly` and `Record`.
+- `&` binds more tightly than `|`. A conditional type
+  `T extends U ? X : Y` binds after both. Parentheses group a type.
+  The test can capture types, as in `T extends Array<infer U> ? U : never`.
+  `U` is local to the true branch. `infer U extends V` adds a constraint.
+  `Exclude`, `Extract`, `NonNullable` and `Awaited` act on union members.
+  Conditional, mapped and utility types in a generic signature may depend
+  on the call's type arguments. Sequence callbacks infer their arguments
+  from the input types. See [generic callbacks](language-guide.md#generic-callbacks-and-conditional-results).
+- Mapped types use string keys, as in `{[K in keyof T]: T[K]}`. They accept
+  `readonly` and `?` modifiers with optional `+` or `-` prefixes.
+  An `as` clause can rename, duplicate or filter a key, for example
+  `{[K in keyof T as Exclude<K, "tag">]: T[K]}`.
+  `{[key: string]: V}` denotes an open dictionary.
+- In a generic function `K extends keyof T` constrains a key. `T[K]`
+  selects its result type. Template literal types support primitive slots,
+  literal unions and `infer` captures. The four case operators are
+  `Uppercase`, `Lowercase`, `Capitalize` and `Uncapitalize`.
+  See [template literal types and generic keys](language-guide.md#template-literal-types-and-generic-keys).
+- A generic callable type can be written as `<T>(x: T) => T`. Record,
+  interface and abstract method signatures use `id<T>(x: T): T`.
+  Callable types support optional parameters and a final rest array.
+  `Parameters<F>` and `ReturnType<F>` inspect known callables.
+  Generic parameters with defaults follow all required type parameters.
+  See [type operators](language-guide.md#intersections-conditional-types-and-mapped-records).
+- In a return position, `parameter is Type` declares a checked boolean
+  predicate. It must refer to a named parameter other than a rest argument.
+  See [type predicates](language-guide.md#type-predicates).
+- Array patterns accept vectors, lists, strings, sets, typed arrays and
+  synchronous generators. Skips consume one element. A final `...name`
+  collects the remaining elements. Both `[]` and `{}` are valid patterns.
+  See [destructuring](language-guide.md#destructuring-assignment).
+- Enum members accept integer and string literals or an earlier member.
+  Ordinary integer members generate a reverse mapping. A `const enum`
+  is scoped to its block and permits only direct literal member reads. See
+  [examples and restrictions](language-guide.md#enums).
+- `declare const name: Type, other: Type;` describes existing inputs.
+  Each [declared value](language-guide.md#declaring-host-values) is read
+  in the executing context. The declaration cannot initialize or replace it.
+- A block may contain `declare function name(parameters): Result;`.
+  The [ambient signature](language-guide.md#declaring-host-functions)
+  applies to direct calls and creates no runtime implementation.
+- Synchronous functions can use `asserts x` or `asserts x is T` to
+  narrow after a successful call. See [assertion functions](language-guide.md#assertion-functions).
+- Type expansion is limited to 96 nested levels and 65,536 type nodes
+  in each of the resolution and durable copy budgets for a validation pass.
+- [Recursive data types](language-guide.md#recursive-data-types) require a
+  record, array, tuple or dictionary boundary and unchanged arguments.
+  A finite type graph keeps a back reference to the enclosing shape.
+  Expanding a fixed number of copies would either truncate a field check or
+  reject valid deeper inputs. Copying rebuilds the links in the destination
+  arena. Worker keys encode ancestor distances. Host and Worker accounting
+  charge each owned path and stop at its back reference. Runtime checks
+  independently bound nesting and recursive visits. The representation is
+  internal. Rolling back requires rejecting recursive uses during resolution
+  before reverting the graph-aware traversals.
 
 ### Function Definition (`=` with call LHS)
 
@@ -217,6 +312,24 @@ area(w, h) = w * h;       // multiple parameters
 ```
 
 ---
+
+### Generators and iteration
+
+`function*` creates a synchronous iterator with `next`, `throw` and `return`.
+Use `yield` as a statement or inside an expression, for example
+`return 40 + (yield 1)`. Loop conditions, computed write keys and `case`
+labels may also suspend. A missing item or field may suspend in a
+destructuring default. Function parameters cannot suspend. `yield*` delegates to
+an iterable. `for...of` visits values, including complete UTF-8 characters,
+and closes an unfinished generator on early exit. See the
+[generator examples](language-guide.md#synchronous-generators).
+
+`async function*` creates an `AsyncGenerator<Yield, Return, Next>`.
+A resume returns a handle for one iterator result. `for await (const x of source)`
+awaits each step and closes the iterator on early exit. Only `of` is valid in
+this form. Async generators may delegate to synchronous or async sources.
+Class and object methods accept `*name()`, `async name()` and `async *name()`.
+See [async generators](language-guide.md#async-generators).
 
 ## Async functions and await
 
@@ -241,6 +354,21 @@ Inside a task, `await` suspends the current coroutine when necessary. Awaiting
 an `AsyncHandle` consumes it and delivers its result or throws the task's
 exception in the waiting scope. Use `task.cancel(handle)` to request
 cancellation and `task.release(handle)` to discard a completed result.
+`new Promise<T>(executor)` invokes the executor immediately with resolve
+and reject callbacks. The first settlement wins. A supplied handle is
+consumed on resolution. The constructor accepts zero to two required
+callback parameters, and a generator cannot serve as an executor.
+See [Promise operations](language-guide.md#async-functions-and-promise-operations)
+for contextual typing and [task ownership](advanced/tasks.md) for quotas.
+`Promise.resolve`, `reject`, `all`, `allSettled`, `any` and `race` use the same
+single-consumer tasks. Chaining `then`, `catch` or `finally` returns a new handle.
+`then<Ok, Recovery>` and `catch<Recovery>` check the selected callback's
+eventual result. Omit either the second type in `then` or all type arguments
+for inference. On fulfillment, a missing or `null` handler forwards the
+input and still checks an explicit `Ok`. A missing rejection handler
+propagates the original rejection. Explicit types require positional
+callbacks. `finally` takes no type arguments.
+
 Each unconsumed handle occupies a Task registry slot. Admission fails when
 the registry or executor queue reaches capacity.
 
@@ -279,6 +407,12 @@ for (var i = 0; i < 10; i += 1) { print(i); }
 
 for (x in [10, 20, 30]) { print(x); }
 ```
+
+An identifier followed by `:` can label a `for`, `while`, `do...while` or
+`switch` statement. Multiple labels may precede one statement. A same-line
+`break name` exits the target. A same-line `continue name` starts its next
+iteration and requires a loop. Unknown, duplicate active and cross-function
+labels are errors. Numeric Wasm compilation rejects labelled jumps.
 
 ### Switch Statement
 ```js
@@ -364,7 +498,9 @@ prices |> ta.sma(14) |> ta.rsi(14);
 ```
 
 ### Import
-Load and execute external script files.
+Load and execute external script files. Named, renamed, default and namespace
+imports of script exports are supported. Imported values are snapshots.
+See [module examples](language-guide.md#named-and-default-imports).
 ```js
 import("utils.toad");
 ```
@@ -396,7 +532,16 @@ Class body members:
 |---|---|
 | `name;` | Public instance field initialized to `null` |
 | `name = expr;` | Public instance field with a default value |
+| `readonly name: T;` | Field initialized through `this` in the declaring constructor |
+| `class Cell<T extends number> { ... }` | Generic class with a constraint on the instance type |
+| `class Rows<U> extends Cell<U[]> { ... }` | Pass an array type to an unconstrained generic base |
+| `map<U>(f: (x: T) => U): Cell<U> { ... }` | Concrete method with its own type parameter |
+| `constructor(public x: T, private y: U) { ... }` | Parameter properties initialized after a leading `super(...)` call |
+| `method(x: T, y?: U): R { ... }` | Method with a typed result and optional parameter |
 | `static name = expr;` | Static field on the class value |
+| `get name(): T { ... }` | Computed property with no parameters and a required result |
+| `set name(value: T) { ... }` | Setter with one required parameter and no result value |
+| `get name(): T;` / `set name(value: T);` | Interface or abstract property signatures |
 | `public name = expr;` | Explicit public field |
 | `protected name = expr;` | Field visible to the declaring class and subclasses |
 | `private name = expr;` | Field visible only to the declaring class |
@@ -412,13 +557,22 @@ Core OOP expressions:
 | Form | Meaning |
 |---|---|
 | `Class(args)` / `new Class(args)` | Construct an instance |
+| `new Cell<number>(42)` / `new Cell(42)` | Specify or infer instance type arguments |
+| `value.map<string>(format)` | Select the type argument for a generic method |
 | `obj.field` / `obj.method(args)` | Instance member access / call |
 | `Class.field` / `Class.method(args)` | Static member access / call |
 | `super(args)` | Parent constructor call |
 | `super.method(args)` / `super.field` | Parent member access from a subclass method |
 | `value instanceof ClassOrInterface` | Runtime class or interface identity check |
 
-Methods may be overloaded by arity and by declared class/interface parameter types. JIT/MIR lowers OOP operations through runtime helpers and rejects unsupported forms rather than silently falling back to the interpreter.
+Methods may overload arity, scalar types and nominal class or interface
+identities. Exact integer and boolean tags take precedence. The AST evaluator
+uses shared call frames for instance, static and parent calls. A class can
+implement multiple interfaces. A structural instance check considers public
+fields, accessors and methods, including inherited members. Checking an
+interface does not run a getter. Plain assignment only calls the setter.
+Compound updates invoke a getter once before evaluating the right side.
+See [computed properties](language-guide.md#computed-properties).
 
 ---
 
@@ -517,14 +671,14 @@ s[1..4]    // → "ell"
 
 ---
 
-## Variables & Assignment
+## Assignment details
 
-The language uses standard assignment:
+The language uses standard assignment.
 
 | Token | Lexeme | Valid context |
 |-------|--------|---------------|
 | `ASSIGN` | `=` | Variable assignment OR function definition |
-| `VAR / LET`| `var / let` | Optional declaration keywords |
+| `VAR / LET / CONST` | `var / let / const` | Function-scoped or lexical declarations |
 | `EQ` | `==` | Equality comparison (never assignment) |
 
 ### Basic Assignment (`=`)
@@ -539,7 +693,7 @@ prices = [100, 102, 104];
 
 ### `var` and `let` keywords
 
-`var` and `let` are interchangeable and optional. They can be used to declare a variable.
+Assignment updates the nearest binding. An undeclared name creates a function-local or script binding. Use `let` for block scope.
 
 ```js
 var x = 10;
@@ -608,7 +762,7 @@ not 0     // ≡  !0      → 1
 
 ### Variable Persistence
 
-Variables persist across multiple MIR executions within the same `toad_script_ctx_t`.
+Top-level bindings persist across calls on the same `toad_script_ctx_t`. Redeclaring a lexical name on another run starts a new binding for that run. Existing closures retain the old one.
 
 ```c
 toad_script_run(ctx, "x = 100;");
@@ -1046,17 +1200,31 @@ prices[0]  // → 100.0
 
 ### Dot-Style Vector Methods
 
-Vectors support dot-style member calls. The expression `v.method(args)` is equivalent to `method(v, args)`.
+Vectors and lists expose the [array methods](language-guide.md#array-methods)
+and support indexed access. Registered functions that accept the receiver
+as their first parameter may also use dot syntax.
 
-Built-in methods (direct implementation):
+| Method | Result |
+|---|---|
+| `length()`, `size()` | Element count |
+| `push(...items)`, `pop()` | Edit the receiver and return the new length or removed item |
+| `at(index)`, `slice(start, end)`, `join(separator)` | Item, subsequence or string |
+| `includes(x, start?)`, `indexOf(x, start?)`, `lastIndexOf(x, start?)` | Membership or index |
+| `find`, `findLast`, `findIndex`, `findLastIndex` | First or last matching item or index |
+| `map`, `filter`, `some`, `every`, `forEach`, `reduce`, `reduceRight` | Callback operations over a snapshot |
+| `concat`, `flat(depth?)`, `flatMap`, `toReversed` | New sequence |
+| `sort(compare?)`, `toSorted(compare?)` | Stable sorted copy |
+| `keys()`, `values()`, `entries()` | Materialized sequences |
 
-| Dot-style | Returns | Description |
-|---|---|---|
-| `v.length()` / `v.size()` | number | Vector size |
-| `v.push(x)` | number | Append element, mutates in-place, returns new size |
-| `v.pop()` | number | Remove and return last element, mutates in-place |
-| `v.indexOf(val)` | number | First index of value (-1 if not found) |
-| `v.reverse()` | vector | Reversed copy |
+`Array.of<T>` checks every argument. `Array.from<T>` checks input elements
+and `Array.from<T, U>` also checks the mapper's outputs. `map<U>` and
+`flatMap<U>` constrain output elements, while `reduce<U>` and
+`reduceRight<U>` require an initial value and check the accumulator.
+
+`Array.from` accepts an iterable and an optional mapper. `Array.of` and
+`Array.isArray` construct and test sequences. `Object.keys`, `Object.values`,
+`Object.entries`, `Object.fromEntries` and `Object.hasOwn` operate on
+records or entries. See the [collection examples](language-guide.md#array-and-object-helpers).
 
 Registry-dispatched methods (any registered function accepting a vector):
 
@@ -1066,7 +1234,6 @@ Registry-dispatched methods (any registered function accepting a vector):
 | `v.avg()` / `v.mean()` | `avg(v)` | number |
 | `v.min()` | `min(v)` | number |
 | `v.max()` | `max(v)` | number |
-| `v.sort()` | `sort(v)` | vector |
 | `v.median()` | `median(v)` | number |
 | `v.skewness()` | `skewness(v)` | number |
 | `v.kurtosis()` | `kurtosis(v)` | number |
@@ -1088,13 +1255,17 @@ last = prices.pop();        // last = 107, prices shrinks
 
 ## Safety & Resource Limits
 
-The evaluator enforces hard limits to prevent out-of-memory or infinite execution.
+| Counter | Raw engine environment | Default Script context |
+|---|---:|---:|
+| `max_recursion` | 100 | 100 |
+| `max_loop_iterations` | 10,000 | `UINT32_MAX` |
+| `max_nodes` | 100,000 | `UINT32_MAX` |
 
-| Limit | Default | Description |
-|---|---|---|
-| `max_recursion` | 1000 | Depth of user function calls |
-| `max_loop_iterations` | 1000000 | Total iterations across all loops |
-| `max_nodes` | ∞ | Total syntax nodes visited by runtime helpers |
+Use explicit host limits and [memory policy](advanced/memory-policy.md)
+for workloads that run repeatedly. A native host or plugin can allocate
+outside interpreter accounting. These limits do not isolate untrusted code.
 
-### `assert(cond, msg)`
-Aborts execution with a message if `cond` is false.
+### `assert(cond, msg?)`
+
+A false condition stops the run. The optional message must be a string and
+is included in the host error. Use `throw` for catchable failures.

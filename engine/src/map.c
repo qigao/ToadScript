@@ -3,6 +3,7 @@
  * @brief Salts hash map backed map for engine values.
  */
 
+#include "internal.h"
 #include <toad/module.h>
 #include <cstl.h>
 #include <stdlib.h>
@@ -11,6 +12,7 @@
 typedef struct {
   hash_map_t entries;
   mem_pool_t pool;
+  int enum_members;
 } toad_map_storage_t;
 
 #define TOAD_MAP_ENTRY_LIMIT (SIZE_MAX / sizeof(toad_value_t))
@@ -99,8 +101,33 @@ toad_value_t toad_val_object(void) {
   return val;
 }
 
+char *toad_copy_map_key(const toad_node_t *node, toad_env_t *env, vstr text) {
+    if (text.len == SIZE_MAX || (text.len && (!text.data || memchr(text.data, 0, text.len)))) {
+        throw_error(env, node, "Invalid map key");
+        return NULL;
+    }
+    char *key = malloc(text.len + 1);
+    if (!key) {
+        throw_error(env, node, "Cannot allocate map key");
+        return NULL;
+    }
+    if (text.len) memcpy(key, text.data, text.len);
+    key[text.len] = '\0';
+    return key;
+}
+
 int toad_value_is_object_like(const toad_value_t *value) {
   return value && (value->type == TOAD_VAL_MAP || value->type == TOAD_VAL_OBJECT);
+}
+
+int toad_map_is_enum(const toad_value_t *map) {
+  if (!toad_value_is_object_like(map) || !map->data.map.htab) return 0;
+  return ((const toad_map_storage_t *)map->data.map.htab)->enum_members;
+}
+
+void toad_map_freeze_enum(toad_value_t *map) {
+  if (toad_value_is_object_like(map) && map->data.map.htab)
+    ((toad_map_storage_t *)map->data.map.htab)->enum_members = 1;
 }
 
 toad_value_t toad_map_get(const toad_value_t *map, const char *key) {
@@ -133,6 +160,7 @@ int toad_map_set(toad_value_t *map, const char *key, toad_value_t value) {
   }
 
   storage = (toad_map_storage_t *)map->data.map.htab;
+  if (storage->enum_members) return -1;
   if (toad_value_copy_to_pool(value, &storage->pool, &value_copy) != 0) return -1;
   slot = (toad_value_t *)hash_map_get(&storage->entries, &lookup);
   if (slot) {
@@ -175,6 +203,7 @@ int toad_map_delete(toad_value_t *map, const char *key) {
     return 0;
 
   storage = (toad_map_storage_t *)map->data.map.htab;
+  if (storage->enum_members) return 0;
   key_slot = toad_map_find_key_slot(storage, key);
   owned_key = key_slot ? *key_slot : NULL;
   if (hash_map_remove(&storage->entries, &lookup, &removed) != STL_OK)
@@ -194,24 +223,27 @@ size_t toad_map_count(const toad_value_t *map) {
   return hash_map_size(&storage->entries);
 }
 
-size_t toad_map_storage_bytes(const toad_value_t *map) {
-  toad_map_storage_t *storage;
-  size_t total = 0;
-  size_t pool_bytes;
-  size_t capacity;
-  size_t slot_stride = sizeof(char *) + sizeof(toad_value_t);
+/* CSTL owns four parallel slot arrays. Count the actual strides,
+ * including alignment padding and the state/hash metadata. */
+size_t toad_table_storage_bytes(const hash_map_t *map) {
+  size_t stride = sizeof(*map->states) + sizeof(*map->hashes);
+  if (map->key_stride > SIZE_MAX - stride) return SIZE_MAX;
+  stride += map->key_stride;
+  if (map->value_stride > SIZE_MAX - stride) return SIZE_MAX;
+  stride += map->value_stride;
+  size_t capacity = hash_map_capacity(map);
+  if (capacity > SIZE_MAX / stride) return SIZE_MAX;
+  return capacity * stride;
+}
 
-  if (!toad_value_is_object_like(map) || !map->data.map.htab)
-    return 0;
-  storage = (toad_map_storage_t *)map->data.map.htab;
-  total = sizeof(*storage);
-  pool_bytes = mem_pool_total_used(&storage->pool);
-  if (total > SIZE_MAX - pool_bytes) return SIZE_MAX;
-  total += pool_bytes;
-  capacity = hash_map_capacity(&storage->entries);
-  if (capacity > (SIZE_MAX - total) / slot_stride) return SIZE_MAX;
-  total += capacity * slot_stride;
-  return total;
+size_t toad_map_storage_bytes(const toad_value_t *map) {
+  if (!toad_value_is_object_like(map) || !map->data.map.htab) return 0;
+  toad_map_storage_t *storage = map->data.map.htab;
+  size_t pool = mem_pool_total_used(&storage->pool);
+  if (pool > SIZE_MAX - sizeof(*storage)) return SIZE_MAX;
+  size_t slots = toad_table_storage_bytes(&storage->entries);
+  if (slots > SIZE_MAX - sizeof(*storage) - pool) return SIZE_MAX;
+  return sizeof(*storage) + pool + slots;
 }
 
 toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {

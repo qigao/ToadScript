@@ -1,4 +1,5 @@
 #include "cmeta_bridge.h"
+#include <toad/grammar.h>
 
 #include <string.h>
 
@@ -67,6 +68,12 @@ static cmeta_effects ts_cmeta_expression_effects(const toad_node_t *node,
     return CMETA_EFFECT_UNKNOWN;
 
   case TOAD_NODE_BINARY_OP:
+    if (!node->data.binary.left &&
+        (node->data.binary.op == toad_TOKEN_NOT ||
+         node->data.binary.op == toad_TOKEN_PLUS ||
+         node->data.binary.op == toad_TOKEN_MINUS))
+      return ts_cmeta_expression_effects(node->data.binary.right, lambda,
+                                         capture_count);
     return ts_cmeta_merge_effects(
         ts_cmeta_expression_effects(node->data.binary.left, lambda,
                                     capture_count),
@@ -157,6 +164,45 @@ bool ts_cmeta_describe_value_type(toad_value_type_t type,
   }
 }
 
+static bool accepts_scalar(const toad_type_t *type, const char *name) {
+  if (!type) return true;
+  if (type->kind == TOAD_TYPE_UNION) {
+    for (const toad_type_t *part = type->children; part; part = part->next)
+      if (accepts_scalar(part, name)) return true;
+    return false;
+  }
+  if (type->kind != TOAD_TYPE_NAME || !type->name) return false;
+  return !strcmp(type->name, name) || !strcmp(type->name, "any") ||
+         !strcmp(type->name, "unknown") ||
+         (!strcmp(name, "number") && !strcmp(type->name, "float")) ||
+         (!strcmp(name, "boolean") && !strcmp(type->name, "bool"));
+}
+
+bool ts_cmeta_check_lambda_types(const toad_node_t *lambda, ts_cmeta_lambda_role_t role,
+                                 bool text_input, const char **error) {
+  if (!lambda || lambda->type != TOAD_NODE_FUNCTION_EXPRESSION ||
+      (lambda->data.func_def.arg_count && !lambda->data.func_def.arg_params)) return false;
+  const toad_node_t *body = lambda->data.func_def.body;
+  if (!body || body->type_args ||
+      (body->type == TOAD_NODE_BLOCK && (body->data.block.is_generator || body->data.block.is_async_body))) {
+    if (error) *error = "CFlow requires a synchronous, non-generic callback";
+    return false;
+  }
+  for (size_t i = 0; i < lambda->data.func_def.arg_count; ++i) {
+    const toad_node_t *param = lambda->data.func_def.arg_params[i];
+    if (!param || !accepts_scalar(param->annotation, text_input ? "string" : "number")) {
+      if (error) *error = text_input ? "CFlow text callback must accept a string" :
+                                      "CFlow numeric callback must accept a number";
+      return false;
+    }
+  }
+  if (!accepts_scalar(body->annotation, role == TS_CMETA_LAMBDA_FILTER ? "boolean" : "number")) {
+    if (error) *error = "CFlow callback return annotation does not match its operator";
+    return false;
+  }
+  return true;
+}
+
 bool ts_cmeta_analyze_lambda(const toad_node_t *lambda,
                              ts_cmeta_lambda_role_t role,
                              ts_cmeta_lambda_contract_t *out,
@@ -199,6 +245,7 @@ bool ts_cmeta_analyze_lambda(const toad_node_t *lambda,
     }
   }
 
+  if (!ts_cmeta_check_lambda_types(lambda, role, false, error)) return false;
   effects = ts_cmeta_expression_effects(lambda->data.func_def.body, lambda,
                                         &capture_count);
   properties = cmeta_effects_are_pure(effects)

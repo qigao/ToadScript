@@ -2,6 +2,7 @@
 
 #include "../internal.h"
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 #include "core/vstr.h"
 
 #include <stdatomic.h>
@@ -273,16 +274,9 @@ static toad_script_status_t ts_host_instance_validate_name(toad_script_string_vi
                                                               : TOAD_SCRIPT_STATUS_INVALID_UTF8;
 }
 
-static size_t ts_host_instance_retained_bytes(const toad_script_ctx_t *runtime) {
-  size_t env_bytes = toad_env_retained_bytes(&runtime->env);
-  size_t closure_bytes = toad_env_closure_chain_bytes(&runtime->env);
-  if (env_bytes == SIZE_MAX || closure_bytes == SIZE_MAX || closure_bytes > SIZE_MAX - env_bytes)
-    return SIZE_MAX;
-  return env_bytes + closure_bytes;
-}
-
 static void ts_host_instance_runtime_destroy(toad_script_ctx_t *runtime) {
   if (!runtime) return;
+  toad_value_destroy(&runtime->env.error_value);
   toad_env_free(&runtime->env);
   free(runtime);
 }
@@ -492,7 +486,7 @@ toad_script_status_t ts_host_instance_create_worker(
   status = ts_host_instance_bind_exports(module, instance->runtime_ctx);
   if (status != TOAD_SCRIPT_STATUS_OK) goto fail;
   instance->initializer_count = 1;
-  if (ts_host_instance_retained_bytes(instance->runtime_ctx) > options->max_retained_bytes) {
+  if (toad_context_retained_bytes(&instance->runtime_ctx->env) > options->max_retained_bytes) {
     status = TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
     failure_message = "instance retained memory limit exceeded";
     goto fail;
@@ -791,7 +785,8 @@ toad_script_status_t toad_script_instance_call(toad_script_instance_t *instance,
     goto finish;
   }
   {
-    size_t retained_bytes = ts_host_instance_retained_bytes(instance->runtime_ctx);
+    toad_env_sweep_closures(&instance->runtime_ctx->env);
+    size_t retained_bytes = toad_context_retained_bytes(&instance->runtime_ctx->env);
     if (ts_host_safe_point(instance->runtime_ctx, TOAD_SAFE_POINT_RETAINED_BYTES,
                            retained_bytes) != 0) {
       status = ts_host_call_budget_status(&budget);

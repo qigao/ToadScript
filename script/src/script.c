@@ -1,5 +1,7 @@
 #include <toad/script.h>
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
+#include <toad/detail/grammar_gen.h>
 #include <toad/plugin.h>
 #include <toad/plugin_loader.h>
 #include "memory/buffer.h"
@@ -21,7 +23,6 @@ static void ts_print_value(const toad_value_t *val, int repl_mode);
 static void set_error_msg(toad_script_ctx_t *ctx, const char *msg);
 static void set_error(toad_script_ctx_t *ctx, toad_script_error_code_t code, const char *msg);
 static void clear_error(toad_script_ctx_t *ctx);
-toad_env_t *toad_env_snapshot(toad_env_t *env);
 static void ts_context_destroy_final(toad_script_ctx_t *ctx);
 static SALTS_THREAD_LOCAL unsigned char ts_context_thread_owner_token;
 
@@ -165,37 +166,11 @@ int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resol
   return fs_path_join(resolved, resolved_size, ctx->current_script_dir, name);
 }
 
-int ts_script_prepare_expr(toad_script_ctx_t *ctx, const char *script) {
-  if (!ctx || !script) return -1;
-
-  if (ctx->expr && ctx->expr_source && strcmp(ctx->expr_source, script) == 0) {
-    clear_error(ctx);
-    return 0;
-  }
-
-  if (ctx->expr) {
-    if (!ctx->expr_in_compiled_asts) {
-      toad_free(ctx->expr);
-    }
-    ctx->expr = NULL;
-    ctx->expr_in_compiled_asts = 0;
-  }
-  free(ctx->expr_source);
-  ctx->expr_source = NULL;
-
-  ctx->expr = toad_script_parse_with_error(ctx, script);
-  if (!ctx->expr) return -1;
-
-  ctx->expr_source = strdup(script);
-  if (!ctx->expr_source) {
-    toad_free(ctx->expr);
-    ctx->expr = NULL;
-    ctx->expr_in_compiled_asts = 0;
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "Out of memory");
-    return -1;
-  }
-
-  return 0;
+static void ts_module_destroy(imported_module_t *module) {
+  free(module->name);
+  toad_value_destroy(&module->exports);
+  toad_env_release(module->scope);
+  free(module);
 }
 
 static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
@@ -209,37 +184,17 @@ static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
     ctx->executor = NULL;
   }
 
-  // Free JIT cache copied script strings
-  for (int i = 0; i < TS_JIT_CACHE_SIZE; ++i) {
-    free(ctx->jit_cache[i].script);
-  }
-
-  /* expr is freed by compiled_asts[] loop below if expr_in_compiled_asts == 1;
-   * otherwise free it directly here. */
-  if (ctx->expr && !ctx->expr_in_compiled_asts) toad_free(ctx->expr);
-  free(ctx->expr_source);
-
-  // Free compiled ASTs
-  if (ctx->compiled_asts) {
-    for (size_t i = 0; i < ctx->compiled_ast_count; ++i) {
-      if (ctx->compiled_asts[i]) {
-        toad_free(ctx->compiled_asts[i]);
-      }
-    }
-    free(ctx->compiled_asts);
-  }
+  ts_ast_programs_destroy(ctx);
 
   // Free imported modules
   imported_module_t *mod = ctx->imports;
   while (mod) {
     imported_module_t *next = mod->next;
-    free(mod->name);
-    if (mod->expr) toad_free(mod->expr);
-    if (mod->has_exports && toad_value_is_object_like(&mod->exports)) toad_map_free(&mod->exports);
-    free(mod);
+    ts_module_destroy(mod);
     mod = next;
   }
 
+  toad_value_destroy(&ctx->env.error_value);
   toad_env_free(&ctx->env);
 
   /* End all callback borrows before releasing provider code/metadata leases. */
@@ -389,22 +344,26 @@ int toad_script_memory_policy_init(toad_script_memory_profile_t profile,
 int toad_script_get_memory_stats(toad_script_ctx_t *ctx,
                                   toad_script_memory_stats_t *stats) {
   size_t root_bytes;
-  size_t closure_bytes;
   size_t task_bytes;
   size_t scratch_bytes;
   size_t total;
   if (!ctx || !stats) return -1;
   ts_env_lock(ctx);
-  /* Count root env arena + live map/list containers, plus captured closure
-   * snapshots under the closure-chain lock. */
-  root_bytes = toad_env_retained_bytes(&ctx->env);
-  closure_bytes = toad_env_closure_chain_bytes(&ctx->env);
-  if (root_bytes == SIZE_MAX || closure_bytes == SIZE_MAX ||
-      closure_bytes > SIZE_MAX - root_bytes) {
+  root_bytes = toad_context_retained_bytes(&ctx->env);
+  if (root_bytes == SIZE_MAX || ctx->ast_bytes > SIZE_MAX - root_bytes) {
     ts_env_unlock(ctx);
     return -1;
   }
-  root_bytes += closure_bytes;
+  root_bytes += ctx->ast_bytes;
+  for (const imported_module_t *mod = ctx->imports; mod; mod = mod->next) {
+    size_t bytes = toad_value_retained_bytes(&mod->exports);
+    size_t meta = sizeof(*mod) + strlen(mod->name) + 1;
+    if (meta > SIZE_MAX - root_bytes || bytes > SIZE_MAX - root_bytes - meta) {
+      ts_env_unlock(ctx);
+      return -1;
+    }
+    root_bytes += meta + bytes;
+  }
   task_bytes = ts_task_memory_used(ctx);
   scratch_bytes = mem_pool_total_used(&ctx->scratch_arena);
   if (task_bytes == SIZE_MAX || root_bytes > SIZE_MAX - task_bytes ||
@@ -442,8 +401,22 @@ int toad_script_set_memory_policy(toad_script_ctx_t *ctx,
   return 0;
 }
 
-int ts_memory_finish_run(toad_script_ctx_t *ctx, int result) {
+int ts_memory_check_quota(toad_script_ctx_t *ctx) {
   toad_script_memory_stats_t stats;
+  if (toad_script_get_memory_stats(ctx, &stats) != 0 ||
+      stats.context_bytes > ctx->memory_policy.max_context_bytes ||
+      stats.task_bytes > ctx->memory_policy.max_context_bytes - stats.context_bytes ||
+      stats.scratch_bytes >
+          ctx->memory_policy.max_context_bytes - stats.context_bytes - stats.task_bytes) {
+    ctx->memory_exhausted = 1;
+    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "memory policy: context quota exceeded");
+    ctx->env.aborted = 1;
+    return -1;
+  }
+  return 0;
+}
+
+int ts_memory_finish_run(toad_script_ctx_t *ctx, int result) {
   if (!ctx) return -1;
   /* Reclaim captured closure scopes created by this thread that no live
    * function value references. Short-lived closures created during this run
@@ -457,16 +430,7 @@ int ts_memory_finish_run(toad_script_ctx_t *ctx, int result) {
     mem_reset(&ctx->scratch_arena);
     mem_trim(&ctx->scratch_arena);
   }
-  if (toad_script_get_memory_stats(ctx, &stats) != 0 ||
-      stats.context_bytes > ctx->memory_policy.max_context_bytes ||
-      stats.task_bytes > ctx->memory_policy.max_context_bytes - stats.context_bytes ||
-      stats.scratch_bytes >
-          ctx->memory_policy.max_context_bytes - stats.context_bytes - stats.task_bytes) {
-    ctx->memory_exhausted = 1;
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "memory policy: context quota exceeded");
-    ctx->env.aborted = 1;
-    return -1;
-  }
+  if (ts_memory_check_quota(ctx) != 0) return -1;
   return result;
 }
 
@@ -712,40 +676,22 @@ static int ts_is_script_import(const char *name) {
   return len >= suffix_len && strcmp(name + len - suffix_len, suffix) == 0;
 }
 
-static int ts_script_already_imported(const toad_script_ctx_t *ctx, const char *name) {
-  const imported_module_t *mod = ctx ? ctx->imports : NULL;
-  while (mod) {
-    if (mod->name && strcmp(mod->name, name) == 0) return 1;
-    mod = mod->next;
-  }
-  return 0;
+/* Resolve a stable cache identity before entering the module. Only real
+ * script files pass through this path. Plugin names remain untouched. */
+static char *ts_import_path(const char *name) {
+#ifdef _WIN32
+  return _fullpath(NULL, name, 0);
+#else
+  return realpath(name, NULL);
+#endif
 }
 
-static const imported_module_t *ts_find_imported_script(const toad_script_ctx_t *ctx, const char *name,
-                                                        int isolated) {
-  const imported_module_t *mod = ctx ? ctx->imports : NULL;
-  while (mod) {
-    if (mod->isolated == isolated && mod->name && strcmp(mod->name, name) == 0) return mod;
-    mod = mod->next;
-  }
-  return NULL;
-}
-
-static int ts_mark_script_imported(toad_script_ctx_t *ctx, const char *name, toad_value_t exports,
-                                   int has_exports, int isolated) {
-  imported_module_t *mod = (imported_module_t *)calloc(1, sizeof(*mod));
-  if (!mod) return -1;
-  mod->name = strdup(name);
-  if (!mod->name) {
-    free(mod);
-    return -1;
-  }
-  mod->exports = has_exports ? toad_value_clone_to_env(exports, &ctx->env) : exports;
-  mod->has_exports = has_exports;
-  mod->isolated = isolated;
-  mod->next = ctx->imports;
-  ctx->imports = mod;
-  return 0;
+static int ts_same_import(const char *a, const char *b) {
+#ifdef _WIN32
+  return _stricmp(a, b) == 0;
+#else
+  return strcmp(a, b) == 0;
+#endif
 }
 
 static int ts_lookup_named_script_function(toad_env_t *env, const char *name, toad_value_t *value_out) {
@@ -760,7 +706,8 @@ static int ts_lookup_named_script_function(toad_env_t *env, const char *name, to
         val.data.function.arg_params = fn->data.script.arg_params;
         val.data.function.arg_count = fn->data.script.arg_count;
         val.data.function.body = fn->data.script.body;
-        val.data.function.closure_env = env;
+        val.data.function.closure_env = fn->closure_env;
+        val.data.function.access_level = fn->access_level;
         *value_out = val;
         return 0;
       }
@@ -772,78 +719,70 @@ static int ts_lookup_named_script_function(toad_env_t *env, const char *name, to
   return -1;
 }
 
-static toad_value_t ts_rebind_function_closures(toad_value_t value, toad_env_t *from,
-                                                  toad_env_t *to) {
-  if (!from || !to) return value;
-
-  switch (value.type) {
-  case TOAD_VAL_FUNCTION:
-    if (value.data.function.closure_env == from) value.data.function.closure_env = to;
-    break;
-  case TOAD_VAL_LIST:
-    for (size_t i = 0; i < value.data.list.count; ++i) {
-      value.data.list.items[i] = ts_rebind_function_closures(value.data.list.items[i], from, to);
-    }
-    break;
-  case TOAD_VAL_MAP:
-  case TOAD_VAL_OBJECT: {
-    toad_map_iter_t it = toad_map_iter_begin(&value);
-    const char *key = NULL;
-    toad_value_t child;
-    while (toad_map_iter_next(&it, &key, &child)) {
-      toad_map_set(&value, key, ts_rebind_function_closures(child, from, to));
-    }
-    break;
-  }
-  default:
-    break;
-  }
-
-  return value;
+static toad_value_t ts_module_error(toad_script_ctx_t *ctx, toad_env_t *env,
+                                    toad_script_error_code_t code, const char *message) {
+  set_error(ctx, code, message);
+  env->aborted = 1;
+  if (ctx) ctx->env.aborted = 1;
+  return TS_ZERO;
 }
 
 static toad_value_t ts_export(size_t argc, toad_value_t *args, toad_env_t *env, void *user_data) {
   toad_script_ctx_t *ctx = (toad_script_ctx_t *)user_data;
   toad_value_t value;
-  toad_env_t *import_env = ctx ? ctx->current_import_env : NULL;
-
-  if (!ctx || !ctx->current_import_name) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_RUNTIME, "export: only valid while importing a script module");
-    return TS_ZERO;
-  }
-
-  if (argc != 1 && argc != 2) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "export: expected export(name) or export(name, value)");
-    return TS_ZERO;
-  }
-  if (args[0].type != TOAD_VAL_STRING) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "export: name must be a string");
-    return TS_ZERO;
-  }
-
+  if (!ctx || !ctx->current_import_env)
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_RUNTIME,
+                           "export: only valid while importing a script module");
+  if ((argc != 1 && argc != 2) || args[0].type != TOAD_VAL_STRING ||
+      !args[0].data.string.len || memchr(args[0].data.string.data, 0, args[0].data.string.len))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT,
+                           "export: expected a non-empty name and optional value");
+  const char *key = vstr_to_arena(args[0].data.string, &ctx->scratch_arena);
+  if (!key)
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_OOM, "export: out of memory");
+  if (toad_map_has(&ctx->current_import_exports, key))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "export: duplicate name");
   if (argc == 2) {
-    value = toad_value_clone_to_env(args[1], import_env ? import_env : &ctx->env);
-  } else if (import_env && toad_env_has(import_env, args[0].data.string.data)) {
-    value = toad_value_clone_to_env(toad_env_get(import_env, args[0].data.string.data),
-                                      import_env ? import_env : &ctx->env);
-  } else if (ts_lookup_named_script_function(import_env ? import_env : &ctx->env, args[0].data.string.data,
-                                             &value) != 0) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "export: unknown symbol");
-    return TS_ZERO;
+    value = toad_value_borrow(args[1]);
+  } else if (toad_env_has(ctx->current_import_env, key)) {
+    value = toad_env_get(ctx->current_import_env, key);
+  } else if (ts_lookup_named_script_function(ctx->current_import_env, key, &value) != 0) {
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "export: unknown symbol");
   }
-
-  if (ctx->current_import_exports.type != TOAD_VAL_MAP)
-    ctx->current_import_exports = toad_val_map();
-
-  toad_map_set(&ctx->current_import_exports, args[0].data.string.data, value);
+  if (toad_map_set(&ctx->current_import_exports, key, value) != 0)
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_OOM, "export: cannot store value");
   ctx->current_import_has_exports = 1;
   return value;
+}
+
+static char *ts_read_source(toad_script_ctx_t *ctx, const char *filename, int importing) {
+  fs_buf_t buf;
+  if (fs_read_file(filename, &buf) != 0) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_IO,
+              importing ? "import: failed to read script" : "run_file: failed to read file");
+    return NULL;
+  }
+  if (buf.len > PTRDIFF_MAX || (buf.len && memchr(buf.base, 0, buf.len))) {
+    fs_buf_free(&buf);
+    set_error(ctx, TOAD_SCRIPT_ERROR_PARSE, "Invalid script length or embedded NUL");
+    return NULL;
+  }
+  char *source = malloc(buf.len + 1);
+  if (!source) {
+    fs_buf_free(&buf);
+    set_error(ctx, TOAD_SCRIPT_ERROR_OOM,
+              importing ? "import: out of memory" : "run_file: out of memory");
+    return NULL;
+  }
+  if (buf.len) memcpy(source, buf.base, buf.len);
+  source[buf.len] = '\0';
+  fs_buf_free(&buf);
+  return source;
 }
 
 static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filename,
                                      toad_env_t *exec_env, toad_value_t *exports_out,
                                      int *has_exports_out) {
-  fs_buf_t buf;
   toad_node_t *ast = NULL;
   char *prev_dir = NULL;
   const char *prev_import_name = NULL;
@@ -851,23 +790,11 @@ static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filenam
   int prev_import_has_exports = 0;
   toad_env_t *prev_import_env = NULL;
   int import_state_pushed = 0;
+  int dir_pushed = 0;
   int rc = -1;
 
-  if (fs_read_file(filename, &buf) != 0) {
-    set_error(ctx, TOAD_SCRIPT_ERROR_IO, "import: failed to read script");
-    return -1;
-  }
-
-  char *script = (char *)malloc(buf.len + 1);
-  if (!script) {
-    fs_buf_free(&buf);
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
-    return -1;
-  }
-
-  memcpy(script, buf.base, buf.len);
-  script[buf.len] = '\0';
-  fs_buf_free(&buf);
+  char *script = ts_read_source(ctx, filename, 1);
+  if (!script) return -1;
 
   prev_import_name = ctx->current_import_name;
   prev_import_exports = ctx->current_import_exports;
@@ -879,6 +806,7 @@ static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filenam
     goto done;
   }
 
+  dir_pushed = 1;
   ctx->current_import_name = filename;
   ctx->current_import_exports = toad_val_map();
   ctx->current_import_has_exports = 0;
@@ -899,50 +827,16 @@ static int ts_run_script_file_in_env(toad_script_ctx_t *ctx, const char *filenam
     goto done;
   }
 
-  toad_free(ast);
-  ast = NULL;
-
-  if (exec_env == &ctx->env) {
-    rc = toad_script_run_ast(ctx, script);
-  } else {
-    toad_env_t *saved_import_env = ctx->current_import_env;
-    toad_env_t *saved_parent = exec_env->parent;
-
-    // Swap exec_env and ctx->env to transfer ownership of internal tables
-    toad_env_t tmp = ctx->env;
-    ctx->env = *exec_env;
-    *exec_env = tmp;
-
-    // Set parent of current env to the one now stored in exec_env (the original ctx->env)
-    ctx->env.parent = exec_env;
-    ctx->current_import_env = &ctx->env;
-
-    rc = toad_script_run_ast(ctx, script);
-
-    // Rebind internal functions in the module environment (currently in ctx->env)
-    // so their closure scopes point to the stable exec_env instead of the temporary &ctx->env.
-    toad_func_t *f = ctx->env.funcs;
-    while (f) {
-      if (f->is_script && f->closure_env == &ctx->env) {
-        f->closure_env = exec_env;
-      }
-      f = f->next;
+  if (ts_ast_eval_module_locked(ctx, ast, exec_env) != 0) goto done;
+  if (exec_env->aborted || exec_env->flow != toad_FLOW_NORMAL || ctx->env.aborted) {
+    if (ctx->error_code == TOAD_SCRIPT_ERROR_NONE) {
+      ctx->error_code = TOAD_SCRIPT_ERROR_RUNTIME;
+      snprintf(ctx->error_msg, sizeof(ctx->error_msg), "import '%s': %s", filename,
+               exec_env->error_msg[0] ? exec_env->error_msg : "script execution failed");
     }
-
-    // Rebind exported function closures first while ctx->env holds the module env
-    ctx->current_import_exports =
-        ts_rebind_function_closures(ctx->current_import_exports, &ctx->env, exec_env);
-
-    // Restore parent pointer of module env
-    ctx->env.parent = saved_parent;
-
-    // Swap back to restore original ctx->env (parent env) and update exec_env with the new module env
-    tmp = ctx->env;
-    ctx->env = *exec_env;
-    *exec_env = tmp;
-
-    ctx->current_import_env = saved_import_env;
+    goto done;
   }
+  rc = 0;
 
 done:
   if (import_state_pushed) {
@@ -954,73 +848,126 @@ done:
     ctx->current_import_has_exports = prev_import_has_exports;
     ctx->current_import_env = prev_import_env;
   }
-  if (ctx->current_script_dir != prev_dir) ts_pop_script_dir(ctx, prev_dir);
+  if (dir_pushed) ts_pop_script_dir(ctx, prev_dir);
   if (ast) toad_free(ast);
   free(script);
   return rc;
 }
 
-static toad_value_t ts_import_script_common(toad_script_ctx_t *ctx, const char *name, int isolated) {
-  toad_value_t exports = toad_val_num(0);
-  int has_exports = 0;
+static imported_module_t *ts_load_script(toad_script_ctx_t *ctx, toad_env_t *caller,
+                                         const char *name, int isolated) {
   char resolved[SALTS_FS_MAX_PATH];
-  const imported_module_t *mod = NULL;
-
   if (ts_resolve_script_path(ctx, name, resolved, sizeof(resolved)) != 0) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_IO, "import: path too long");
-    return TS_ZERO;
+    ts_module_error(ctx, caller, TOAD_SCRIPT_ERROR_IO, "import: path too long");
+    return NULL;
   }
-
-  mod = ts_find_imported_script(ctx, resolved, isolated);
-  if (!mod) {
-    toad_env_t *exec_env = &ctx->env;
-    toad_env_t *isolated_env = NULL;
-
-    if (isolated) {
-      isolated_env = toad_env_snapshot(&ctx->env);
-      if (!isolated_env) {
-        TS_ERROR(ctx, TOAD_SCRIPT_ERROR_OOM, "import_module: out of memory");
-        return TS_ZERO;
-      }
-      isolated_env->parent = &ctx->env;
-      isolated_env->funcs = NULL;
-      exec_env = isolated_env;
-    }
-
-    if (ts_run_script_file_in_env(ctx, resolved, exec_env, &exports, &has_exports) != 0) {
-      ctx->env.aborted = 1;
-      return TS_ZERO;
-    }
-    if (ts_mark_script_imported(ctx, resolved, exports, has_exports, isolated) != 0) {
-      if (toad_value_is_object_like(&exports)) toad_map_free(&exports);
-      TS_ERROR(ctx, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
-      return TS_ZERO;
-    }
-    if (toad_value_is_object_like(&exports)) toad_map_free(&exports);
-    mod = ts_find_imported_script(ctx, resolved, isolated);
+  char *key = ts_import_path(resolved);
+  if (!key) {
+    ts_module_error(ctx, caller, TOAD_SCRIPT_ERROR_IO, "import: cannot resolve script path");
+    return NULL;
   }
+  for (imported_module_t *mod = ctx->imports; mod; mod = mod->next) {
+    if (!ts_same_import(mod->name, key)) continue;
+    if (mod->loading) {
+      free(key);
+      ts_module_error(ctx, caller, TOAD_SCRIPT_ERROR_RUNTIME, "import: cyclic script dependency");
+      return NULL;
+    }
+    if (mod->isolated == isolated) {
+      free(key);
+      return mod;
+    }
+  }
+  if (caller->curr_recursion >= caller->max_recursion) {
+    free(key);
+    ts_module_error(ctx, caller, TOAD_SCRIPT_ERROR_RUNTIME, "import: recursion limit exceeded");
+    return NULL;
+  }
+  imported_module_t *mod = (imported_module_t *)calloc(1, sizeof(*mod));
+  if (!mod || (isolated && !(mod->scope = toad_env_module_scope(&ctx->env)))) {
+    free(key);
+    free(mod);
+    ts_module_error(ctx, caller, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
+    return NULL;
+  }
+  mod->name = key;
+  mod->isolated = isolated;
+  mod->loading = 1;
+  mod->next = ctx->imports;
+  ctx->imports = mod;
 
-  if (mod && mod->has_exports)
-    return toad_value_clone_to_env(mod->exports, &ctx->env);
-  return (toad_value_t){TOAD_VAL_NUMBER, .data.number = 1.0};
+  /* Imports spend the same execution budget as their importer, including
+   * when a native callback is reached through a script function. */
+  toad_env_t *scope = isolated ? mod->scope : &ctx->env;
+  const uint32_t saved_depth = scope->curr_recursion;
+  scope->max_nodes = caller->max_nodes;
+  scope->max_recursion = caller->max_recursion;
+  scope->max_loop_iterations = caller->max_loop_iterations;
+  scope->safe_point = caller->safe_point;
+  scope->safe_point_user_data = caller->safe_point_user_data;
+  scope->curr_nodes = caller->curr_nodes;
+  scope->curr_loop_iterations = caller->curr_loop_iterations;
+  scope->curr_recursion = caller->curr_recursion + 1;
+  int rc = ts_run_script_file_in_env(ctx, key, scope, &mod->exports, &mod->has_exports);
+  scope->curr_recursion = saved_depth;
+  caller->curr_nodes = scope->curr_nodes;
+  caller->curr_loop_iterations = scope->curr_loop_iterations;
+  if (rc != 0) {
+    /* A nested import may have installed other, successful entries. */
+    imported_module_t **link = &ctx->imports;
+    while (*link != mod) link = &(*link)->next;
+    *link = mod->next;
+    ts_module_destroy(mod);
+    caller->aborted = ctx->env.aborted = 1;
+    return NULL;
+  }
+  mod->loading = 0;
+  return mod;
+}
+
+static toad_value_t ts_import_script_common(toad_script_ctx_t *ctx, toad_env_t *caller,
+                                            const char *name, int isolated) {
+  imported_module_t *mod = ts_load_script(ctx, caller, name, isolated);
+  if (!mod) return TS_ZERO;
+  return mod->has_exports ? toad_value_borrow(mod->exports) : toad_val_num(1.0);
+}
+
+static int ts_valid_module_name(toad_value_t name) {
+  return name.type == TOAD_VAL_STRING && name.data.string.len && name.data.string.data &&
+         name.data.string.len <= PTRDIFF_MAX &&
+         !memchr(name.data.string.data, 0, name.data.string.len);
+}
+
+/* Static imports validate every name before the first binding becomes observable. */
+static toad_value_t ts_static_import(size_t argc, toad_value_t *args, toad_env_t *env,
+                                     void *user_data) {
+  toad_script_ctx_t *ctx = (toad_script_ctx_t *)user_data;
+  if (!argc || !ts_valid_module_name(args[0]))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import: invalid module path");
+  char *path = vstr_to_arena(args[0].data.string, &ctx->scratch_arena);
+  if (!path) return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
+  if (!ts_is_script_import(path))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import: .toad script path required");
+  imported_module_t *mod = ts_load_script(ctx, env, path, 1);
+  if (!mod) return TS_ZERO;
+  for (size_t i = 1; i < argc; ++i) {
+    if (args[i].type != TOAD_VAL_STRING || !toad_map_has(&mod->exports, args[i].data.string.data)) {
+      return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import: missing named export");
+    }
+  }
+  return toad_value_borrow(mod->exports);
 }
 
 static toad_value_t ts_import(size_t argc, toad_value_t *args, toad_env_t *env, void *user_data) {
   toad_script_ctx_t *ctx = (toad_script_ctx_t *)user_data;
   int load_result;
-  if (argc != 1 || args[0].type != TOAD_VAL_STRING) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "import: expected 1 string arg");
-    return TS_ZERO;
-  }
-
+  if (argc != 1 || !ts_valid_module_name(args[0]))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import: invalid module path");
   char *name = vstr_to_arena(args[0].data.string, &ctx->scratch_arena);
-  if (!name) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
-    return TS_ZERO;
-  }
+  if (!name) return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_OOM, "import: out of memory");
 
   if (ts_is_script_import(name)) {
-    return ts_import_script_common(ctx, name, 0);
+    return ts_import_script_common(ctx, env, name, 0);
   }
 
   if (ts_is_builtin_module(name)) {
@@ -1034,33 +981,24 @@ static toad_value_t ts_import(size_t argc, toad_value_t *args, toad_env_t *env, 
   }
 
   ts_set_plugin_load_error(ctx, "import", name, load_result, &plugin_error);
+  env->aborted = 1;
   ctx->env.aborted = 1;
   return TS_ZERO;
 }
 
 static toad_value_t ts_import_module(size_t argc, toad_value_t *args, toad_env_t *env, void *user_data) {
   toad_script_ctx_t *ctx = (toad_script_ctx_t *)user_data;
-  char *name = NULL;
-
-  if (argc != 1 || args[0].type != TOAD_VAL_STRING) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "import_module: expected 1 string arg");
-    return TS_ZERO;
-  }
-
-  name = vstr_to_arena(args[0].data.string, &ctx->scratch_arena);
-  if (!name) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_OOM, "import_module: out of memory");
-    return TS_ZERO;
-  }
-  if (!ts_is_script_import(name)) {
-    TS_ERROR(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "import_module: script path required");
-    return TS_ZERO;
-  }
-
-  return ts_import_script_common(ctx, name, 1);
+  if (argc != 1 || !ts_valid_module_name(args[0]))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import_module: invalid module path");
+  char *name = vstr_to_arena(args[0].data.string, &ctx->scratch_arena);
+  if (!name) return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_OOM, "import_module: out of memory");
+  if (!ts_is_script_import(name))
+    return ts_module_error(ctx, env, TOAD_SCRIPT_ERROR_ARGUMENT, "import_module: script path required");
+  return ts_import_script_common(ctx, env, name, 1);
 }
 
 static toad_value_t ts_print(size_t argc, toad_value_t *args, toad_env_t *env, void *user_data) {
+  (void)env;
   (void)user_data;
   for (size_t i = 0; i < argc; ++i) {
     if (i > 0) printf(" ");
@@ -1252,10 +1190,21 @@ static toad_script_ctx_t *ts_script_init_context(
 
   toad_env_register_func(&ctx->env, "import", ts_import, ctx);
   toad_env_register_func(&ctx->env, "import_module", ts_import_module, ctx);
-  toad_env_register_func(&ctx->env, "export", ts_export, ctx);
+  const toad_native_registration_t module_bindings[] = {
+      {"export", ts_export, ctx, TOAD_NATIVE_PRESERVE_VALUE_TYPES},
+      {TOAD_MODULE_IMPORT_NAME, ts_static_import, ctx, TOAD_NATIVE_PRESERVE_VALUE_TYPES}};
+  if (toad_env_register_funcs_checked(&ctx->env, module_bindings,
+                                      sizeof(module_bindings) / sizeof(module_bindings[0])) !=
+      TOAD_REGISTRATION_OK) {
+    toad_script_free(ctx);
+    return NULL;
+  }
   if (enable_scheduler) {
     ts_timer_register_functions(ctx);
-    ts_task_register_functions(ctx);
+    if (ts_task_register_functions(ctx) != 0) {
+      toad_script_free(ctx);
+      return NULL;
+    }
     ts_worker_register_functions(ctx);
   }
 
@@ -1336,10 +1285,6 @@ int toad_script_run(toad_script_ctx_t *ctx, const char *script) {
   }
   clear_error(ctx);
 
-  if (ts_script_prepare_expr(ctx, script) != 0) {
-    ts_env_unlock(ctx);
-    return -1;
-  }
   result = ts_memory_finish_run(ctx, toad_script_run_ast(ctx, script));
   ts_env_unlock(ctx);
   return result;
@@ -1375,15 +1320,11 @@ int toad_run(toad_script_ctx_t *ctx, const char *script) {
   ctx->env.curr_loop_iterations = 0;
   ctx->env.curr_recursion = 0;
 
-  if (ts_script_prepare_expr(ctx, script) != 0) {
-    ts_env_unlock(ctx);
-    return -1;
-  }
 
   ret = ts_ast_run_script_value(ctx, script, &result_value);
-  if (!ctx->env.aborted && ctx->expr) {
-    int is_block = ctx->expr->type == TOAD_NODE_BLOCK;
-    int empty_block = is_block && ctx->expr->data.block.count == 0;
+  if (ret == 0 && ctx->prepared) {
+    int is_block = ctx->prepared->root->type == TOAD_NODE_BLOCK;
+    int empty_block = is_block && ctx->prepared->root->data.block.count == 0;
     if (!empty_block) {
       ts_print_value(&result_value, 1);
       printf("\n");
@@ -1401,60 +1342,55 @@ int toad_script_run_and_print(toad_script_ctx_t *ctx, const char *script) {
 }
 
 toad_script_compiled_t *toad_script_compile(toad_script_ctx_t *ctx, const char *script) {
-  if (!ctx) return NULL;
+  if (!ctx || atomic_load_explicit(&ctx->closing, memory_order_acquire)) return NULL;
+  toad_script_compiled_t *compiled = NULL;
+  toad_node_t *ast = NULL;
+  ts_env_lock(ctx);
+  if (ctx->waiting_for_async) goto done;
+  if (ctx->memory_exhausted) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_STATE, "memory policy: context is exhausted and must be recreated");
+    goto done;
+  }
   if (!script) {
     set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "script is NULL");
-    return NULL;
+    goto done;
   }
-
-  clear_error(ctx);
-
-  toad_node_t *ast = toad_script_parse_with_error(ctx, script);
-  if (!ast) {
-    return NULL;
-  }
-
+  ast = toad_script_parse_with_error(ctx, script);
+  if (!ast) goto done;
   if (toad_validate(ast, &ctx->env, ctx->error_msg, sizeof(ctx->error_msg)) != 0) {
     ctx->error_code = TOAD_SCRIPT_ERROR_VALIDATE;
-    toad_free(ast);
-    return NULL;
+    goto done;
   }
-
-  toad_script_compiled_t *compiled =
-      (toad_script_compiled_t *)malloc(sizeof(toad_script_compiled_t));
+  size_t bytes = mem_pool_total_allocated(ast->arena);
+  if (bytes > SIZE_MAX - sizeof(*compiled) ||
+      bytes + sizeof(*compiled) > ctx->memory_policy.max_context_bytes) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "compiled AST exceeds context quota");
+    goto done;
+  }
+  compiled = (toad_script_compiled_t *)calloc(1, sizeof(*compiled));
   if (!compiled) {
     set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "Out of memory");
-    toad_free(ast);
-    return NULL;
+    goto done;
   }
-  compiled->source = strdup(script);
-  if (!compiled->source) {
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "Out of memory");
-    toad_free(ast);
-    free(compiled);
-    return NULL;
-  }
-  toad_free(ast);
+  compiled->program.root = ast;
+  compiled->program.bytes = bytes + sizeof(*compiled);
+  ast = NULL;
+done:
+  if (ast) toad_free(ast);
+  ts_env_unlock(ctx);
   return compiled;
 }
 
 int toad_script_exec(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled) {
-  int result;
-  if (!ctx) return -1;
-  if (atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
-  if (!compiled || !compiled->source) {
-    set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "compiled script is NULL");
-    return -1;
-  }
-
+  if (!ctx || atomic_load_explicit(&ctx->closing, memory_order_acquire)) return -1;
   ts_env_lock(ctx);
-  if (ctx->memory_exhausted) {
-    set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
-              "memory policy: context is exhausted and must be recreated");
-    ts_env_unlock(ctx);
-    return -1;
+  int result = -1;
+  if (!compiled) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "compiled script is NULL");
+  } else if (!ctx->waiting_for_async) {
+    clear_error(ctx);
+    result = ts_ast_run_compiled_locked(ctx, compiled);
   }
-  result = ts_memory_finish_run(ctx, toad_script_run_ast(ctx, compiled->source));
   ts_env_unlock(ctx);
   return result;
 }
@@ -1466,7 +1402,7 @@ bool toad_script_value_as_bool(toad_value_t val) {
   case TOAD_VAL_INTEGER:
     return val.data.integer != 0;
   case TOAD_VAL_NUMBER:
-    return fabs(val.data.number) > 1e-9;
+    return val.data.number != 0 && !isnan(val.data.number);
   case TOAD_VAL_STRING:
     return val.data.string.len > 0;
   case TOAD_VAL_BYTES:
@@ -1496,7 +1432,7 @@ bool toad_script_value_as_bool(toad_value_t val) {
 
 void toad_script_compiled_free(toad_script_compiled_t *compiled) {
   if (!compiled) return;
-  free(compiled->source);
+  toad_free(compiled->program.root);
   free(compiled);
 }
 
@@ -1509,23 +1445,8 @@ int toad_script_run_file(toad_script_ctx_t *ctx, const char *filename) {
   }
 
   clear_error(ctx);
-  fs_buf_t buf;
-  if (fs_read_file(filename, &buf) != 0) {
-    set_error(ctx, TOAD_SCRIPT_ERROR_IO, "run_file: failed to read file");
-    return -1;
-  }
-
-  /* Ensure null-termination */
-  char *script = (char *)malloc(buf.len + 1);
-  if (!script) {
-    fs_buf_free(&buf);
-    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, "run_file: out of memory");
-    return -1;
-  }
-
-  memcpy(script, buf.base, buf.len);
-  script[buf.len] = '\0';
-  fs_buf_free(&buf);
+  char *script = ts_read_source(ctx, filename, 0);
+  if (!script) return -1;
 
   if (ts_push_script_dir(ctx, filename, &prev_dir) != 0) {
     free(script);
@@ -1539,25 +1460,47 @@ int toad_script_run_file(toad_script_ctx_t *ctx, const char *filename) {
   return ret;
 }
 
-void toad_script_bind_num(toad_script_ctx_t *ctx, const char *name, double value) {
-  if (!ctx) return;
+static int ts_bind_value(toad_script_ctx_t *ctx, const char *name, toad_value_t value) {
+  if (!ctx) return -1;
   ts_env_lock(ctx);
-  toad_value_t v = {TOAD_VAL_NUMBER, .data.number = value};
-  toad_env_set(&ctx->env, name, v);
+  int rc = -1;
+  toad_env_t *env = &ctx->env;
+  if (ctx->memory_exhausted) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
+              "memory policy: context is exhausted and must be recreated");
+    goto done;
+  }
+  /* A callback must keep the running script's flow and budget counters. */
+  if (!ctx->active_program && ctx->env_lock_depth == 1 && !ctx->waiting_for_async) {
+    clear_error(ctx);
+    if (env->aborted || env->flow != toad_FLOW_NORMAL) ts_ast_reset_env_state(ctx);
+  } else if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+    goto done;
+  }
+  if (!name || !*name || value.type == TOAD_VAL_NULL ||
+      (value.type == TOAD_VAL_VECTOR && (!value.data.vector.data || !value.data.vector.size ||
+                                        value.data.vector.size > SIZE_MAX / sizeof(double)))) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT, "Invalid binding name or value");
+  } else if (toad_env_assign(env, name, value)) {
+    rc = 0;
+  } else if (env->aborted) {
+    set_error(ctx, TOAD_SCRIPT_ERROR_OOM, env->error_msg);
+  } else {
+    set_error(ctx, TOAD_SCRIPT_ERROR_ARGUMENT,
+              env->flow == toad_FLOW_THROW ? env->error_msg : "Cannot reassign a constant");
+  }
+done:
   ts_env_unlock(ctx);
+  return rc;
+}
+
+void toad_script_bind_num(toad_script_ctx_t *ctx, const char *name, double value) {
+  (void)ts_bind_value(ctx, name, toad_val_num(value));
 }
 
 void toad_script_bind_str(toad_script_ctx_t *ctx, const char *name, const char *value) {
-  if (!ctx || !name || !value) return;
-  ts_env_lock(ctx);
-  toad_value_t owned;
-  if (toad_value_copy_to_env(toad_val_str(vstr_from_cstr(value)), &ctx->env,
-                               &owned) != 0) {
-    ts_env_unlock(ctx);
-    return;
-  }
-  toad_env_set(&ctx->env, name, owned);
-  ts_env_unlock(ctx);
+  (void)ts_bind_value(ctx, name, value ? toad_val_str(vstr_from_cstr(value))
+                                      : (toad_value_t){.type = TOAD_VAL_NULL});
 }
 
 double toad_script_get_num(toad_script_ctx_t *ctx, const char *name) {
@@ -1579,16 +1522,7 @@ toad_script_error_code_t toad_script_get_error_code(toad_script_ctx_t *ctx) {
 }
 
 int toad_script_bind_vec(toad_script_ctx_t *ctx, const char *name, const double *data, size_t len) {
-  if (!ctx || !name || !data || len == 0) return -1;
-  ts_env_lock(ctx);
-  toad_value_t owned;
-  if (toad_value_copy_to_env(toad_val_vec((double *)data, len), &ctx->env, &owned) != 0) {
-    ts_env_unlock(ctx);
-    return -1;
-  }
-  toad_env_set(&ctx->env, name, owned);
-  ts_env_unlock(ctx);
-  return 0;
+  return ts_bind_value(ctx, name, toad_val_vec((double *)data, len));
 }
 
 int toad_script_get_vec(toad_script_ctx_t *ctx, const char *name, const double **data, size_t *len) {

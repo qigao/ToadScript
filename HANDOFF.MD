@@ -31,6 +31,288 @@
   成功；上述 `verify_wasm.py` 通过。测试文件 `test_script_ast*` 与
   `test_script_cflow_ast_kernel` 已按 AST 后端命名（原 MIR 内部目标与用例已移除）。
 
+## 原生 AST 的生命周期与性能基准
+
+函数返回容器、循环覆盖闭包和重复载入源码时曾保留不再使用的分配。
+准备槽、兼容缓存和执行中的 import 现在共享程序所有权，AST arena 与源码只记账一次。
+函数定义持有自己的函数体，活动调用和函数值保持定义有效，替换无引用绑定时回收旧值。
+CFlow 根据当前词法环境解析管线输入，函数形参保留在该次调用的局部环境。
+AddressSanitizer 放大了求值器和前缀表达式解析器的栈帧。求值按节点类型分派到独立的
+辅助函数，前缀运算符改为迭代处理，并保留既有解析深度上限。
+
+早期复测入口是 `slate test --preset benchmarks --label benchmark`。
+当前四入口的结果见[完整基准和持续运行](#windows-x64-上的完整基准和持续运行)。
+当时的 `bench_script_ast` 在同一个 AST 后端测量热源码、兼容 API 缓存命中和已准备 AST 的执行；
+首次准备在新上下文中单独计量，计时仅包含 `toad_script_compile_ast`。
+每个用例在计时前核对三种入口的结果，执行失败或结果不一致时返回非零状态。
+
+Windows 11 x64，AMD Ryzen 9 7940HX，LLVM-MinGW Release。完整基准 4/4 通过。
+每次脚本执行的平均耗时如下。
+
+| 用例 | 热源码 `run` | AST 缓存 `run_jit` | 已准备 `exec_ast` | 首次准备 |
+|---|---:|---:|---:|---:|
+| 短算式，10 万次测量 | 1.373 µs | 0.746 µs | 0.636 µs | 4.350 µs |
+| 10 万次数值累加，100 次测量 | 96.83 ms | 125.39 ms | 112.67 ms | 22.117 µs |
+| 10 万次继承方法调用，20 次测量 | 1.801 s | 2.025 s | 1.821 s | 16.920 µs |
+
+独立进程用 Release `toad.exe --eval 'print(42);'` 计量，从启动到退出。先预热
+5 次，记录 40 次，中位数 7.307 ms，P95 8.493 ms。长循环每个用例先预热 1 次，
+记录 5 次独立进程的中位数，脚本输出核对最终迭代数。峰值工作集另由 Windows
+`PeakWorkingSet64` 采样，单位为 MiB。
+
+| 循环体 | 100 万次耗时中位数 | 2.5 万次峰值 | 100 万次峰值 |
+|---|---:|---:|---:|
+| `n+=1;` | 0.748 s | — | — |
+| `v=f();`，`f` 返回 `map {a:1}` | 3.671 s | 5.57 | 5.57 |
+| `v=f();`，`f` 返回 `list(1,2,3)` | 2.682 s | 5.50 | 5.48 |
+| `v=f(i);`，`f(x)` 返回 `y=>x+y` | 3.487 s | 5.59 | 5.59 |
+
+普通测试和 Windows AddressSanitizer 测试各通过 63 个目标，Release 构建及浏览器
+WASM 测试通过。Windows ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+这组历史结果限于已测路径和机器。历史 MIR-JIT 同机对照尚未执行。
+后续 MSVC 配置与验证见[双工具链验证](#windows-双工具链的-ast-验证)。
+
+## 语法与 AST 执行回归
+
+- 赋值和解构在右侧正常完成后提交，嵌套的抛出表达式保留先发生的异常。
+  `const` 在当前作用域绑定，直接赋值、解构和 CFlow 快路径均拒绝重赋值。
+- 成员调用先求值接收者，参数可能改写绑定时保持接收者有效。首轮 ASan
+  回归定位到 legacy 流曾自行释放 `filter`、`map`、`count` 的接收者。
+  当时将临时接收者的释放统一到分派层。
+- `switch` 消费自身的 `break`。默认参数按顺序读取当前调用的形参和闭包捕获，
+  失败后直接传播。普通脚本只为尚无绑定的名称提供前向定义，同名覆盖在执行到
+  声明时生效。
+- 三元两侧接受同样的表达式，箭头函数可使用赋值表达式作为函数体，词法与解析
+  合作识别有符号整数的最小值。浮点相等、除法和取余留给执行后端处理，分别
+  保持原生运行时和浏览器 AOT 的浮点规则。
+- Windows LLVM-MinGW 验证通过。普通和 AddressSanitizer 套件各 63 个目标，
+  Release 构建通过，`slate test --preset wasm-tests --label wasm` 通过 1 个目标。
+  ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+
+## 移除 Engine 旧流执行路径
+
+- 已准入的数值和文本管线由 CFlow 执行。Engine 仍构造流值，并按
+  `stream.<source_kind>.<method>` 调用显式注册的 provider。其他流方法抛出
+  `Unsupported stream method`，未捕获时由脚本入口返回运行时错误。
+- 依赖旧实现的捕获或副作用回调、动态 `reduce` seed、记录和异构列表管线、
+  `forEach`、裸文本 `lines/split` 及通用文本变换现在报错。
+  需要扩展这些用法时，在 CFlow 或对应 provider 中定义准入和执行语义。
+- 表达式位置的已准入数值 `map/filter` 复用 CFlow 物化入口。回归覆盖跨语句
+  流值、函数实参、provider 分发，以及失败时保留赋值目标且不运行回调。
+- Windows LLVM-MinGW 验证。`slate test --preset tests` 和
+  `slate test --preset asan-tests` 各通过 63 个目标，`release` 构建通过，
+  `slate test --preset wasm-tests --label wasm` 通过 1 个目标。
+  `slate test --preset benchmarks --label benchmark --filter bench_script_cflow`
+  通过。Windows ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+
+## CFlow 流工厂的调用边界
+
+- `stream.of(xs)` 和 `xs.stream()` 原先在赋值位置会物化为 CFlow 流值，
+  直接用作返回值或实参时走 Engine 构造器，后续 `count()` 无法准入。
+  赋值与调用表达式现在复用同一套终结及物化入口，源仍需满足 CFlow 的数值准入条件。
+- 数值 `stream.of` 和文本 `stream.text` 的匹配使用当前词法环境。存在同名
+  `stream` 值时由普通成员分派调用其方法。
+- 修改前两个新增 TinyTest 用例均失败，修改后 CFlow 四个目标通过。
+  Windows LLVM-MinGW 的常规及 ASan 套件各通过 63 个目标，Release 构建通过，
+  `wasm-tests` 和 `bench_script_cflow` 各通过 1 个目标。
+  Windows ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+
+## CFlow 文本输入的所有权与异常
+
+- `split` 先求值文本，再求值分隔符。分隔符求值可以替换文本绑定，
+  因此 CFlow 在求值分隔符前 retain 借用的文本，完成同步切分和结果复制后
+  统一释放。回归验证替换绑定时仍按原文本产生 token。
+- CFlow 识别求值器已有的 `throw` 并将它交给原异常处理路径。
+  之前脚本捕获异常后返回成功，宿主的错误码却仍为 `TOAD_SCRIPT_ERROR_RUNTIME`。
+  回归同时检查原异常值、失败的赋值、捕获后宿主状态和未捕获异常的返回值。
+- Windows LLVM-MinGW 常规和 ASan 套件各通过 63 个目标，
+  `slate build --preset release`、`slate test --preset wasm-tests --label wasm`、
+  `slate test --preset benchmarks --label benchmark --filter bench_script_cflow`
+  均通过。ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+
+## CFlow 数值回调异常与一元运算
+
+- 数值回调在局部环境抛出异常时，CFlow 将异常值复制到调用方后释放局部环境。
+  除零异常的字符串可能借用局部错误缓冲区，因此仅传播控制流和错误消息
+  会让捕获变量得到 `null`。回归同时验证原赋值保持、捕获后的管线和宿主错误码。
+- AST 将一元 `!`、`+`、`-` 表示为无左操作数的节点。CMeta 准入分析
+  对这些节点沿用实际操作数的效果，避免把合法数值回调判为未知效果。
+- 两个回归用例修改前均失败。修改后 `slate test --preset tests` 通过
+  63 个目标，`slate build --preset release`、`slate test --preset wasm-tests --label wasm`
+  和 `slate test --preset benchmarks --label benchmark --filter bench_script_cflow`
+  通过。`slate test --preset asan-tests --filter cflow` 通过 4 个目标。
+- 完整 ASan 套件通过 62 个目标，`test_script_task` 的容器结果配额用例
+  达到轮询上限后仍有 1 个活动任务。单独运行
+  `slate test --preset asan-tests --filter test_script_task` 通过该目标，耗时约
+  29.6 秒。Windows ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+
+## AST 列表增长与任务配额回归
+
+- 上一节的 `test_script_task` 超时发生在构造 600 个带字符串的 map 时。
+  `list.push` 在每次追加时复制已有列表，复杂实参还会触发接收者复制。
+  变量表也会为每次写入重建整表快照。现在 CSTL 哈希表直接持有绑定，
+  闭包捕获、导入、内存记账和销毁读取同一张表。绑定复制失败时保留旧值或撤销新项。
+- `push` 在参数求值后查找可写绑定，先复制新增项再扩容。前置参数、
+  下标接收者及 `for-in` 输入跨越可能改写绑定的执行时保留独立值。
+  `first(xs, xs.push(5))` 在原实现的四元素列表上读取首项失败，现已通过。
+  下标在转换为 `size_t` 前检查范围，避免 `4294967296` 被窄化为零。
+- Windows LLVM-MinGW 的 `slate test --preset tests` 和
+  `slate test --preset asan-tests` 均通过 63/63。ASan 使用
+  `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。配额用例保留原负载和等待上限，
+  新增超额及释放后内存归零断言，在最终 ASan 全套中耗时 173.84 ms。
+  `slate build --preset release` 和 `slate test --preset wasm-tests --label wasm` 通过。
+- `slate test --preset benchmarks --target bench_script --label benchmark`
+  的 `list.push 600 maps (prepared AST)` 每批执行一次已准备的脚本，
+  每个 map 携带 256 字节字符串。各测 5 批，修改前平均 2751.615 ms
+  （1878.190–5072.177 ms），修改后平均 5.336 ms（4.706–5.942 ms）。
+  `slate test --preset benchmarks --label benchmark --filter bench_script_cflow` 和
+  `slate test --preset benchmarks --label benchmark --filter bench_script_ast`
+  均通过。完整 AST 基准在预热后对比热源码、AST 缓存和已准备 AST 的结果。
+
+## AST 写入、暂停和泛型签名的回归定位
+
+- 若 `x.rows[0] += ...` 在右侧替换 `x.rows` 后仍写中了新数组，先检查写入选择和
+  提交之间的版本。分配器可能把旧地址分给新数组。字段按实际声明者跟踪版本，
+  列表和记录只在选中的路径上记写入。相邻字段的更新不应取消原写入。
+  `test_script_ast` 同时覆盖普通执行、`yield` 暂停、提前返回和异常。
+- 展开迭代器结果时，列表容量和元素归属由 `toad_list_push` 维护。直接增长
+  `items` 会脱离原存储及其释放协议。暂停在解构默认值时，迭代器、当前项和
+  暂存写入都属于生成器。显式退出由内向外关闭并运行 `finally`，回收废弃对象
+  时只释放引用。对应的释放测试预热 16 轮后重复 1,024 轮，另保留一个实例恢复。
+- `Promise.allSettled` 的两种结果有不同字段。类型检查按 `status` 区分分支，
+  不能把所有结果合成一行无条件存在的 `value` 和 `reason`。普通类中只有参数注解
+  的方法仍由运行时选择重载，带返回注解或泛型参数的方法还需检查调用点。
+- ASan 曾在无效泛型调用上报告 `tc_specialize` 返回局部 `invocation` 后继续读取。
+  失败时立即返回，避免把调用栈上的临时签名当作持久结果。比较泛型方法要区分
+  类参数、方法参数、本地映射键和 `infer` 名称。绑定依声明顺序匹配，不能假定
+  接口和实现用相同的名称。
+- 验证类型保存时把定义和调用拆成两次 `toad_script_run`。第二次可能只有
+  `inputs.filter(has)`，没有类型语法。验证器需要读取保留的数组注解和回调签名，
+  并把推断出的类型实参存到本次调用点。多次合并运行同一段源码无法覆盖这条路径。
+- 已验证的递归类型通过 `result` 指回当前形状。复制 AST 和为 worker 计算键时，
+  只沿当前路径查找祖先，复制到新 arena 后要重建引用。宿主计数若仍把它当树，
+  在 worker 执行前就会栈溢出。`test_script_worker_pool` 对两份独立 AST 验证一次
+  编译、一次命中，`test_script_host_module` 在 6 和 7 个节点的限额两侧验证计数。
+  两个目标在普通和 ASan 构建下均通过。
+- Windows LLVM-MinGW 的 `slate test --preset tests` 和 `slate test --preset asan-tests`
+  均通过 63/63，ASan 使用 `ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`。
+  `slate build --preset release` 和 `slate test --preset wasm-tests --label wasm` 通过。
+
+## Promise 构造、回调和长时复用
+
+- 若连续调用异步执行器后在任务容量附近报满，检查执行器自身返回的私有句柄。
+  用户只能消费构造器的结果，调度器要自动回收执行器任务。未完成时抛出的错误
+  会拒绝构造器结果。`test_script_task` 在容量 4 下连续执行同一计划 128 次。
+- `resolve(x)` 之后立即调用 `Promise.race([p, 7])` 应能观察已完成的普通值。
+  待定任务只保留槽位，第一次完成直接发布普通值。接管运行中的任务时才调度等待，
+  接管前沿依赖检查环。取消和重复完成不应重用已释放的任务编号。
+- 若跨程序的 `then<T>` 接受错误类型，分别检查回调的泛型实参和最终值的类型约束。
+  提交时把具体类型与位置复制到任务内存池，在消费源句柄或调用执行器前检查配额。
+  直接对最终值检查也覆盖省略成功回调和传 `null` 的情况。`test_script_task` 在
+  释放编译计划后再完成递归记录和嵌套任务，并验证 96 KiB 配额失败后仍能使用原句柄。
+- Windows x64、LLVM-MinGW 的 `bench_script_ast` 用同一组脚本交替运行两个构建 20 轮。
+  对照版本用脚本闭包检查构造结果和转发带类型回调，改动后由任务保存类型并直接调用。
+  表中时间为公开 `exec` 每次执行 64 项的毫秒中位数。下降比例按
+  `1 − median(新耗时 / 旧耗时)` 逐对计算。每次测量 100 次，预热 5 次。
+
+| 工作负载 | 对照 ms | 改动后 ms | 配对耗时下降 | 更快轮数 |
+|---|---:|---:|---:|---:|
+| Promise Construction | 0.8730 | 0.7647 | 13.1% | 20/20 |
+| Deferred Promise | 1.1257 | 0.9328 | 15.7% | 20/20 |
+| Typed Promise Chain | 1.6776 | 1.2177 | 28.0% | 20/20 |
+| Promise Chain | 1.1200 | 1.1130 | 0.8% | 13/20 |
+
+对照组还包括 1,000 个元素的 `Explicit Array Results`，配对耗时增加 0.5%。
+两版合计 200 次工作负载结果都与独立参考值相符。四个入口共 800 组
+`context_bytes` 在预热与结束时相同。测量范围是 AST 实现的这次局部改动，
+无法推算历史 MIR-JIT 的相对速度、进程总内存或任意时长的稳定性。
+
+## 传统循环的捕获与更新
+
+- 同一个 `for` 初始化列表的名称要一起保留，再从左到右求初始值。第一个条件判断前
+  就需要分离已经被初始化表达式捕获的 `let`。普通解释器和生成器共用
+  `eval_for_bindings`，以免恢复后在错误的迭代上执行更新。
+- 未捕获局部变量时，按声明列表逐个查表不会产生新绑定。`share_binding` 在把任意
+  局部变量提升到共享槽时设置作用域标志。没有提升记录才可以省略本轮查表。
+  标志在该作用域的剩余时间一直有效，所以后续仍按原规则检查每个名字。
+  `test_script_ast` 同时覆盖初始化时、普通循环中途和生成器恢复后的首次捕获。
+- 在 LLVM-MinGW 的 `Loop Binding Pair` 中对比有无这项检查的两个构建，每次
+  10,000 轮循环，预热 3 次后测量 50 次。交替对照 20 轮，公开 `exec` 每次耗时
+  中位数从 5.166 ms 到 4.860 ms，配对耗时下降 3.9%，17 轮更快。`Closure Updates`
+  在相同入口有 13 轮更快。不能据此推断每一种闭包负载都会加速。
+
+## Windows x64 上的完整基准和持续运行
+
+两套工具链各通过 4/4 个基准目标。用 `slate test --preset benchmarks --label benchmark`
+或在下文的 MSVC 环境中执行
+`slate test --preset benchmarks-msvc --build-dir out/msvc-benchmarks-qualification --label benchmark`。
+每套完整的 `bench_script_ast` 在 48 个工作负载上计时执行 504,080 次、
+冷准备 1,440 次。每个负载使用相互独立的上下文轮换四个入口。
+每批检查参考结果，192 组上下文的预热和结束字节数一致，结束时活动任务和任务字节均为零。
+以下是完整套件中每次 `toad_script_exec` 的平均耗时，计划编译在计时区间外。
+
+| 工作负载 | LLVM-MinGW | MSVC |
+|---|---:|---:|
+| 短算式 | 0.419 µs | 0.526 µs |
+| 10 万次数值累加 | 27.965 ms | 36.986 ms |
+| 10 万次继承方法调用 | 115.231 ms | 153.775 ms |
+| 1,000 个宿主输入，声明、筛选、映射和归约 | 0.840 ms | 1.063 ms |
+| 64 次 `then<number>(id)` | 1.148 ms | 1.268 ms |
+
+另用 LLVM-MinGW 分别按名称过滤基准，在独立进程中交替测量 20 轮，每轮交换启动顺序。
+对照是改动前用闭包校验和转发 Promise 的本地 AST 构建。新版同时包含直接调度、
+宿主输入声明和循环捕获优化。各次 `then` 均单独等待。
+按上文同一配对公式，`exec` 的泛型回调、构造、延后完成
+分别节省 26.8%、11.5%、15.2% 的时间，均为 20 轮更快。双变量循环节省 2.8%。
+`then(id)` 普通回调耗时增加 2.9%（7 轮更快），显式数组结果增加 1.1%（8 轮更快）。
+280 次负载检查均符合参考值。分项进程的分配历史和完整套件不同，应在同一测量方式内比较。
+
+短命进程另用 PowerShell 7.5 的 `Process.Start` 和 `WaitForExit` 测量 Release CLI。
+每次启动新进程，重定向输出，核对退出码为零、标准错误为空、输出为 `42`。
+每个命令预热 5 次，再交替测量 50 轮，P95 取升序第 48 个值。
+下表包含启动、加载库、解析、执行、输出及退出时间，系统文件缓存已预热。
+
+| 命令 | LLVM-MinGW 中位数 / P95 | MSVC 中位数 / P95 |
+|---|---:|---:|
+| `toad --eval 'print(42);'` | 15.62 / 20.70 ms | 15.21 / 18.72 ms |
+| `toad --file examples/typed_pipeline.toad` | 17.36 / 27.61 ms | 16.41 / 20.68 ms |
+
+持续运行用 LLVM-MinGW 的
+`bench_script_ast.exe --filter "Typed Session Reuse" --iterations 2500000`。
+四个入口各自预热 16 次，再各计时 250 万次，进程共用时 558.035 秒。
+`run`、`run_jit`、`exec_ast` 和 `exec` 每次平均耗时分别为 58.304、57.630、
+52.292 和 54.974 µs。`exec` 的 P95 为 59.384 µs，样本是每批 25,000 次的
+平均耗时。400 批结果均为 42，每批结束时活动任务数和任务字节均为零，
+前三个入口的 `context_bytes` 保持 56,875，`exec` 保持 19,604。
+
+从另一个进程每秒读取一次 Windows 的 `PrivateMemorySize64`、`WorkingSet64`
+和 `HandleCount`。549 个样本的私有内存范围是 2.867 到 2.969 MiB，
+首尾各 10 个采样的中位数为 2.969 和 2.867 MiB。工作集范围是 2.422 到 7.574 MiB，
+句柄数始终为 123。采样会漏掉瞬时峰值。该结果仅覆盖这段脚本和这次运行时长，
+不能据此承诺内存安全、无泄漏或多日运行的稳定性。
+
+## Windows 双工具链的 AST 验证
+
+- 当 `tests-msvc` 的 doctor 报缺少 `TURBOSCRIPT_MSVC_SALTS_BASE_ROOT` 时，
+  检查是否只恢复了 LLVM-MinGW。此次用 `slate exec sync-deps -- --local --rid windows-x64 --profile windows-msvc-x64 --destination build/dependencies-msvc-0.1.17 --output-env build/msvc-environment-0.1.17.json`
+  单独恢复了匹配 `x64-windows` 的已锁定依赖。在当前进程中按 `.env.example`
+  为回执里的 SDK 根目录和 `VCPKG_INSTALLED_DIR` 加上 `TURBOSCRIPT_MSVC_` 前缀，
+  同步使用本次恢复的 `TURBOSCRIPT_RE2C_ROOT` 和各工具的 `bin` 路径。
+  不需要覆盖机器上现有的 LLVM-MinGW 设置。SDK 版本变化时选用新的恢复和构建目录。
+- MSVC 包含 Windows SDK 头文件后，局部标识符 `small` 可能被宏替换成类型关键字。
+  处理调用参数时用 `use_inline_args` 表达缓冲区选择。MSVC 19.44 下
+  `slate doctor --preset tests-msvc --build-dir out/msvc-qualification` 通过。
+  同一目录的 `slate test --preset tests-msvc --build-dir out/msvc-qualification` 通过
+  63/63，`slate build --preset release-msvc --build-dir out/msvc-release-qualification` 成功。
+- `declare const` 在类型检查时为已有绑定声明输入契约。变量读取可能发生在缓存计划、
+  逃逸函数、生成器或 CFlow 数值源中。CFlow 直接读变量表，物化前也要检查声明。
+  区分声明与引用，避免把 `let copy = input` 错当成只读声明。`test_script_ast`
+  验证多上下文重用、跨程序读取和常量写入，`test_script_cflow_runtime` 验证元组长度改变后
+  不能提交错误的结果。两项在 LLVM-MinGW、ASan 和 MSVC 下均通过。
+- 两套 Release CLI 各运行了 78 个选定的中英文文档片段和 9 份离线示例，均成功。
+  `examples/typed_pipeline.toad` 输出 42。两套基准程序的 `--iterations` 均接受 5 组
+  有效参数，13 组无效参数以状态码 2 退出，无匹配的过滤条件以状态码 1 退出。
+
 ## 浏览器数值 AOT
 
 生成 C 时，MIR 的 `MIR_LABEL` 指令报告 `nops == 0`，但标签编号放在

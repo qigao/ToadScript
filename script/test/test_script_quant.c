@@ -459,6 +459,7 @@ spec("toad_script_quant") {
       check((fs_write_file(module_path, &buf)) == (0));
 
       snprintf(script, sizeof(script),
+               "var load_count = 0; "
                "var m1 = import(\"%s\"); "
                "var m2 = import(\"%s\"); "
                "var f = m1.add1; "
@@ -495,18 +496,174 @@ spec("toad_script_quant") {
                "var f = mod.add_secret; "
                "var out = f(3); "
                "var exported_shared = mod.shared; "
-               "var global_shared = shared; "
-               "var leaked_secret = secret;",
+               "var global_shared = shared;",
                module_path);
 
       check((toad_script_run(ctx, script)) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "out")) - (double)(8.0)) <= (double)(0.001));
       check(fabs((double)(toad_script_get_num(ctx, "exported_shared")) - (double)(99.0)) <= (double)(0.001));
       check(fabs((double)(toad_script_get_num(ctx, "global_shared")) - (double)(7.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "leaked_secret")) - (double)(0.0)) <= (double)(0.001));
+      check_equal(toad_script_run(ctx, "var leaked_secret = secret;"), -1);
+      check_contains(toad_script_get_error(ctx), "Undefined variable 'secret'");
 
       check((fs_unlink(module_path)) == (0));
       toad_script_free(ctx);
+    }
+  }
+
+  describe("Static script modules") {
+    static toad_script_ctx_t *ctx;
+    before_each() {
+      ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+    }
+    after_each() { toad_script_free(ctx); }
+
+    it("exports every declared binding from one statement including nested patterns") {
+      char path[128], code[512];
+      ts_test_make_name(path, sizeof(path), "_export_list", ".toad");
+      const char *src =
+          "export const base=39,[n,{value:extra}]=[1,{value:2}],total=base+n+extra;"
+          "export let x:number=40,y:number=x+2;export var first=base,second=y;";
+      fs_buf_t buf = fs_buf_init((char *)src, strlen(src));
+      check_equal(fs_write_file(path, &buf), 0);
+      snprintf(code, sizeof(code),
+               "import {base,n,extra,total,x,y,first,second} from './%s';"
+               "a=base+n+extra;b=total;c=x+y-40;d=first+second-39;", path);
+      int rc = toad_script_run(ctx, code);
+      check_equal(fs_unlink(path), 0);
+      if (rc) fprintf(stderr, "Declaration exports: %s\n", toad_script_get_error(ctx));
+      check_equal(rc, 0);
+      check_equal(toad_script_get_num(ctx, "a"), 42.0);
+      check_equal(toad_script_get_num(ctx, "b"), 42.0);
+      check_equal(toad_script_get_num(ctx, "c"), 42.0);
+      check_equal(toad_script_get_num(ctx, "d"), 42.0);
+    }
+
+    it("resolves named, namespace and default imports from one isolated instance") {
+      char path[128], code[1024];
+      ts_test_make_name(path, sizeof(path), "_ts_static", ".toad");
+      const char *src =
+          "export {twice as doubleIt, answer};"
+          "let state = 1; const answer = 40;"
+          "export function bump(n:number):number { state+=n; return twice(state); }"
+          "function twice(n:number):number { return n*2; }"
+          "export default function get(){return state;}"
+          "export const precise = 9007199254740993;";
+      fs_buf_t buf = fs_buf_init((char *)src, strlen(src));
+      check_equal(fs_write_file(path, &buf), 0);
+      snprintf(code, sizeof(code),
+               "let state=200; first=advance(2);"
+               "import read, {bump as advance, answer, doubleIt, precise} from './%s';"
+               "import * as mod from '%s'; import '././%s';"
+               "second=mod.bump(1);same=read();total=answer+doubleIt(1);"
+               "exact=precise-9007199254740992;outside=state;",
+               path, path, path);
+      int rc = toad_script_run(ctx, code);
+      check_equal(fs_unlink(path), 0);
+      if (rc) fprintf(stderr, "%s\n", toad_script_get_error(ctx));
+      check_equal(rc, 0);
+      check_equal(toad_script_get_num(ctx, "first"), 6.0);
+      check_equal(toad_script_get_num(ctx, "second"), 8.0);
+      check_equal(toad_script_get_num(ctx, "same"), 4.0);
+      check_equal(toad_script_get_num(ctx, "outside"), 200.0);
+      check_equal(toad_script_get_num(ctx, "total"), 42.0);
+      check_equal(toad_script_get_num(ctx, "exact"), 1.0);
+      check_equal(toad_script_run(ctx, "later=advance(1);"), 0);
+      check_equal(toad_script_get_num(ctx, "later"), 10.0);
+      check_equal(toad_script_run(ctx, "advance=4;"), -1);
+      check_contains(toad_script_get_error(ctx), "constant");
+    }
+
+    it("detects cycles by resolved path and forgets failed loads") {
+      char a[128], b[128], first[320], second[320], code[320];
+      ts_test_make_name(a, sizeof(a), "_ts_a", ".toad");
+      ts_test_make_name(b, sizeof(b), "_ts_b", ".toad");
+      snprintf(first, sizeof(first), "import {n} from './%s';export const value=n+1;", b);
+      snprintf(second, sizeof(second), "import '././%s';export const n=41;", a);
+      snprintf(code, sizeof(code), "import {value} from '%s';out=value;", a);
+      fs_buf_t ab = fs_buf_init(first, strlen(first));
+      fs_buf_t bb = fs_buf_init(second, strlen(second));
+      check_equal(fs_write_file(a, &ab), 0);
+      check_equal(fs_write_file(b, &bb), 0);
+      int failed = toad_script_run(ctx, code);
+      char reason[512];
+      snprintf(reason, sizeof(reason), "%s", toad_script_get_error(ctx));
+      const char *fixed = "export const n=41;";
+      bb = fs_buf_init((char *)fixed, strlen(fixed));
+      check_equal(fs_write_file(b, &bb), 0);
+      int recovered = toad_script_run(ctx, code);
+      check_equal(fs_unlink(a), 0);
+      check_equal(fs_unlink(b), 0);
+      check_equal(failed, -1);
+      check_contains(reason, "cyclic");
+      if (recovered) fprintf(stderr, "%s\n", toad_script_get_error(ctx));
+      check_equal(recovered, 0);
+      check_equal(toad_script_get_num(ctx, "out"), 42.0);
+    }
+
+    it("rejects embedded NUL before evaluating any file prefix or resolving module names") {
+      char path[128], code[256];
+      ts_test_make_name(path, sizeof(path), "_ts_nul", ".toad");
+      char source[] = "marker=42;\0marker=99;";
+      fs_buf_t buf = fs_buf_init(source, sizeof(source)-1);
+      check_equal(fs_write_file(path, &buf),0);
+      check_equal(toad_script_run(ctx,"marker=1;"),0);
+      int file_rc = toad_script_run_file(ctx,path);
+      char message[512];
+      snprintf(message,sizeof(message),"%s",toad_script_get_error(ctx));
+      snprintf(code,sizeof(code),"import '%s';",path);
+      int import_rc = toad_script_run(ctx,code);
+      check_equal(fs_unlink(path),0);
+      check_equal(file_rc,-1);
+      check_contains(message,"embedded NUL");
+      check_equal(import_rc,-1);
+      check_contains(toad_script_get_error(ctx),"embedded NUL");
+      check_equal(toad_script_get_num(ctx,"marker"),1.0);
+      check_equal(toad_script_run(ctx,"import('core\\u0000x');"),-1);
+      check_contains(toad_script_get_error(ctx),"invalid module path");
+      check_equal(toad_script_run(ctx,"import_module('bad.toad\\x00x');"),-1);
+      check_contains(toad_script_get_error(ctx),"invalid module path");
+    }
+
+    it("rejects missing bindings, duplicate exports and non-script imports") {
+      char path[128], code[320];
+      ts_test_make_name(path, sizeof(path), "_ts_bad_exports", ".toad");
+      const char *src = "export const a=5; export {a};";
+      fs_buf_t buf = fs_buf_init((char *)src, strlen(src));
+      check_equal(fs_write_file(path, &buf), 0);
+      snprintf(code, sizeof(code), "import {a, missing} from '%s';", path);
+      int failed = toad_script_run(ctx, code);
+      char reason[512];
+      snprintf(reason, sizeof(reason), "%s", toad_script_get_error(ctx));
+      src = "export const a=5;";
+      buf = fs_buf_init((char *)src, strlen(src));
+      check_equal(fs_write_file(path, &buf), 0);
+      int missing = toad_script_run(ctx, code);
+      check_equal(fs_unlink(path), 0);
+      check_equal(failed, -1);
+      check_contains(reason, "duplicate");
+      check_equal(missing, -1);
+      check_contains(toad_script_get_error(ctx), "missing named export");
+      check_equal(toad_script_run(ctx, "value=a;"), -1);
+      check_contains(toad_script_get_error(ctx), "before initialization");
+      check_equal(toad_script_run(ctx, "import 'bad.ts';"), -1);
+      check_contains(toad_script_get_error(ctx), ".toad");
+    }
+
+    it("rejects malformed clauses and statement boundaries before execution") {
+      const char *bad[] = {
+          "let a=1 let b=2;", "1 2;", "let a=1 return a;", "let x=1 const y=2;",
+          "import {a as} from 'm.toad';", "import {a} 'm.toad';", "import a from a;",
+          "import * from 'm.toad';", "import {default} from 'm.toad';",
+          "export 42;", "export {x as};", "export default const a=1;",
+          "function f(){import 'x.toad';}", "if(true){export let x=1;}"};
+      for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); ++i) {
+        check_equal(toad_script_run(ctx, bad[i]), -1);
+        check_equal(toad_script_get_error_code(ctx), TOAD_SCRIPT_ERROR_PARSE);
+      }
+      check_equal(toad_script_run(ctx, "let a=1\nlet b=2\nout=a+b"), 0);
+      check_equal(toad_script_get_num(ctx, "out"), 3.0);
     }
   }
 
@@ -529,6 +686,147 @@ spec("toad_script_quant") {
       toad_script_free(ctx);
     }
 
+    it("keeps compiled syntax storage immutable across repeated string and slice operations") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      toad_script_compiled_t *plan = toad_script_compile(ctx,
+          "s='Hello world'.toUpper().substr(0,5).toLowerCase();"
+          "v=[10,20,22,40][1..3];answer=v[0]+v[1];");
+      check_not_null(plan);
+      size_t initial = mem_pool_total_used(plan->program.root->arena);
+      size_t allocated = mem_pool_total_allocated(plan->program.root->arena);
+      for (size_t i = 0; i < 2048; ++i) {
+        int rc = toad_script_exec(ctx, plan);
+        if (rc || toad_script_get_num(ctx, "answer") != 42.0) {
+          check_equal(rc, 0);
+          check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+          break;
+        }
+      }
+      check_equal(toad_script_get_str(ctx, "s"), "hello");
+      check_equal(mem_pool_total_used(plan->program.root->arena), initial);
+      check_equal(mem_pool_total_allocated(plan->program.root->arena), allocated);
+      toad_script_compiled_free(plan);
+      check_equal(toad_script_get_str(ctx, "s"), "hello");
+      toad_script_free(ctx);
+    }
+
+    it("executes alternating plans without recompiling or disturbing the prepared program") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      char source[] = "y=x+1;";
+      toad_script_compiled_t *plus = toad_script_compile(ctx, source);
+      memset(source, '?', sizeof(source) - 1);
+      toad_script_compiled_t *twice = toad_script_compile(ctx, "y=x*2;");
+      check_not_null(plus);
+      check_not_null(twice);
+      check_equal(toad_script_compile_ast(ctx, "y=42;"), 0);
+      toad_script_enable_jit_stats(ctx, 1);
+      uint64_t before = toad_script_get_jit_stats(ctx)->compile_count;
+      size_t bytes = ctx->ast_bytes;
+      check_equal(toad_script_exec(ctx, plus), -1);
+      check_contains(toad_script_get_error(ctx), "Undefined variable");
+      for (int i = 0; i < 256; ++i) {
+        toad_script_bind_num(ctx, "x", i);
+        check_equal(toad_script_exec(ctx, (i & 1) ? plus : twice), 0);
+        check_equal(toad_script_get_num(ctx, "y"), (double)((i & 1) ? i + 1 : i * 2));
+      }
+      check_equal(toad_script_get_jit_stats(ctx)->compile_count, before);
+      check_equal(ctx->ast_bytes, bytes);
+      check_equal(toad_script_exec_ast(ctx), 0);
+      check_equal(toad_script_get_num(ctx, "y"), 42.0);
+      toad_script_compiled_free(plus);
+      toad_script_compiled_free(twice);
+      toad_script_free(ctx);
+    }
+
+    it("keeps a compiled rolling calculation stable across a million rebound inputs") {
+      enum { BATCH = 4096, RUNS = 256 };
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "function create(){let level:number=0;"
+          "return (values:number[]):number=>{"
+          "for(let i=0;i<values.length;++i){level+=(values[i]-level)*0.125;}"
+          "return level;};}update=create();"),0);
+      toad_script_compiled_t *plan=toad_script_compile(ctx,"value=update(batch);");
+      check_not_null(plan);
+      toad_script_memory_stats_t warm={0}, end={0};
+      double samples[BATCH];
+      double expected=0.0;
+      for (int round=0;round<RUNS;++round) {
+        for (int i=0;i<BATCH;++i) {
+          int t=round*BATCH+i;
+          samples[i]=(double)((t*131+17)%4093-2046)/64.0;
+          expected+=(samples[i]-expected)*0.125;
+        }
+        check_equal(toad_script_bind_vec(ctx,"batch",samples,BATCH),0);
+        /* The script binding owns the input independently of the host. */
+        samples[BATCH-1]=0.0;
+        int rc=toad_script_exec(ctx,plan);
+        if (rc!=0) fprintf(stderr,"Batch %d failed: %s\n",round,toad_script_get_error(ctx));
+        check_equal(rc,0);
+        check_true(fabs(toad_script_get_num(ctx,"value")-expected)<1e-12);
+        if (round==3) check_equal(toad_script_get_memory_stats(ctx,&warm),0);
+      }
+      check_equal(toad_script_get_memory_stats(ctx,&end),0);
+      check_equal(end.context_bytes,warm.context_bytes);
+      check_equal(end.scratch_bytes,warm.scratch_bytes);
+      check_equal(end.task_bytes,warm.task_bytes);
+      toad_script_bind_str(ctx,"batch","wrong type");
+      check_equal(toad_script_exec(ctx,plan),-1);
+      check_contains(toad_script_get_error(ctx),"Type error");
+      double last=42.0;
+      check_equal(toad_script_bind_vec(ctx,"batch",&last,1),0);
+      check_equal(toad_script_exec(ctx,plan),0);
+      expected+=(last-expected)*0.125;
+      check_true(fabs(toad_script_get_num(ctx,"value")-expected)<1e-12);
+      toad_script_compiled_free(plan);
+      toad_script_free(ctx);
+    }
+
+    it("keeps typed plans independent of compilation contexts and escaping functions") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_compiled_t *plan = toad_script_compile(ctx,
+          "type Box={n:number};function add(box:Box):number{return box.n+x;}"
+          "let f=(n:number):number=>add({n:n});result=f(2);");
+      check_not_null(plan);
+      toad_script_free(ctx);
+      toad_script_ctx_t *a = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_ctx_t *b = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_bind_num(a, "x", 10);
+      toad_script_bind_num(b, "x", 40);
+      check_equal(toad_script_exec(a, plan), 0);
+      check_equal(toad_script_exec(b, plan), 0);
+      toad_script_compiled_free(plan);
+      check_equal(toad_script_get_num(a, "result"), 12.0);
+      check_equal(toad_script_get_num(b, "result"), 42.0);
+      toad_script_free(b);
+      check_equal(toad_script_run(a, "saved=f(3);"), 0);
+      check_equal(toad_script_get_num(a, "saved"), 13.0);
+      check_equal(toad_script_run(a, "bad=f('not a number');"), -1);
+      check_contains(toad_script_get_error(a), "Type error");
+      toad_script_free(a);
+    }
+
+    it("charges the borrowed tree to the execution budget before side effects") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      toad_script_compiled_t *plan = toad_script_compile(ctx, "marker=42;");
+      check_not_null(plan);
+      toad_script_memory_stats_t stats;
+      check_equal(toad_script_get_memory_stats(ctx, &stats), 0);
+      toad_script_memory_policy_t policy;
+      check_equal(toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_SANDBOX, &policy), 0);
+      policy.max_context_bytes = stats.context_bytes + stats.scratch_bytes + stats.task_bytes + 1;
+      policy.max_task_bytes = policy.max_external_value_bytes = policy.max_context_bytes;
+      check_equal(toad_script_set_memory_policy(ctx, &policy), 0);
+      check_equal(toad_script_exec(ctx, plan), -1);
+      check_equal(toad_script_get_error_code(ctx), TOAD_SCRIPT_ERROR_OOM);
+      check_equal(toad_script_get_num(ctx, "marker"), 0.0);
+      check_equal(ctx->ast_bytes, (size_t)0);
+      toad_script_compiled_free(plan);
+      toad_script_free(ctx);
+    }
+
     it("should return NULL on compile error") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_compiled_t *compiled = toad_script_compile(ctx, "x = 10 + * 5");
@@ -538,6 +836,41 @@ spec("toad_script_quant") {
   }
 
   describe("Vector Data Channel") {
+    it("rejects host rebindings that violate a declaration without retaining the inputs") {
+      toad_script_ctx_t *ctx=toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "const fixed=[41];let count:number=42;let payload:number[]=[40];"),0);
+      double data[128]={0};
+      toad_script_memory_stats_t warm, end;
+      check_equal(toad_script_bind_vec(ctx,"fixed",data,128),-1);
+      check_equal(toad_script_get_error_code(ctx),TOAD_SCRIPT_ERROR_ARGUMENT);
+      check_equal(toad_script_get_memory_stats(ctx,&warm),0);
+      for (int i=0;i<256;++i) {
+        check_equal(toad_script_bind_vec(ctx,"fixed",data,128),-1);
+        check_equal(toad_script_bind_vec(ctx,"count",data,128),-1);
+        toad_script_bind_str(ctx,"count","wrong type");
+        check_contains(toad_script_get_error(ctx),"Type error");
+        toad_script_bind_num(ctx,"fixed",0);
+        check_contains(toad_script_get_error(ctx),"constant");
+      }
+      check_equal(toad_script_get_memory_stats(ctx,&end),0);
+      check_equal(end.context_bytes,warm.context_bytes);
+      check_equal(toad_script_bind_vec(ctx,"payload",data,SIZE_MAX),-1);
+      check_equal(toad_script_bind_vec(ctx,"payload",NULL,1),-1);
+      check_equal(toad_script_bind_vec(ctx,"",data,1),-1);
+      toad_script_bind_str(ctx,"payload",NULL);
+      check_equal(toad_script_get_error_code(ctx),TOAD_SCRIPT_ERROR_ARGUMENT);
+      data[0]=42;
+      check_equal(toad_script_bind_vec(ctx,"payload",data,1),0);
+      check_equal(toad_script_get_error_code(ctx),TOAD_SCRIPT_ERROR_NONE);
+      check_equal(toad_script_run(ctx,"a=fixed[0];b=count;c=payload[0];"),0);
+      check_equal(toad_script_get_num(ctx,"a"),41.0);
+      check_equal(toad_script_get_num(ctx,"b"),42.0);
+      check_equal(toad_script_get_num(ctx,"c"),42.0);
+      toad_script_free(ctx);
+    }
+
     it("should inject double[] from C and read back from script") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       double data[] = {1.0, 2.0, 3.0, 4.0, 5.0};

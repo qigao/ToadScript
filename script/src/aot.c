@@ -4,6 +4,7 @@
 #include "aot_internal.h"
 #include "file/fs.h"
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 #include <toad/grammar.h>
 #include <stdlib.h>
 #include <string.h>
@@ -11,15 +12,25 @@
 enum { TS_AOT_MAX_ARGS = 16, TS_AOT_MAX_DEPTH = 256 };
 
 typedef struct {
-  const char **names;
+  const char *name;
+  int constant;
+} ts_aot_local_t;
+
+typedef struct {
+  ts_aot_local_t *items;
   size_t count;
   size_t capacity;
 } ts_aot_locals_t;
 
-static int ts_aot_has_local(const ts_aot_locals_t *locals, const char *name) {
+static const ts_aot_local_t *ts_aot_local(const ts_aot_locals_t *locals, const char *name) {
   for (size_t i = 0; i < locals->count; ++i)
-    if (strcmp(locals->names[i], name) == 0) return 1;
-  return 0;
+    if (strcmp(locals->items[i].name, name) == 0) return &locals->items[i];
+  return NULL;
+}
+
+static int ts_aot_numeric_type(const toad_type_t *type) {
+  return !type || (type->kind == TOAD_TYPE_NAME && type->name &&
+                   (!strcmp(type->name, "number") || !strcmp(type->name, "float")));
 }
 
 static int ts_aot_reject(toad_script_ctx_t *ctx, const toad_node_t *node,
@@ -50,12 +61,12 @@ static int ts_aot_check_expr(toad_script_ctx_t *ctx, const ts_aot_locals_t *loca
   case TOAD_NODE_INTEGER:
     return 1;
   case TOAD_NODE_VARIABLE:
-    return ts_aot_has_local(locals, node->data.variable.name) ||
+    return ts_aot_local(locals, node->data.variable.name) ||
            ts_aot_reject(ctx, node, "expected a parameter or an initialized numeric local");
   case TOAD_NODE_FUNCTION_CALL: {
     const char *name = node->data.function.name;
     const ts_aot_function_t *callee = name ? ts_aot_find_function(program, name) : NULL;
-    if (!callee || ts_aot_has_local(locals, name) ||
+    if (!callee || node->type_args || ts_aot_local(locals, name) ||
         callee->arg_count != node->data.function.arg_count)
       return ts_aot_reject(ctx, node,
                            "expected a call to an earlier numeric function with matching arity");
@@ -76,6 +87,7 @@ static int ts_aot_check_expr(toad_script_ctx_t *ctx, const ts_aot_locals_t *loca
     switch (op) {
     case toad_TOKEN_PLUS: case toad_TOKEN_MINUS: case toad_TOKEN_MULTIPLY:
     case toad_TOKEN_DIVIDE: case toad_TOKEN_MOD: case toad_TOKEN_POWER:
+    case toad_TOKEN_STRICT_EQ: case toad_TOKEN_STRICT_NE:
     case toad_TOKEN_EQ: case toad_TOKEN_NE: case toad_TOKEN_LT: case toad_TOKEN_LE:
     case toad_TOKEN_GT: case toad_TOKEN_GE: case toad_TOKEN_AND: case toad_TOKEN_OR:
       return ts_aot_check_expr(ctx, locals, program, left, depth + 1) &&
@@ -98,16 +110,32 @@ static int ts_aot_check_stmt(toad_script_ctx_t *ctx, ts_aot_locals_t *locals,
   if (depth >= TS_AOT_MAX_DEPTH)
     return ts_aot_reject(ctx, node, "statement nesting limit exceeded");
   switch (node->type) {
-  case TOAD_NODE_ASSIGNMENT:
+  case TOAD_NODE_CONSTANT_DECL:
+  case TOAD_NODE_ASSIGNMENT: {
+    if (toad_conditional_update(node->update))
+      return ts_aot_reject(ctx, node, "conditional assignment requires the AST runtime");
+    int constant = node->type == TOAD_NODE_CONSTANT_DECL;
+    int lexical = constant || node->data.assignment.declaration == toad_TOKEN_LET;
+    const char *name = node->data.assignment.name;
+    if (lexical && depth != 0)
+      return ts_aot_reject(ctx, node, "initialize lexical locals in the outer function body");
+    if (node->optional_parameter || !ts_aot_numeric_type(node->annotation))
+      return ts_aot_reject(ctx, node, "expected an initialized numeric local");
+    const ts_aot_local_t *existing = ts_aot_local(locals, name);
+    if (existing && existing->constant)
+      return ts_aot_reject(ctx, node, "cannot reassign a numeric constant");
+    if (existing && lexical)
+      return ts_aot_reject(ctx, node, "cannot redeclare a numeric local");
     if (!ts_aot_check_expr(ctx, locals, program, node->data.assignment.value, depth + 1))
       return 0;
-    if (ts_aot_has_local(locals, node->data.assignment.name)) return 1;
+    if (existing) return 1;
     if (depth != 0)
       return ts_aot_reject(ctx, node, "initialize new locals in the outer function body");
     if (locals->count >= locals->capacity)
       return ts_aot_reject(ctx, node, "too many local bindings");
-    locals->names[locals->count++] = node->data.assignment.name;
+    locals->items[locals->count++] = (ts_aot_local_t){name, constant};
     return 1;
+  }
   case TOAD_NODE_BLOCK:
     for (size_t i = 0; i < node->data.block.count; ++i)
       if (!ts_aot_check_stmt(ctx, locals, program, node->data.block.statements[i], depth + 1))
@@ -130,6 +158,8 @@ static int ts_aot_check_stmt(toad_script_ctx_t *ctx, ts_aot_locals_t *locals,
            ts_aot_check_stmt(ctx, locals, program, node->data.for_loop.post, depth + 1) &&
            ts_aot_check_stmt(ctx, locals, program, node->data.for_loop.body, depth + 1);
   case TOAD_NODE_FLOW:
+    if (node->data.flow.type != toad_TOKEN_RETURN && node->data.flow.value)
+      return ts_aot_reject(ctx, node, "labelled jumps require the native runtime");
     if (node->data.flow.type != toad_TOKEN_RETURN &&
         node->data.flow.type != toad_TOKEN_BREAK &&
         node->data.flow.type != toad_TOKEN_CONTINUE)
@@ -154,41 +184,36 @@ static int ts_aot_check_stmt(toad_script_ctx_t *ctx, ts_aot_locals_t *locals,
   }
 }
 
-static int ts_aot_function_is_async(const toad_node_t *body) {
-  if (!body || body->type != TOAD_NODE_BLOCK || body->data.block.count != 1) return 0;
-  const toad_node_t *ret = body->data.block.statements[0];
-  if (!ret || ret->type != TOAD_NODE_FLOW || ret->data.flow.type != toad_TOKEN_RETURN)
-    return 0;
-  const toad_node_t *call = ret->data.flow.value;
-  return call && call->type == TOAD_NODE_FUNCTION_CALL && call->data.function.name &&
-         strcmp(call->data.function.name, TOAD_ASYNC_SUBMIT_NAME) == 0;
-}
-
 static int ts_aot_check_function(toad_script_ctx_t *ctx, const ts_aot_program_t *program,
                                  const toad_node_t *node) {
   const toad_node_t *body = node->data.func_def.body;
   size_t argc = node->data.func_def.arg_count;
   if (argc > TS_AOT_MAX_ARGS)
     return ts_aot_reject(ctx, node, "at most 16 numeric parameters are supported");
-  if (ts_aot_function_is_async(body))
+  if (toad_async_wrapper(body))
     return ts_aot_reject(ctx, node, "async functions require the native runtime");
+  if (body && body->type_args)
+    return ts_aot_reject(ctx, node, "generic functions require the native runtime");
+  if (body && !ts_aot_numeric_type(body->annotation))
+    return ts_aot_reject(ctx, node, "expected a numeric result");
 
   size_t statements = body && body->type == TOAD_NODE_BLOCK ? body->data.block.count : 1;
-  if (statements > SIZE_MAX / sizeof(const char *) - TS_AOT_MAX_ARGS)
+  if (statements > SIZE_MAX / sizeof(ts_aot_local_t) - TS_AOT_MAX_ARGS)
     return ts_aot_reject(ctx, node, "too many local bindings");
   ts_aot_locals_t locals = {0};
   locals.capacity = statements + argc;
-  locals.names = malloc(locals.capacity * sizeof(*locals.names));
-  if (!locals.names && locals.capacity != 0)
+  locals.items = malloc(locals.capacity * sizeof(*locals.items));
+  if (!locals.items && locals.capacity != 0)
     return ts_aot_reject(ctx, node, "out of memory tracking numeric locals");
 
   int ok = 1;
   for (size_t i = 0; i < argc && ok; ++i) {
     const toad_node_t *param = node->data.func_def.arg_params[i];
-    if (!param || param->type != TOAD_NODE_VARIABLE) {
+    if (!param || param->type != TOAD_NODE_VARIABLE || param->optional_parameter ||
+        !ts_aot_numeric_type(param->annotation)) {
       ok = ts_aot_reject(ctx, node, "expected a plain numeric parameter");
     } else {
-      locals.names[locals.count++] = param->data.variable.name;
+      locals.items[locals.count++] = (ts_aot_local_t){param->data.variable.name, 0};
     }
   }
   for (size_t i = 0; i < statements && ok; ++i) {
@@ -197,7 +222,7 @@ static int ts_aot_check_function(toad_script_ctx_t *ctx, const ts_aot_program_t 
                                   : body;
     ok = ts_aot_check_stmt(ctx, &locals, program, stmt, 0);
   }
-  free(locals.names);
+  free(locals.items);
   return ok;
 }
 

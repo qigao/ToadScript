@@ -2,6 +2,8 @@
 
 #include "../internal.h"
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
+#include <toad/detail/grammar_gen.h>
 #include "core/vstr.h"
 
 #include <stdalign.h>
@@ -142,6 +144,25 @@ static void ts_host_parse_span(const char *message, const char *source,
   *column_out = column;
 }
 
+static int ts_host_type_usage(const toad_type_t *type, ts_host_ast_usage_t *usage,
+                              const toad_script_module_options_t *options,
+                              const toad_type_path_t *outer) {
+  for (; type; type = type->next) {
+    toad_type_path_t path = {type, NULL, outer};
+    if (!ts_host_charge(&usage->nodes, 1, options->max_ast_nodes) ||
+        (type->name && !ts_host_charge(&usage->string_bytes, strlen(type->name),
+                                       options->max_string_bytes)) ||
+        (type->key && !ts_host_charge(&usage->string_bytes, strlen(type->key),
+                                      options->max_string_bytes)) ||
+        !ts_host_type_usage(type->children, usage, options, &path)) return 0;
+    /* A checked Worker tree can contain recursive type links. Charge
+       each owned shape once along this path, as the AST copier does. */
+    if (toad_type_reference(type) && toad_type_parent(&path, type->result)) continue;
+    if (!ts_host_type_usage(type->result, usage, options, &path)) return 0;
+  }
+  return 1;
+}
+
 static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
                              const toad_script_module_options_t *options) {
   if (!node) return 1;
@@ -150,8 +171,11 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
     usage->policy_error = node;
     return 0;
   }
-  if (!ts_host_charge(&usage->nodes, 1, options->max_ast_nodes)) return 0;
+  if (!ts_host_charge(&usage->nodes, 1, options->max_ast_nodes) ||
+      !ts_host_type_usage(node->annotation, usage, options, NULL) ||
+      !ts_host_type_usage(node->type_args, usage, options, NULL)) return 0;
   switch (node->type) {
+  case TOAD_NODE_TYPE_ALIAS:
   case TOAD_NODE_NUMBER:
   case TOAD_NODE_INTEGER:
   case TOAD_NODE_VARIABLE:
@@ -180,9 +204,15 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
     for (size_t i = 0; i < node->data.func_def.arg_count; ++i)
       if (!ts_host_ast_usage(node->data.func_def.arg_params[i], usage, options)) return 0;
     return ts_host_ast_usage(node->data.func_def.body, usage, options);
+  case TOAD_NODE_INVOKE:
+    if (!ts_host_ast_usage(node->data.function.callee, usage, options)) return 0;
+    for (size_t i = 0; i < node->data.function.arg_count; ++i)
+      if (!ts_host_ast_usage(node->data.function.args[i], usage, options)) return 0;
+    return 1;
   case TOAD_NODE_FUNCTION_CALL:
     if (node->data.function.name &&
-        (strcmp(node->data.function.name, "import") == 0 ||
+        (strcmp(node->data.function.name, TOAD_MODULE_IMPORT_NAME) == 0 ||
+         strcmp(node->data.function.name, "import") == 0 ||
          strcmp(node->data.function.name, "import_module") == 0) &&
         !ts_host_charge(&usage->imports, 1, options->max_imports))
       return 0;
@@ -227,8 +257,10 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
     for (size_t i = 0; i < node->data.vector.count; ++i)
       if (!ts_host_ast_usage(node->data.vector.elements[i], usage, options)) return 0;
     return 1;
+  case TOAD_NODE_INDEX_SET:
   case TOAD_NODE_INDEX:
-    return ts_host_ast_usage(node->data.index_access.array, usage, options) &&
+    return ts_host_ast_usage(node->data.index_access.value, usage, options) &&
+           ts_host_ast_usage(node->data.index_access.array, usage, options) &&
            ts_host_ast_usage(node->data.index_access.index, usage, options);
   case TOAD_NODE_SLICE:
     return ts_host_ast_usage(node->data.slice.array, usage, options) &&
@@ -259,6 +291,9 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
   case TOAD_NODE_FOR_IN:
     return ts_host_ast_usage(node->data.for_in.collection, usage, options) &&
            ts_host_ast_usage(node->data.for_in.body, usage, options);
+  case TOAD_NODE_TYPE_ASSERTION:
+    return node->data.type_assertion.expression &&
+           ts_host_ast_usage(node->data.type_assertion.expression, usage, options);
   case TOAD_NODE_SPREAD:
     return ts_host_ast_usage(node->data.spread.child, usage, options);
   case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
@@ -266,7 +301,8 @@ static int ts_host_ast_usage(toad_node_t *node, ts_host_ast_usage_t *usage,
            ts_host_ast_usage(node->data.destructuring.value, usage, options);
   case TOAD_NODE_TRY_CATCH:
     return ts_host_ast_usage(node->data.try_catch.try_body, usage, options) &&
-           ts_host_ast_usage(node->data.try_catch.catch_body, usage, options);
+           ts_host_ast_usage(node->data.try_catch.catch_body, usage, options) &&
+           ts_host_ast_usage(node->data.try_catch.finally_body, usage, options);
   case TOAD_NODE_THROW:
     return ts_host_ast_usage(node->data.throw_stmt.value, usage, options);
   case TOAD_NODE_YIELD:
@@ -729,7 +765,10 @@ static int ts_host_module_invoke_export(toad_script_ctx_t *runtime_ctx, toad_fun
   for (size_t i = 0; i < arg_count; ++i) local_args[i] = args[i];
   result = toad_call_script_function(func, arg_count, arg_count ? local_args : NULL,
                                      &runtime_ctx->env);
-  if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
+  if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) {
+    toad_value_destroy(&result);
+    return -1;
+  }
   *out_value = result;
   return 0;
 }
@@ -771,32 +810,8 @@ static int ts_host_module_eval_initializer(toad_script_module_t *module,
                                            toad_script_ctx_t *runtime_ctx) {
   toad_node_t *root = module ? module->ast : NULL;
   if (!root) return -1;
-  if (root->type == TOAD_NODE_BLOCK) {
-    /* Hoist function definitions so top-level statements can call module
-     * functions defined later in the source, matching module prescan. */
-    for (size_t i = 0; i < root->data.block.count; ++i) {
-      toad_node_t *stmt = root->data.block.statements[i];
-      if (!stmt || stmt->type != TOAD_NODE_FUNCTION_DEFINITION) continue;
-      toad_value_t value = toad_eval(stmt, &runtime_ctx->env);
-      toad_value_destroy(&value);
-      if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
-    }
-    for (size_t i = 0; i < root->data.block.count; ++i) {
-      toad_node_t *stmt = root->data.block.statements[i];
-      if (!stmt || stmt->type == TOAD_NODE_FUNCTION_DEFINITION) continue;
-      if (stmt->type == TOAD_NODE_FUNCTION_CALL && stmt->data.function.name &&
-          strcmp(stmt->data.function.name, "export") == 0)
-        continue;
-      toad_value_t value = toad_eval(stmt, &runtime_ctx->env);
-      toad_value_destroy(&value);
-      if (runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW) return -1;
-    }
-    return 0;
-  }
-  {
-    toad_value_t value = toad_eval(root, &runtime_ctx->env);
-    toad_value_destroy(&value);
-  }
+  toad_value_t value = ts_ast_eval_program(root, &runtime_ctx->env, 1);
+  toad_value_destroy(&value);
   return runtime_ctx->env.aborted || runtime_ctx->env.flow == toad_FLOW_THROW ? -1 : 0;
 }
 

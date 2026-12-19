@@ -15,7 +15,7 @@ Toad syntax / source adapters / diagnostics
           CFlow Graph / Plan
                  |
                  v
-         MIR scalar kernels
+       AST kernels / typed adapters
 ```
 
 - Toad owns syntax, source adaptation, script-visible errors, and the
@@ -23,20 +23,16 @@ Toad syntax / source adapters / diagnostics
 - CMeta owns callable types/effects used for admission.
 - CFlow owns graph topology, validation, optimization, Plan execution, and
   result lifetime.
-- MIR owns executable scalar kernels inside admitted CFlow nodes.
-- Once a pipeline is admitted to the CFlow runtime path, execution failure is
-  an error; it does not silently retry through the legacy Engine stream loop.
-- The Engine `filter/map/reduce` loops are barrier-only fallback code for
-  shapes rejected before admission. Admitted numeric/text terminals must never
-  reach those loops.
+- AST kernels and typed adapters execute the callables inside admitted CFlow nodes.
+- CFlow reports failures after admission directly to the script runtime.
+- The Engine dispatches registered provider methods on stream values and raises a
+  runtime error when dispatch has no implementation for the method.
 
 ## Status labels
 
-- **CFlow** — execution is routed through the Toad → CMeta → CFlow →
-  MIR-kernel path.
-- **Legacy barrier** — the shape is rejected before CFlow admission and remains
-  in the existing Engine/Toad eager implementation. This is a migration
-  barrier, not a peer runtime; new graphable stream semantics must not be added here.
+- **CFlow** pipelines use CMeta admission and a CFlow Plan.
+- **Source adapter** constructs a stream value consumed by supported pipelines.
+- **Unsupported** pipelines raise a runtime error in the built-in runtime.
 - **Provider hook** — dispatch is delegated to
   `stream.<source_kind>.<method>` when such a function is registered.
 - **Documented only** — present in language documentation, but this audit found
@@ -51,11 +47,11 @@ Toad syntax / source adapters / diagnostics
 | `[1,2,3].stream()` | Numeric vector literal facade | **CFlow** | Complete Phase 1 source |
 | `stream.of(vectorVar)` / `vectorVar.stream()` | Runtime binding must be a vector | **CFlow** | Complete Phase 1 source |
 | `stream.of(listVar)` / numeric `listVar.stream()` | Runtime list is admitted only when every element is number/int64; empty list is allowed | **CFlow** | Complete Phase 1 numeric-list source |
-| heterogeneous list | No coercion to `double` | **Legacy barrier** | Intentionally outside numeric CFlow slice |
-| map/object `.stream()` | Existing runtime projects map values into a list-like stream | **Legacy barrier** | Requires typed record/container design before CFlow admission |
-| string `.stream()` | Existing runtime materializes string lines | **Legacy barrier** | Fold into text/file adapter work in Phase 2 |
-| `stream.text(text)` | Core factory; preserves text metadata and supports `.lines()` / `.split()` | **Legacy barrier** | Factory and bare line-stream materialization stay eager; selected terminals use typed CFlow |
-| `stream.text(text).lines().count()` | Borrowed line slices preserve legacy newline/CRLF/trailing-empty-line semantics | **CFlow** | Typed scalar Phase 2 terminal |
+| heterogeneous list | CFlow admission requires a homogeneous numeric list | **Unsupported** | Consider typed element admission |
+| map/object `.stream()` | Constructs a stream of map values | **Unsupported** pipelines | Requires typed record/container design before CFlow admission |
+| string `.stream()` | Constructs a stream from string lines | **Unsupported** pipelines | Use `stream.text(s).lines()` with a supported terminal |
+| `stream.text(text)` | Core factory stores the text and source kind | **Source adapter** | The exact text pipelines below use typed CFlow |
+| `stream.text(text).lines().count()` | Borrowed line slices preserve newline/CRLF/trailing-empty-line semantics | **CFlow** | Typed scalar Phase 2 terminal |
 | `stream.text(text).lines().collect()` / `.toList()` | CFlow result slices are copied into a Toad-owned string list before source/result cleanup | **CFlow** | Typed owned materialization terminal |
 | `stream.text(io.read_file(path)).lines().count/collect/toList` | File I/O remains Toad-owned; evaluated text feeds the same typed line Plan | **CFlow** | Verified Phase 2 file path |
 | `stream.text(text).split(sep).count/collect/toList` | Reuses typed borrowed text slices; empty separator is byte-oriented and leading/trailing/adjacent empty tokens are preserved | **CFlow** | Typed split terminals |
@@ -71,25 +67,26 @@ Toad syntax / source adapters / diagnostics
 
 The core runtime currently registers `stream.of` and `stream.text`. A stream
 with `source_kind` may also dispatch member calls through the provider hook
-`stream.<source_kind>.<method>`.
+`stream.<source_kind>.<method>`. A scoped value named `stream` uses ordinary
+member dispatch.
 
 ## Operator / terminal matrix
 
 | Surface | CFlow status | Notes |
 | --- | --- | --- |
 | `.filter(fn)` | **CFlow** for admitted numeric sources | Callable must pass the current pure/capture-free CMeta admission rule |
-| `.map(fn)` | **CFlow** for admitted numeric sources | MIR-backed scalar kernel |
-| `.reduce(seed, fn)` | **CFlow** when seed is a numeric literal | Uses CFlow seeded reduce; dynamic seed remains legacy |
+| `.map(fn)` | **CFlow** for admitted numeric sources | AST-backed scalar kernel |
+| `.reduce(seed, fn)` | **CFlow** when seed is a numeric literal | CFlow seeded reduce requires a numeric literal seed |
 | `.count()` | **CFlow** | Scalar terminal |
-| `.collect()` | **CFlow** | Preserves legacy result shape: map-free vector pipeline → vector; pipeline containing map → list |
+| `.collect()` | **CFlow** | Map-free vector pipelines produce vectors and pipelines with map produce lists |
 | `.toList()` | **CFlow** | CFlow result copied into Toad-owned list before result destruction |
 | `.toVector()` | **CFlow** | CFlow result copied into Toad-owned vector before result destruction |
-| `.forEach(fn)` | **Legacy barrier** | Effectful terminal; keep as an explicit execution barrier until semantics are specified |
-| `.filterExpr(expr)` / `.where(expr)` | **Provider hook / legacy barrier** | Generic core fallback does not define a CFlow expression compiler |
-| text `.lines()` | **Legacy barrier** when used as an intermediate stream; **CFlow** for exact `count/collect/toList` terminals | CFlow uses borrowed line slices synchronously; collect/toList deep-copy strings into Toad-owned list storage |
-| text `.split(sep)` | **Legacy barrier** when used as an intermediate stream; **CFlow** for exact `count/collect/toList` terminals | Empty separator splits by byte; non-string separator yields an empty stream; collect/toList deep-copy token strings |
-| text `.map(fn)` | **CFlow** only for exact `line => line.length()`; otherwise **Legacy barrier** | Uses explicit typed-adapter projection with logical `LineSlice -> double`; string->string MAP remains legacy |
-| text `.filter(fn)` | **CFlow** only for exact `line => line.length() > 0`; otherwise **Legacy barrier** | Uses explicit typed FILTER projection with logical `LineSlice -> bool`; Graph output remains `LineSlice` |
+| `.forEach(fn)` | **Unsupported** | Effectful terminal outside current CFlow admission |
+| `.filterExpr(expr)` / `.where(expr)` | **Provider hook** | Requires an explicitly registered method |
+| text `.lines()` | **CFlow** for supported complete text pipelines | CFlow uses borrowed line slices synchronously; collect/toList deep-copy strings into Toad-owned list storage |
+| text `.split(sep)` | **CFlow** for supported complete text pipelines | Empty separator splits by byte; non-string separator yields an empty stream; collect/toList deep-copy token strings |
+| text `.map(fn)` | **CFlow** only for exact `line => line.length()`; otherwise **Unsupported** | Uses explicit typed-adapter projection with logical `LineSlice -> double` |
+| text `.filter(fn)` | **CFlow** only for exact `line => line.length() > 0`; otherwise **Unsupported** | Uses explicit typed FILTER projection with logical `LineSlice -> bool`; Graph output remains `LineSlice` |
 
 ## Phase 1 parity boundary
 
@@ -98,20 +95,22 @@ Phase 1 is the synchronous numeric in-memory slice:
 - vector literals;
 - bound vectors;
 - homogeneous number/int64 lists;
-- pure capture-free `filter` / `map`;
+- pure capture-free `filter` / `map`, including unary `!`, `+`, and `-`;
 - numeric-literal seeded `reduce`;
 - `count`, `collect`, `toList`, and `toVector`;
 - interpreter/JIT parity;
 - ASan/UBSan/LSan coverage;
 - Linux/macOS/Android SDK qualification.
 
-Shapes outside that boundary remain explicitly legacy rather than being
-silently coerced into the numeric CFlow model.
+Built-in stream methods outside the supported numeric and text shapes raise
+a runtime error. Exceptions from admitted numeric callbacks propagate with
+their original values to the surrounding script.
 
 ### Cross-statement intermediate streams
 
-The first #74 slice also admits a graphable numeric non-terminal stream on
-assignment:
+CFlow eagerly materializes admitted numeric factories and non-terminal
+`map`/`filter` pipelines. The materialized stream can cross an assignment,
+a function return, or a function argument.
 
 ```text
 s = stream.of([1, 2, 3]).map(x => x * 2)
@@ -125,7 +124,7 @@ Toad.Stream.v1
   __ts_cflow_materialized = 1
 ```
 
-The envelope owns only materialized data. It carries no AST, MIR callable,
+The envelope owns only materialized data. It carries no AST, callable,
 Graph, or Plan pointer, so statement boundaries do not extend compiler/runtime
 object lifetimes. Existing `count/collect/toList/toVector` terminals can consume
 that envelope, and pure/capture-free numeric `map/filter` operations on a
@@ -158,12 +157,13 @@ The Phase 2 text slice now covers both
 `stream.text(...).lines().count/collect/toList` and
 `stream.text(...).split(sep).count/collect/toList`, including the same
 terminals when the text expression is `io.read_file(path)`. It preserves eager
-source evaluation and legacy line/token splitting while routing typed borrowed
+source evaluation and line/token splitting semantics while routing typed borrowed
 slices through a synchronous CFlow Plan. `collect/toList` copy each slice into
 Toad-owned string storage before the CFlow result and source text are
-released. For `split`, source and separator expressions are each evaluated
-exactly once; empty separators remain byte-oriented and empty tokens are
-preserved.
+released. For `split`, the source is evaluated once and its text stays alive
+while the separator is evaluated once. Empty separators remain byte-oriented
+and empty tokens are preserved. Input exceptions propagate to the enclosing
+script, where `try/catch` can handle them.
 
 The first typed text callable slice is also live for the exact
 `line => line.length()` MAP. Its contract is deliberately separate from the
@@ -173,10 +173,10 @@ numeric callable universe:
 logical CFlow type: Toad.LineSlice.v1 -> double
 CMeta callable:     sig = INVALID, dispatch = ADAPTER
 CFlow admission:    typed-adapter projection with explicit input/output descriptors
-MIR ABI:            double kernel(const char *data, int64_t len)
+Typed kernel:       double kernel(const char *data, int64_t len)
 ```
 
-The callable is PURE + DETERMINISTIC + TOTAL + NO_ALIAS. The MIR adapter copies
+The callable is PURE + DETERMINISTIC + TOTAL + NO_ALIAS. The adapter copies
 the LineSlice descriptor alignment-safely, passes pointer and length as their
 native ABI classes, and never coerces a pointer through `double`. The
 FunctionDesc/FunctionAbi pair is used as the control-plane semantic/ABI contract
@@ -192,14 +192,13 @@ logical CFlow type: Toad.LineSlice.v1 -> bool
 CMeta callable:     sig = INVALID, dispatch = ADAPTER
 CFlow admission:    typed FILTER projection with explicit input descriptor
 Graph output type:  Toad.LineSlice.v1
-MIR ABI:            int64_t predicate(const char *data, int64_t len)
+Typed kernel:       int64_t predicate(const char *data, int64_t len)
 ```
 
 The erased adapter converts the nonzero integer predicate carrier to canonical
 `_Bool`. CFlow retains FILTER cardinality and preserves the LineSlice element
 type through direct execution, normalization/optimization, and compiled Plan
-execution. Unsupported string predicate shapes remain legacy and are rejected
-before the text source expression is evaluated.
+execution. CFlow checks the predicate shape before evaluating the text source.
 
 Before implementing `stream.lines/csv/json/xml`, reconcile each surface with
 actual factory/provider registration so the migration does not preserve a

@@ -28,7 +28,7 @@ var heartbeat = timer.every(30000, () => {
 
 取消请求在调度器 mutex 下更新状态，并完成活动 await 以唤醒等待协程。运行中的回调只能在现有协作边界观察取消，不能强行终止 CPU 代码。停止再次调度和释放 callback 保持现有生命周期协议。
 
-`toad_script_free()` 先关闭 timer/task 注册表并请求取消，再等待 executor drain，最后销毁调度器、executor 和 Engine/MIR 状态。不得在回调内部释放所属 context。
+`toad_script_free()` 先关闭 timer/task 注册表并请求取消，再等待 executor drain，最后销毁调度器、executor 和 引擎状态与 AST 程序。不得在回调内部释放所属 context。
 
 ## 宿主与迁移
 

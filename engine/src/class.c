@@ -3,8 +3,8 @@
  * @brief Toad OOP - Class and Instance Runtime Implementation
  */
 
-#include <toad/class.h>
-#include <toad/engine.h>
+#include "internal.h"
+#include <toad/detail/grammar_gen.h>
 #include <cstl.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -28,6 +28,9 @@ typedef struct {
     int access_level;
     toad_class_t *owner_class;
     const char *declared_type;
+    /* Shape versions protect caches. A selected nested write needs to know
+     * when the value of this particular field was replaced. */
+    uint64_t revision;
 } field_entry_t;
 
 /* ========================================================================
@@ -70,41 +73,274 @@ static uint64_t class_cmeta_hash_string(uint64_t hash, const char *text) {
  * the class/instance arena; values are byte-copied by HashMap.  No pointer
  * returned by a map is kept across a put/remove operation.
  */
-typedef size_t htab_size_t;
-typedef size_t htab_hash_t;
-typedef struct {
-    void *data;
-    size_t length;
-} toad_table_snapshot_t;
-
-typedef struct { htab_hash_t hash; method_entry_t el; } method_entry_t_htab_el_t;
 typedef struct {
     hash_map_t map;
-    toad_table_snapshot_t els;
-    htab_size_t els_bound;
-    htab_size_t els_num;
-    void *arg;
-} method_entry_t_htab_t;
+    int has_overloads;
+    /* The class arena owns both the index and the referenced methods. */
+    toad_property_t *properties;
+} method_table_t;
 
-typedef struct { htab_hash_t hash; field_entry_t el; } field_entry_t_htab_el_t;
+/* A derived instance holds one projection for each generic class in
+ * its prototype chain. Only the instance owns this list. */
+typedef struct instance_types_s {
+    const toad_class_t *owner;
+    toad_type_t *arguments;
+    toad_type_t *fields;
+    toad_type_t *contract;
+    struct instance_types_s *next;
+} instance_types_t;
+
 typedef struct {
     hash_map_t map;
-    toad_table_snapshot_t els;
-    htab_size_t els_bound;
-    htab_size_t els_num;
-    void *arg;
-} field_entry_t_htab_t;
+    mem_buffer_t *storage; /* Borrowed from the script object's owning scope. */
+    /* Only the class table links types from the class-owned syntax copy.
+     * Plain named fields already have a native layout and need no entry. */
+    toad_type_t *instance_types;
+    toad_type_t *static_types;
+    toad_type_t *contract;
+    /* A class borrows its definition. An instance owns a concrete argument
+     * list and the field and interface projections derived from it. */
+    toad_node_t *definition;
+    instance_types_t *specializations;
+    toad_func_t *initializers;
+    int may_have_callables;
+} field_table_t;
 
-#define HTAB(T) T##_htab_t
-#define HTAB_EL(T) T##_htab_el_t
-#define VARR_ADDR(T, array) ((T *)((array).data))
-#define VARR_LENGTH(T, array) ((array).length)
-#define HTAB_DELETED_HASH SIZE_MAX
-#define HTAB_FIND 0
-#define HTAB_INSERT 1
-#define HTAB_REPLACE 2
-#define HTAB_DELETE 3
-#define HTAB_OP(T, operation) T##_htab_##operation
+/* Receiver-dependent fields borrow their declaring method scope. Wrap
+ * the expression in a return node so its own annotation (for example,
+ * a generic call signature) remains separate from the field contract. */
+int toad_class_add_initializer(toad_class_t *klass, toad_node_t *field, toad_env_t *scope) {
+    field_table_t *table = klass->static_fields;
+    toad_func_t *fn = MEM_ALLOC(klass->arena, toad_func_t);
+    if (!fn) return 0;
+    *fn = (toad_func_t){.name = field->data.field_decl.name, .is_script = 1,
+                        .owner_class = klass, .closure_env = scope, .next = table->initializers};
+    toad_node_t *body = MEM_ALLOC(klass->arena, toad_node_t);
+    if (!body) return 0;
+    *body = (toad_node_t){.type = TOAD_NODE_FLOW, .line = field->line, .column = field->column,
+                          .annotation = field->annotation};
+    body->data.flow.type = toad_TOKEN_RETURN;
+    body->data.flow.value = field->data.field_decl.initializer;
+    fn->data.script.body = body;
+    table->initializers = fn;
+    return 1;
+}
+
+toad_func_t *toad_class_initializers(const toad_class_t *klass) {
+    const field_table_t *table = klass->static_fields;
+    return table ? table->initializers : NULL;
+}
+
+static int callable_field_type(toad_value_type_t type) {
+    return type == TOAD_VAL_FUNCTION || type == TOAD_VAL_BOUND_METHOD || type == TOAD_VAL_CLASS;
+}
+
+/* Ordinary method calls skip field lookups until the first callable is
+ * stored. A stale positive only costs a lookup. The actual slot decides. */
+int toad_callable_field(toad_class_t *klass, toad_instance_t *instance, const char *name,
+                        toad_value_t *callee) {
+    if (instance) {
+        const field_table_t *table = instance->fields;
+        if (!table || !table->may_have_callables || !toad_instance_get_field(instance, name, callee))
+            return 0;
+    } else {
+        toad_class_t *owner = klass;
+        while (owner && !((field_table_t *)owner->static_fields)->may_have_callables)
+            owner = owner->prototype;
+        if (!owner || !toad_class_get_static_field(klass, name, callee)) return 0;
+    }
+    return callable_field_type(callee->type) && !toad_class_lookup_method(klass, name, !instance);
+}
+
+void toad_class_link_definition(toad_class_t *klass, toad_node_t *definition) {
+    field_table_t *table = klass->static_fields;
+    table->definition = definition;
+}
+
+toad_node_t *toad_class_type_definition(const toad_class_t *klass) {
+    const field_table_t *table = klass ? klass->static_fields : NULL;
+    return table ? table->definition : NULL;
+}
+
+static const instance_types_t *instance_types_for(const toad_instance_t *instance,
+                                                   const toad_class_t *owner) {
+    if (!instance || !owner) return NULL;
+    const field_table_t *fields = instance->fields;
+    for (const instance_types_t *p = fields ? fields->specializations : NULL; p; p = p->next)
+        if (p->owner == owner || (owner->type_id && p->owner->type_id == owner->type_id)) return p;
+    return NULL;
+}
+
+const toad_type_t *toad_instance_arguments_for(const toad_instance_t *instance,
+                                              const toad_class_t *owner) {
+    const instance_types_t *types = instance_types_for(instance, owner);
+    return types ? types->arguments : NULL;
+}
+
+const toad_type_t *toad_instance_type_arguments(const toad_instance_t *instance) {
+    return instance ? toad_instance_arguments_for(instance, instance->klass) : NULL;
+}
+
+const toad_type_t *toad_instance_contract(const toad_instance_t *instance, const toad_class_t *owner) {
+    const instance_types_t *types = instance_types_for(instance, owner);
+    return types ? types->contract : toad_class_contract(owner);
+}
+
+int toad_bind_instance_types(toad_instance_t *instance, const toad_type_t *arguments,
+                             toad_env_t *env) {
+    field_table_t *fields = instance->fields;
+    instance_types_t *head = NULL;
+    toad_type_t *actuals = arguments ? toad_copy_type_arguments(arguments, env, instance->arena) : NULL;
+    if (arguments && !actuals) goto fail;
+    for (toad_class_t *owner = instance->klass; owner; owner = owner->prototype) {
+        field_table_t *source = owner->static_fields;
+        toad_node_t *definition = toad_class_type_definition(owner);
+        if (!definition || !definition->type_args) {
+            if (actuals) {
+                throw_error(env, definition, "Class '%s' takes no type arguments", owner->name);
+                return 0;
+            }
+            const toad_type_t *base = toad_class_base_type(definition);
+            if (base && base->children) {
+                actuals = toad_copy_type_arguments(base->children, env, instance->arena);
+                if (!actuals) goto fail;
+            }
+            continue;
+        }
+        if (!actuals) {
+            throw_error(env, definition, "Missing type arguments for '%s'", owner->name);
+            return 0;
+        }
+        instance_types_t *types = MEM_ALLOC(instance->arena, instance_types_t);
+        if (!types) goto fail;
+        toad_type_t declarations = {.kind = TOAD_TYPE_RECORD, .name = owner->name,
+                                    .children = source->instance_types, .result = source->contract};
+        toad_type_t *next = NULL;
+        toad_type_t *applied = toad_specialize_instance_types(instance, owner, actuals, &declarations,
+                                                              &next, env);
+        if (!applied) return 0;
+        *types = (instance_types_t){.owner = owner, .arguments = actuals, .fields = applied->children,
+                                    .contract = applied->result, .next = head};
+        head = types;
+        actuals = next;
+    }
+    fields->specializations = head;
+    return 1;
+fail:
+    throw_error(env, NULL, "Cannot resolve or retain class type arguments for '%s'",
+                instance->klass->name);
+    return 0;
+}
+
+void toad_class_link_contract(toad_class_t *klass, toad_type_t *contract) {
+    field_table_t *fields = klass->static_fields;
+    fields->contract = contract;
+}
+
+const toad_type_t *toad_class_contract(const toad_class_t *klass) {
+    const field_table_t *fields = klass->static_fields;
+    return fields ? fields->contract : NULL;
+}
+
+int toad_class_link_field_type(toad_class_t *klass, toad_node_t *field) {
+    const toad_type_t *declared = field->annotation;
+    if (!declared || (declared->kind == TOAD_TYPE_NAME && !declared->qualifiers && !declared->children))
+        return 1;
+    /* Do not turn a standalone annotation into the head of a field list.
+     * Copying that syntax later would copy every preceding field as well. */
+    toad_type_t *type = MEM_ALLOC(klass->arena, toad_type_t);
+    if (!type) return 0;
+    *type = *declared;
+    field_table_t *fields = klass->static_fields;
+    toad_type_t **head = field->data.field_decl.is_static ? &fields->static_types : &fields->instance_types;
+    type->key = field->data.field_decl.name;
+    type->optional = field->optional_parameter;
+    type->next = *head;
+    *head = type;
+    return 1;
+}
+
+static const toad_type_t *class_field_type(const toad_class_t *owner, const toad_instance_t *instance,
+                                            const char *name, int is_static) {
+    if (!owner || !owner->static_fields) return NULL;
+    const field_table_t *fields = owner->static_fields;
+    const instance_types_t *types = instance_types_for(instance, owner);
+    const toad_type_t *type = is_static ? fields->static_types
+                                       : types ? types->fields : fields->instance_types;
+    for (; type; type = type->next)
+        if (!strcmp(name, type->key)) return type;
+    if (!is_static) {
+        for (const toad_class_t *k = owner; k; k = k->prototype) {
+            const toad_type_t *shape = toad_instance_contract(instance, k);
+            for (type = shape ? shape->children : NULL; type; type = type->next)
+                if (!strcmp(name, type->key)) return type;
+        }
+    }
+    return NULL;
+}
+
+const toad_type_t *toad_member_type(const toad_class_t *owner, const toad_instance_t *instance,
+                                    const char *name) {
+    return class_field_type(owner, instance, name, !instance);
+}
+
+static field_table_t *object_fields(toad_value_t value) {
+    if (value.type == TOAD_VAL_CLASS) {
+        toad_class_t *klass = value.data.class_val.klass;
+        return klass ? klass->static_fields : NULL;
+    }
+    toad_instance_t *instance = value.type == TOAD_VAL_BOUND_METHOD
+        ? value.data.bound_method_val.instance
+        : value.type == TOAD_VAL_INSTANCE ? value.data.instance_val.instance : NULL;
+    return instance ? instance->fields : NULL;
+}
+
+mem_buffer_t *toad_object_storage(toad_value_t value) {
+    field_table_t *fields = object_fields(value);
+    return fields ? fields->storage : NULL;
+}
+
+void toad_object_set_storage(toad_value_t value, mem_buffer_t *storage) {
+    object_fields(value)->storage = storage;
+}
+
+/* Count storage outside the owning scope's arena. Field slots project
+ * the table values and never own a second copy of a nested container. */
+static size_t add_storage(size_t total, size_t count, size_t stride) {
+    if (stride && count > (SIZE_MAX - total) / stride) return SIZE_MAX;
+    return total + count * stride;
+}
+
+size_t toad_object_storage_bytes(toad_value_t value) {
+    field_table_t *fields = object_fields(value);
+    if (!fields) return 0;
+    size_t bytes = add_storage(sizeof(*fields), 1, toad_table_storage_bytes(&fields->map));
+    if (value.type == TOAD_VAL_INSTANCE) {
+        toad_instance_t *obj = value.data.instance_val.instance;
+        size_t stride = sizeof(*obj->field_slots) + sizeof(*obj->field_slot_used) +
+                        sizeof(*obj->cmeta_bool_slots) + sizeof(*obj->cmeta_string_slots);
+        bytes = add_storage(bytes, obj->field_slot_capacity, stride);
+        for (size_t i = 0; i < obj->field_slot_count; ++i)
+            if (obj->cmeta_string_slots[i].owned)
+                bytes = add_storage(bytes, obj->cmeta_string_slots[i].length, 1);
+    } else if (value.type == TOAD_VAL_CLASS) {
+        toad_class_t *k = value.data.class_val.klass;
+        method_table_t *tables[] = {k->constructors, k->methods, k->static_methods, k->abstract_methods};
+        for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); ++i) {
+            if (!tables[i]) continue;
+            bytes = add_storage(bytes, 1, sizeof(*tables[i]));
+            bytes = add_storage(bytes, 1, toad_table_storage_bytes(&tables[i]->map));
+        }
+        size_t stride = sizeof(*k->instance_field_names) + sizeof(*k->instance_field_types) +
+                        sizeof(*k->instance_field_access_levels) + sizeof(*k->instance_field_owners) +
+                        sizeof(*k->instance_field_defaults) + sizeof(*k->instance_field_has_default);
+        bytes = add_storage(bytes, k->instance_field_capacity, stride);
+        bytes = add_storage(bytes, k->interface_capacity, sizeof(*k->interfaces));
+    }
+    return bytes;
+}
+
+typedef enum { TABLE_FIND, TABLE_INSERT, TABLE_REPLACE, TABLE_DELETE } table_operation_t;
 
 static size_t toad_name_hash(const void *key, size_t key_size, void *context) {
     const char *const *name = (const char *const *)key;
@@ -126,35 +362,11 @@ static bool toad_name_equal(const void *left, const void *right,
     return lhs && rhs && *lhs && *rhs && strcmp(*lhs, *rhs) == 0;
 }
 
-#define TOAD_DEFINE_TABLE_ADAPTER(T) \
-static int T##_htab_sync(HTAB(T) *table) { \
-    size_t count; \
-    T##_htab_el_t *elements; \
-    if (!table) return 0; \
-    free(table->els.data); \
-    table->els.data = NULL; \
-    table->els.length = 0; \
-    count = hash_map_size(&table->map); \
-    table->els_bound = count; \
-    table->els_num = count; \
-    if (count == 0) return 1; \
-    elements = (T##_htab_el_t *)calloc(count, sizeof(*elements)); \
-    if (!elements) return 0; \
-    for (size_t slot = 0, out = 0; slot < hash_map_capacity(&table->map); ++slot) { \
-        const char *const *key = (const char *const *)hash_map_key_at_const(&table->map, slot); \
-        const T *value = (const T *)hash_map_value_at_const(&table->map, slot); \
-        if (!key || !value) continue; \
-        elements[out].hash = toad_name_hash(key, sizeof(*key), NULL); \
-        if (elements[out].hash == HTAB_DELETED_HASH) --elements[out].hash; \
-        elements[out].el = *value; \
-        ++out; \
-    } \
-    table->els.data = elements; \
-    table->els.length = count; \
-    return 1; \
-} \
-static HTAB(T) *T##_htab_new(size_t entry_limit) { \
-    HTAB(T) *table = (HTAB(T) *)calloc(1, sizeof(*table)); \
+/* A table has one set of entries. Replacing an existing field only
+ * updates its slot, so hot writes need no allocation or table scan. */
+#define TOAD_DEFINE_TABLE(prefix, T) \
+static prefix##_t *prefix##_new(size_t entry_limit) { \
+    prefix##_t *table = calloc(1, sizeof(*table)); \
     if (!table) return NULL; \
     if (hash_map_init_bytes(&table->map, sizeof(char *), _Alignof(char *), \
                             sizeof(T), _Alignof(T), entry_limit, \
@@ -164,37 +376,33 @@ static HTAB(T) *T##_htab_new(size_t entry_limit) { \
     } \
     return table; \
 } \
-static void T##_htab_destroy(HTAB(T) **table) { \
+static void prefix##_destroy(prefix##_t **table) { \
     if (!table || !*table) return; \
-    free((*table)->els.data); \
     hash_map_raw_destroy_storage(&(*table)->map); \
     free(*table); \
     *table = NULL; \
 } \
-static int T##_htab_do(HTAB(T) *table, T entry, int operation, T *result) { \
-    T *stored; \
-    T removed; \
+static int prefix##_apply(prefix##_t *table, T entry, table_operation_t operation, T *result) { \
     if (!table || !entry.name) return 0; \
-    stored = (T *)hash_map_get(&table->map, &entry.name); \
-    if (operation == HTAB_FIND) { \
+    T *stored = hash_map_get(&table->map, &entry.name); \
+    if (operation == TABLE_FIND) { \
         if (!stored) return 0; \
         if (result) *result = *stored; \
         return 1; \
     } \
-    if (operation == HTAB_DELETE) { \
-        if (!stored || hash_map_remove(&table->map, &entry.name, &removed) != STL_OK) return 0; \
-        if (result) *result = removed; \
-        return T##_htab_sync(table); \
-    } \
-    if ((operation == HTAB_INSERT && stored) || \
-        (operation != HTAB_INSERT && operation != HTAB_REPLACE) || \
-        hash_map_put(&table->map, &entry.name, &entry) != STL_OK) return 0; \
+    if (operation == TABLE_DELETE) \
+        return stored && hash_map_remove(&table->map, &entry.name, result) == STL_OK; \
+    if (stored) { \
+        if (operation != TABLE_REPLACE) return 0; \
+        *stored = entry; \
+    } else if (hash_map_put(&table->map, &entry.name, &entry) != STL_OK) return 0; \
     if (result) *result = entry; \
-    return T##_htab_sync(table); \
+    return 1; \
 }
 
-TOAD_DEFINE_TABLE_ADAPTER(method_entry_t)
-TOAD_DEFINE_TABLE_ADAPTER(field_entry_t)
+TOAD_DEFINE_TABLE(method_table, method_entry_t)
+TOAD_DEFINE_TABLE(field_table, field_entry_t)
+#undef TOAD_DEFINE_TABLE
 
 static char *method_arity_key(const char *name, size_t argc) {
     if (!name) return NULL;
@@ -236,19 +444,19 @@ static const char *value_signature_type(toad_value_t value) {
     }
 }
 
-static const char *method_param_type(toad_node_t *param) {
-    if (!param || param->type != TOAD_NODE_MEMBER_ACCESS ||
-        !param->data.member_access.object ||
-        param->data.member_access.object->type != TOAD_NODE_VARIABLE) {
-        return NULL;
-    }
-    return param->data.member_access.member;
+const char *toad_method_parameter_type(const toad_node_t *param) {
+    if (!param || !param->annotation) return NULL;
+    const toad_type_t *type = param->annotation;
+    if (type->kind == TOAD_TYPE_NAME ||
+        (type->kind == TOAD_TYPE_RECORD && type->name && strcmp(type->name, "object")))
+        return type->name;
+    return NULL;
 }
 
 static int method_has_full_type_signature(toad_func_t *method) {
     if (!method || !method->is_script || method->data.script.arg_count == 0) return 0;
     for (size_t i = 0; i < method->data.script.arg_count; ++i) {
-        if (!method_param_type(method->data.script.arg_params[i])) return 0;
+        if (!toad_method_parameter_type(method->data.script.arg_params[i])) return 0;
     }
     return 1;
 }
@@ -261,7 +469,7 @@ static char *method_decl_type_key(const char *name, toad_func_t *method) {
 
     size_t len = strlen(name) + 32;
     for (size_t i = 0; i < method->data.script.arg_count; ++i) {
-        len += strlen(method_param_type(method->data.script.arg_params[i])) + 1;
+        len += strlen(toad_method_parameter_type(method->data.script.arg_params[i])) + 1;
     }
 
     char *key = (char *)malloc(len);
@@ -270,7 +478,7 @@ static char *method_decl_type_key(const char *name, toad_func_t *method) {
     int written = snprintf(key, len, "%s@%zu", name, method->data.script.arg_count);
     for (size_t i = 0; i < method->data.script.arg_count; ++i) {
         written += snprintf(key + written, len - (size_t)written, "@%s",
-                            method_param_type(method->data.script.arg_params[i]));
+                            toad_method_parameter_type(method->data.script.arg_params[i]));
     }
     return key;
 }
@@ -280,7 +488,7 @@ static char *method_decl_identity_key(const char *name, toad_func_t *method) {
 
     size_t len = strlen(name) + 32;
     for (size_t i = 0; i < method->data.script.arg_count; ++i) {
-        const char *declared_type = method_param_type(method->data.script.arg_params[i]);
+        const char *declared_type = toad_method_parameter_type(method->data.script.arg_params[i]);
         toad_class_t *declared_class =
             method_resolve_declared_class(method, declared_type);
         len += declared_class ? 32 : strlen(declared_type) + 1;
@@ -291,7 +499,7 @@ static char *method_decl_identity_key(const char *name, toad_func_t *method) {
 
     int written = snprintf(key, len, "%s@%zu", name, method->data.script.arg_count);
     for (size_t i = 0; i < method->data.script.arg_count; ++i) {
-        const char *declared_type = method_param_type(method->data.script.arg_params[i]);
+        const char *declared_type = toad_method_parameter_type(method->data.script.arg_params[i]);
         toad_class_t *declared_class =
             method_resolve_declared_class(method, declared_type);
         if (declared_class) {
@@ -305,23 +513,12 @@ static char *method_decl_identity_key(const char *name, toad_func_t *method) {
     return key;
 }
 
-static char *method_call_type_key(const char *name, size_t argc, const toad_value_t *args) {
-    if (!name || (argc > 0 && !args)) return NULL;
-
-    size_t len = strlen(name) + 32;
-    for (size_t i = 0; i < argc; ++i) {
-        len += strlen(value_signature_type(args[i])) + 1;
-    }
-
-    char *key = (char *)malloc(len);
-    if (!key) return NULL;
-
-    int written = snprintf(key, len, "%s@%zu", name, argc);
-    for (size_t i = 0; i < argc; ++i) {
-        written += snprintf(key + written, len - (size_t)written, "@%s",
-                            value_signature_type(args[i]));
-    }
-    return key;
+/* Use the narrow runtime tag for a direct hit. The scoring pass still
+ * admits an integer where the only numeric declaration is number. */
+static const char *exact_signature_type(toad_value_t value) {
+    if (value.type == TOAD_VAL_INTEGER) return "int64";
+    if (value.type == TOAD_VAL_BOOL) return "boolean";
+    return value_signature_type(value);
 }
 
 static int class_name_match_depth(toad_class_t *klass, const char *name) {
@@ -399,6 +596,10 @@ static int value_matches_declared_type(toad_value_t value, const char *declared_
                                        toad_func_t *method) {
     if (!declared_type) return 0;
 
+    if (value.type == TOAD_VAL_INTEGER && (strcmp(declared_type, "int64") == 0 ||
+        strcmp(declared_type, "int") == 0 || strcmp(declared_type, "integer") == 0)) return 11;
+    if (value.type == TOAD_VAL_BOOL && (strcmp(declared_type, "boolean") == 0 ||
+        strcmp(declared_type, "bool") == 0)) return 10;
     if (strcmp(declared_type, value_signature_type(value)) == 0) return 10;
 
     toad_class_t *declared_class = method_resolve_declared_class(method, declared_type);
@@ -436,7 +637,7 @@ static int method_match_type_score(toad_func_t *method, const char *name,
 
     int score = 0;
     for (size_t i = 0; i < argc; ++i) {
-        const char *declared_type = method_param_type(method->data.script.arg_params[i]);
+        const char *declared_type = toad_method_parameter_type(method->data.script.arg_params[i]);
         int param_score = value_matches_declared_type(args[i], declared_type, method);
         if (param_score <= 0) return 0;
         score += param_score;
@@ -449,15 +650,15 @@ static toad_func_t *method_table_find_typed_match(void *table, const char *name,
                                                     const toad_value_t *args) {
     if (!table || !name || (argc > 0 && !args)) return NULL;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)table;
-    HTAB_EL(method_entry_t) *els_addr = VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = table;
+    size_t bound = hash_map_capacity(&htab->map);
     toad_func_t *best = NULL;
     int best_score = 0;
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash == HTAB_DELETED_HASH) continue;
-        toad_func_t *method = els_addr[i].el.func;
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (!item) continue;
+        toad_func_t *method = item->func;
         int score = method_match_type_score(method, name, argc, args);
         if (score > best_score) {
             best_score = score;
@@ -466,6 +667,102 @@ static toad_func_t *method_table_find_typed_match(void *table, const char *name,
     }
 
     return best;
+}
+
+/* Exact typed and positional overloads win before defaults or rest.
+ * Validate optional arity without evaluating default expressions here. */
+static toad_func_t *method_table_find_flexible(method_table_t *table, const char *name,
+                                                size_t argc, const toad_value_t *args) {
+    if (!table || !name || (argc && !args)) return NULL;
+    toad_func_t *best = NULL;
+    size_t best_score = 0;
+    size_t bound = hash_map_capacity(&table->map);
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&table->map, i);
+        toad_func_t *fn = item ? item->func : NULL;
+        if (!fn || fn == best || !fn->is_script || !fn->name || strcmp(fn->name, name)) continue;
+        size_t count = fn->data.script.arg_count;
+        toad_node_t **params = fn->data.script.arg_params;
+        if (!count || !params) continue;
+        int rest = params[count - 1] && params[count - 1]->type == TOAD_NODE_SPREAD;
+        size_t positional = count - rest;
+        if (argc > positional && !rest) continue;
+        size_t j = argc;
+        for (; j < positional; ++j) {
+            toad_node_t *param = params[j];
+            if (!param || (!param->optional_parameter && param->type != TOAD_NODE_ASSIGNMENT &&
+                           param->type != TOAD_NODE_DESTRUCTURING_ASSIGNMENT)) break;
+        }
+        if (j < positional) continue;
+        size_t score = 1;
+        for (j = 0; j < argc; ++j) {
+            toad_node_t *param = params[j < positional ? j : positional];
+            const toad_type_t *type = param ? param->annotation : NULL;
+            if (!type) continue;
+            if (j >= positional) type = type->children;
+            if (param->optional_parameter && args[j].type == TOAD_VAL_NULL) continue;
+            if (type && type->kind == TOAD_TYPE_NAME &&
+                method_resolve_declared_class(fn, type->name)) {
+                if (!value_matches_declared_type(args[j], type->name, fn)) break;
+            } else if (!toad_type_accepts(type, args[j], fn->closure_env)) break;
+            score += type && type->kind == TOAD_TYPE_NAME &&
+                     !strcmp(type->name, exact_signature_type(args[j])) ? 2 : 1;
+        }
+        if (j == argc && score > best_score) {
+            best = fn;
+            best_score = score;
+        }
+    }
+    return best;
+}
+
+/* The key has the same prefix as the arity entry. Build it once per
+ * dispatch and reuse the prefix after checking exact and nominal types.
+ * No table operation takes ownership of this temporary key. */
+static toad_func_t *method_table_resolve(method_table_t *table, const char *name,
+                                         size_t argc, const toad_value_t *args) {
+    enum { INLINE_CALL_KEY_BYTES = 128 };
+    char local[INLINE_CALL_KEY_BYTES], digits[3 * sizeof(size_t)];
+    if (!table || !name || (argc && !args)) return NULL;
+    size_t n = argc, count = 0;
+    do {
+        digits[count++] = (char)('0' + n % 10);
+        n /= 10;
+    } while (n);
+    size_t name_len = strlen(name);
+    if (name_len > SIZE_MAX - count - 2) return NULL;
+    size_t prefix = name_len + 1 + count;
+    size_t size = prefix + 1;
+    for (size_t i = 0; i < argc; ++i) {
+        size_t extra = 1 + strlen(exact_signature_type(args[i]));
+        if (size > SIZE_MAX - extra) return NULL;
+        size += extra;
+    }
+    char *key = size <= sizeof(local) ? local : malloc(size);
+    if (!key) return NULL;
+    memcpy(key, name, name_len);
+    char *cursor = key + name_len;
+    *cursor++ = '@';
+    while (count) *cursor++ = digits[--count];
+    for (size_t i = 0; i < argc; ++i) {
+        const char *tag = exact_signature_type(args[i]);
+        size_t len = strlen(tag);
+        *cursor++ = '@';
+        memcpy(cursor, tag, len);
+        cursor += len;
+    }
+    *cursor = 0;
+    method_entry_t search = {.name = key}, result;
+    toad_func_t *method = method_table_apply(table, search, TABLE_FIND, &result) ? result.func : NULL;
+    if (!method && argc) {
+        method = method_table_find_typed_match(table, name, argc, args);
+        if (!method) {
+            key[prefix] = 0;
+            if (method_table_apply(table, search, TABLE_FIND, &result)) method = result.func;
+        }
+    }
+    if (key != local) free(key);
+    return method ? method : method_table_find_flexible(table, name, argc, args);
 }
 
 static int method_entry_is_for_func(method_entry_t entry) {
@@ -489,12 +786,12 @@ static int method_entry_is_for_func(method_entry_t entry) {
 static int field_table_find(void *table, const char *name, field_entry_t *out_entry) {
     if (!table || !name) return 0;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)table;
+    field_table_t *htab = table;
     field_entry_t search;
     field_entry_t result;
     search.name = (char *)name;
 
-    if (!HTAB_OP(field_entry_t, do)(htab, search, HTAB_FIND, &result)) return 0;
+    if (!field_table_apply(htab, search, TABLE_FIND, &result)) return 0;
     if (out_entry) *out_entry = result;
     return 1;
 }
@@ -502,7 +799,7 @@ static int field_table_find(void *table, const char *name, field_entry_t *out_en
 static toad_value_t *field_table_find_slot(void *table, const char *name) {
     if (!table || !name) return NULL;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)table;
+    field_table_t *htab = table;
     char *key = (char *)name;
     field_entry_t *entry = (field_entry_t *)hash_map_get(&htab->map, &key);
     return entry ? &entry->value : NULL;
@@ -511,12 +808,12 @@ static toad_value_t *field_table_find_slot(void *table, const char *name) {
 static int method_table_find(void *table, const char *name, method_entry_t *out_entry) {
     if (!table || !name) return 0;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)table;
+    method_table_t *htab = table;
     method_entry_t search;
     method_entry_t result;
     search.name = (char *)name;
 
-    if (!HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) return 0;
+    if (!method_table_apply(htab, search, TABLE_FIND, &result)) return 0;
     if (out_entry) *out_entry = result;
     return 1;
 }
@@ -543,15 +840,14 @@ static int method_table_has_func_with_arity(void *table, const char *name,
                                             size_t name_len, size_t argc) {
     if (!table || !name) return 0;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)table;
-    HTAB_EL(method_entry_t) *els_addr =
-        VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = table;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash == HTAB_DELETED_HASH) continue;
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (!item) continue;
 
-        toad_func_t *func = els_addr[i].el.func;
+        toad_func_t *func = item->func;
         if (!func || !func->is_script || !func->name) continue;
         if (func->data.script.arg_count != argc) continue;
         if (strlen(func->name) != name_len) continue;
@@ -578,9 +874,9 @@ static int method_signatures_exactly_match(toad_func_t *requirement,
 
     for (size_t i = 0; i < requirement->data.script.arg_count; ++i) {
         const char *required_type =
-            method_param_type(requirement->data.script.arg_params[i]);
+            toad_method_parameter_type(requirement->data.script.arg_params[i]);
         const char *candidate_type =
-            method_param_type(candidate->data.script.arg_params[i]);
+            toad_method_parameter_type(candidate->data.script.arg_params[i]);
         if (!required_type || !candidate_type) return 0;
 
         toad_class_t *required_class =
@@ -627,20 +923,33 @@ static int method_table_has_func_satisfying(void *table, const char *requirement
                                             toad_func_t *requirement) {
     if (!table || !requirement_name) return 0;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)table;
-    HTAB_EL(method_entry_t) *els_addr =
-        VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = table;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash == HTAB_DELETED_HASH) continue;
-        if (!method_entry_is_for_func(els_addr[i].el)) continue;
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (!item) continue;
+        if (!method_entry_is_for_func(*item)) continue;
         if (method_requirement_satisfied_by_func(
-                requirement_name, requirement, els_addr[i].el.func)) {
+                requirement_name, requirement, item->func)) {
             return 1;
         }
     }
 
+    return 0;
+}
+
+/* An abstract declaration is a valid override target, but never a
+ * callable method for normal lookup or super dispatch. */
+int toad_class_declares_abstract(toad_class_t *klass, toad_func_t *signature) {
+    if (!klass || !klass->abstract_methods || !signature) return 0;
+    method_table_t *table = klass->abstract_methods;
+    size_t count = hash_map_capacity(&table->map);
+    for (size_t i = 0; i < count; ++i) {
+        method_entry_t *item = hash_map_value_at(&table->map, i);
+        if (item && method_requirement_satisfied_by_func(item->name, item->func, signature))
+            return 1;
+    }
     return 0;
 }
 
@@ -680,13 +989,13 @@ static int class_has_concrete_method_signature(toad_class_t *klass,
 static void class_remove_abstract_method(toad_class_t *klass, const char *name) {
     if (!klass || !klass->abstract_methods || !name) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->abstract_methods;
+    method_table_t *htab = klass->abstract_methods;
     method_entry_t search;
     method_entry_t result;
     search.name = (char *)name;
 
-    if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-        HTAB_OP(method_entry_t, do)(htab, search, HTAB_DELETE, &result);
+    if (method_table_apply(htab, search, TABLE_FIND, &result)) {
+        method_table_apply(htab, search, TABLE_DELETE, &result);
     }
 }
 
@@ -694,28 +1003,27 @@ static void class_remove_satisfied_abstract_methods(toad_class_t *klass,
                                                     toad_func_t *method_func) {
     if (!klass || !klass->abstract_methods || !method_func) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->abstract_methods;
-    HTAB_EL(method_entry_t) *els_addr =
-        VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = klass->abstract_methods;
+    size_t bound = hash_map_capacity(&htab->map);
     const char **satisfied = (const char **)calloc(bound, sizeof(*satisfied));
     size_t satisfied_count = 0;
     if (!satisfied && bound != 0) return;
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash == HTAB_DELETED_HASH || !els_addr[i].el.name) continue;
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (!item || !item->name) continue;
         if (!method_requirement_satisfied_by_func(
-                els_addr[i].el.name, els_addr[i].el.func, method_func)) {
+                item->name, item->func, method_func)) {
             continue;
         }
 
-        satisfied[satisfied_count++] = els_addr[i].el.name;
+        satisfied[satisfied_count++] = item->name;
     }
 
     for (size_t i = 0; i < satisfied_count; ++i) {
         method_entry_t search = { .name = (char *)satisfied[i] };
         method_entry_t result;
-        HTAB_OP(method_entry_t, do)(htab, search, HTAB_DELETE, &result);
+        method_table_apply(htab, search, TABLE_DELETE, &result);
     }
     free(satisfied);
 }
@@ -781,6 +1089,7 @@ static int class_append_instance_field(toad_class_t *klass, const char *name,
     }
 
     if (klass->instance_field_count >= klass->instance_field_capacity) {
+        if (klass->instance_field_capacity > SIZE_MAX / 2 / sizeof(toad_value_t)) return 0;
         size_t new_capacity =
             klass->instance_field_capacity > 0 ? klass->instance_field_capacity * 2 : 8;
         char **new_names =
@@ -904,6 +1213,7 @@ static int class_sync_prototype_instance_fields(toad_class_t *klass) {
 static int class_ensure_instance_field(toad_class_t *klass, const char *name,
                                        size_t *out_index) {
     if (!klass || !name) return 0;
+    if (class_find_instance_field_index(klass, name, out_index)) return 1;
     if (!class_sync_prototype_instance_fields(klass)) return 0;
     return class_append_instance_field(klass, name, klass, TOAD_ACCESS_PUBLIC, NULL,
                                        (toad_value_t){0}, 0, 0, out_index);
@@ -914,7 +1224,12 @@ static int instance_ensure_slot_capacity(toad_instance_t *instance, size_t neede
     if (needed <= instance->field_slot_capacity) return 1;
 
     size_t new_capacity = instance->field_slot_capacity > 0 ? instance->field_slot_capacity : 8;
-    while (new_capacity < needed) new_capacity *= 2;
+    while (new_capacity < needed) {
+        if (new_capacity > SIZE_MAX / 2) return 0;
+        new_capacity *= 2;
+    }
+    if (new_capacity > SIZE_MAX / sizeof(toad_value_t) ||
+        new_capacity > SIZE_MAX / sizeof(toad_cmeta_string_slot_t)) return 0;
 
     toad_value_t *new_slots =
         (toad_value_t *)realloc(instance->field_slots, new_capacity * sizeof(*new_slots));
@@ -985,12 +1300,12 @@ static void class_release_method_closure(toad_func_t *func) {
 }
 
 static void class_release_method_table_closures(void *table) {
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)table;
+    method_table_t *htab = table;
     if (!htab) return;
-    HTAB_EL(method_entry_t) *els_addr = VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    for (htab_size_t i = 0; i < htab->els_bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH)
-            class_release_method_closure(els_addr[i].el.func);
+    for (size_t i = 0; i < hash_map_capacity(&htab->map); ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item)
+            class_release_method_closure(item->func);
     }
 }
 
@@ -998,37 +1313,37 @@ static void class_add_abstract_method_signature_entry(toad_class_t *klass,
                                                       const char *name,
                                                       toad_func_t *signature);
 
-static void class_clone_methods(toad_class_t *dst, void *src_table, int is_static) {
-    if (!dst || !src_table) return;
+static int class_clone_methods(toad_class_t *dst, void *src_table, int is_static) {
+    if (!dst || !src_table) return 0;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)src_table;
-    HTAB_EL(method_entry_t) *els_addr = VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = src_table;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH &&
-            method_entry_is_for_func(els_addr[i].el)) {
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item &&
+            method_entry_is_for_func(*item)) {
             toad_func_t *method =
-                class_clone_func(dst->arena, els_addr[i].el.func, dst);
-            if (method) {
-                toad_class_add_method(dst, method->name, method, is_static);
-            }
+                class_clone_func(dst->arena, item->func, dst);
+            if (!method || !toad_class_register_method(dst, method->name, method, is_static))
+                return 0;
         }
     }
+    return 1;
 }
 
 static void class_clone_constructors(toad_class_t *dst, void *src_table) {
     if (!dst || !src_table) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)src_table;
-    HTAB_EL(method_entry_t) *els_addr = VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = src_table;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH &&
-            method_entry_is_for_func(els_addr[i].el)) {
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item &&
+            method_entry_is_for_func(*item)) {
             toad_func_t *constructor =
-                class_clone_func(dst->arena, els_addr[i].el.func, dst);
+                class_clone_func(dst->arena, item->func, dst);
             if (constructor) {
                 toad_class_add_constructor(dst, constructor);
             }
@@ -1039,21 +1354,21 @@ static void class_clone_constructors(toad_class_t *dst, void *src_table) {
 static void class_clone_abstract_methods(toad_class_t *dst, void *src_table) {
     if (!dst || !src_table) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)src_table;
-    HTAB_EL(method_entry_t) *els_addr = VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab = src_table;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            if (els_addr[i].el.func) {
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item) {
+            if (item->func) {
                 toad_func_t *signature =
-                    class_clone_func(dst->arena, els_addr[i].el.func, dst);
+                    class_clone_func(dst->arena, item->func, dst);
                 if (signature) {
                     class_add_abstract_method_signature_entry(
-                        dst, els_addr[i].el.name, signature);
+                        dst, item->name, signature);
                 }
             } else {
-                toad_class_add_abstract_method(dst, els_addr[i].el.name);
+                toad_class_add_abstract_method(dst, item->name);
             }
         }
     }
@@ -1085,19 +1400,19 @@ toad_class_t *toad_class_create(
     klass->constructor = NULL;
 
     // Class-owned raw CSTL tables: unbounded for source compatibility.
-    HTAB(method_entry_t) *constructors_htab = method_entry_t_htab_new(SIZE_MAX);
-    HTAB(method_entry_t) *methods_htab = method_entry_t_htab_new(SIZE_MAX);
-    HTAB(method_entry_t) *static_methods_htab = method_entry_t_htab_new(SIZE_MAX);
-    HTAB(method_entry_t) *abstract_methods_htab = method_entry_t_htab_new(SIZE_MAX);
-    HTAB(field_entry_t) *static_fields_htab = field_entry_t_htab_new(SIZE_MAX);
+    method_table_t *constructors_htab = method_table_new(SIZE_MAX);
+    method_table_t *methods_htab = method_table_new(SIZE_MAX);
+    method_table_t *static_methods_htab = method_table_new(SIZE_MAX);
+    method_table_t *abstract_methods_htab = method_table_new(SIZE_MAX);
+    field_table_t *static_fields_htab = field_table_new(SIZE_MAX);
 
     if (!constructors_htab || !methods_htab || !static_methods_htab || !abstract_methods_htab ||
         !static_fields_htab) {
-        if (constructors_htab) HTAB_OP(method_entry_t, destroy)(&constructors_htab);
-        if (methods_htab) HTAB_OP(method_entry_t, destroy)(&methods_htab);
-        if (static_methods_htab) HTAB_OP(method_entry_t, destroy)(&static_methods_htab);
-        if (abstract_methods_htab) HTAB_OP(method_entry_t, destroy)(&abstract_methods_htab);
-        if (static_fields_htab) HTAB_OP(field_entry_t, destroy)(&static_fields_htab);
+        if (constructors_htab) method_table_destroy(&constructors_htab);
+        if (methods_htab) method_table_destroy(&methods_htab);
+        if (static_methods_htab) method_table_destroy(&static_methods_htab);
+        if (abstract_methods_htab) method_table_destroy(&abstract_methods_htab);
+        if (static_fields_htab) field_table_destroy(&static_fields_htab);
         return NULL;
     }
 
@@ -1148,6 +1463,28 @@ toad_class_t *toad_class_clone_to_arena(toad_class_t *klass, mem_pool_t *arena) 
     toad_class_t *copy = toad_class_create(arena, klass->name, NULL, NULL, 0);
     if (!copy) return NULL;
 
+    field_table_t *fields = klass->static_fields;
+    field_table_t *cloned = copy->static_fields;
+    if ((fields->definition && !(cloned->definition = toad_node_copy(fields->definition, arena))) ||
+        (fields->contract && !(cloned->contract = toad_type_copy(fields->contract, arena))) ||
+        (fields->instance_types &&
+         !(cloned->instance_types = toad_type_copy(fields->instance_types, arena))) ||
+        (fields->static_types &&
+         !(cloned->static_types = toad_type_copy(fields->static_types, arena)))) {
+        toad_class_destroy(copy);
+        return NULL;
+    }
+
+    toad_func_t **next_initializer = &cloned->initializers;
+    for (toad_func_t *fn = fields->initializers; fn; fn = fn->next) {
+        *next_initializer = class_clone_func(arena, fn, copy);
+        if (!*next_initializer) {
+            toad_class_destroy(copy);
+            return NULL;
+        }
+        next_initializer = &(*next_initializer)->next;
+    }
+
     copy->is_abstract = klass->is_abstract;
     copy->is_interface = klass->is_interface;
     copy->is_final = klass->is_final;
@@ -1156,8 +1493,11 @@ toad_class_t *toad_class_clone_to_arena(toad_class_t *klass, mem_pool_t *arena) 
     copy->constructor = class_clone_func(arena, klass->constructor, copy);
 
     class_clone_constructors(copy, klass->constructors);
-    class_clone_methods(copy, klass->methods, 0);
-    class_clone_methods(copy, klass->static_methods, 1);
+    if (!class_clone_methods(copy, klass->methods, 0) ||
+        !class_clone_methods(copy, klass->static_methods, 1)) {
+        toad_class_destroy(copy);
+        return NULL;
+    }
     class_clone_abstract_methods(copy, klass->abstract_methods);
     for (size_t i = 0; i < klass->instance_field_count; ++i) {
         int access_level = klass->instance_field_access_levels
@@ -1274,57 +1614,71 @@ int toad_class_is_a(toad_class_t *klass, toad_class_t *target) {
     return 0;
 }
 
-void toad_class_add_method(
-    toad_class_t *klass,
-    const char *name,
-    toad_func_t *method_func,
-    int is_static)
-{
-    if (!klass || !name || !method_func) return;
-
-    int has_type_signature = method_has_full_type_signature(method_func);
-    char *abstract_arity_key = method_arity_key(name, method_func->data.script.arg_count);
-    char *arity_key = has_type_signature ? NULL : abstract_arity_key;
-    char *type_key = method_decl_type_key(name, method_func);
-    class_remove_satisfied_abstract_methods(klass, method_func);
-
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)(is_static ? klass->static_methods : klass->methods);
-    if (!htab) {
-        free(abstract_arity_key);
-        free(type_key);
-        return;
+const toad_property_t *toad_class_property(const toad_class_t *klass, const char *name, int is_static) {
+    for (const toad_class_t *current = klass; current; current = current->prototype) {
+        const method_table_t *table = is_static ? current->static_methods : current->methods;
+        if (!table) continue;
+        for (const toad_property_t *p = table->properties; p; p = p->next)
+            if (!strcmp(p->name, name)) return p;
     }
+    return NULL;
+}
 
-    const char *keys[3] = { name, NULL, NULL };
-    keys[1] = arity_key;
-    keys[2] = type_key;
+static int index_accessor(toad_class_t *klass, method_table_t *table, toad_func_t *method) {
+    toad_accessor_kind_t kind = toad_accessor_kind(method->name);
+    if (!kind || !method->is_script) return 1;
+    if (!method->data.script.body || method->data.script.arg_count != (size_t)(kind == TOAD_SETTER) ||
+        (kind == TOAD_SETTER && (!method->data.script.arg_params || !method->data.script.arg_params[0])))
+        return 0;
+    const char *name = method->name + TOAD_ACCESSOR_PREFIX_SIZE;
+    toad_property_t *property = table->properties;
+    while (property && strcmp(property->name, name)) property = property->next;
+    if (!property) {
+        property = MEM_ALLOC(klass->arena, toad_property_t);
+        if (!property) return 0;
+        *property = (toad_property_t){.name = name, .next = table->properties};
+        table->properties = property;
+    }
+    if (kind == TOAD_GETTER) property->getter = method;
+    else property->setter = method;
+    return 1;
+}
 
-    for (size_t i = 0; i < 3; ++i) {
+int toad_class_register_method(toad_class_t *klass, const char *name, toad_func_t *method,
+                               int is_static) {
+    if (!klass || !name || !method) return 0;
+    method_table_t *table = is_static ? klass->static_methods : klass->methods;
+    if (!table) return 0;
+    char *signature = method_has_full_type_signature(method)
+                          ? method_decl_type_key(name, method)
+                          : method_arity_key(name, method->data.script.arg_count);
+    if (!signature) return 0;
+
+    int ok = 1;
+    const char *keys[] = {name, signature};
+    for (size_t i = 0; i < 2; ++i) {
         const char *key = keys[i];
-        if (!key) continue;
-
-        method_entry_t search;
-        method_entry_t result;
-        search.name = (char *)key;
-        if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-            result.func = method_func;
-            HTAB_OP(method_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-            continue;
-        }
-
-        size_t key_len = strlen(key);
-        char *method_name = (char *)mem_alloc(klass->arena, key_len + 1);
-        if (!method_name) continue;
-        memcpy(method_name, key, key_len + 1);
-
         method_entry_t entry;
-        entry.name = method_name;
-        entry.func = method_func;
-        HTAB_OP(method_entry_t, do)(htab, entry, HTAB_INSERT, &result);
+        if (method_table_find(table, key, &entry)) {
+            if (!i && entry.func != method) table->has_overloads = 1;
+            entry.func = method;
+            ok = method_table_apply(table, entry, TABLE_REPLACE, NULL);
+        } else {
+            entry.name = class_copy_string(klass->arena, key);
+            entry.func = method;
+            ok = entry.name && method_table_apply(table, entry, TABLE_INSERT, NULL);
+        }
+        if (!ok) break;
     }
+    free(signature);
+    if (!ok || !index_accessor(klass, table, method)) return 0;
+    class_remove_satisfied_abstract_methods(klass, method);
+    return 1;
+}
 
-    free(abstract_arity_key);
-    free(type_key);
+void toad_class_add_method(toad_class_t *klass, const char *name, toad_func_t *method,
+                           int is_static) {
+    (void)toad_class_register_method(klass, name, method, is_static);
 }
 
 void toad_class_add_constructor(
@@ -1340,7 +1694,7 @@ void toad_class_add_constructor(
     char *arity_key = method_arity_key("constructor", constructor_func->data.script.arg_count);
     char *type_key = method_decl_type_key("constructor", constructor_func);
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->constructors;
+    method_table_t *htab = klass->constructors;
     const char *keys[2] = { has_type_signature ? NULL : arity_key, type_key };
 
     for (size_t i = 0; i < 2; ++i) {
@@ -1350,9 +1704,9 @@ void toad_class_add_constructor(
         method_entry_t search;
         method_entry_t result;
         search.name = (char *)key;
-        if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
+        if (method_table_apply(htab, search, TABLE_FIND, &result)) {
             result.func = constructor_func;
-            HTAB_OP(method_entry_t, do)(htab, result, HTAB_REPLACE, &result);
+            method_table_apply(htab, result, TABLE_REPLACE, &result);
             continue;
         }
 
@@ -1362,7 +1716,7 @@ void toad_class_add_constructor(
         method_entry_t entry;
         entry.name = constructor_name;
         entry.func = constructor_func;
-        HTAB_OP(method_entry_t, do)(htab, entry, HTAB_INSERT, &result);
+        method_table_apply(htab, entry, TABLE_INSERT, &result);
     }
 
     free(arity_key);
@@ -1376,36 +1730,8 @@ toad_func_t *toad_class_lookup_constructor_typed(
 {
     if (!klass) return NULL;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->constructors;
-    if (htab) {
-        char *key = method_call_type_key("constructor", argc, args);
-        if (key) {
-            method_entry_t search;
-            method_entry_t result;
-            search.name = key;
-            if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-                free(key);
-                return result.func;
-            }
-            free(key);
-        }
-
-        toad_func_t *typed_constructor =
-            method_table_find_typed_match(htab, "constructor", argc, args);
-        if (typed_constructor) return typed_constructor;
-
-        key = method_arity_key("constructor", argc);
-        if (key) {
-            method_entry_t search;
-            method_entry_t result;
-            search.name = key;
-            if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-                free(key);
-                return result.func;
-            }
-            free(key);
-        }
-    }
+    toad_func_t *match = method_table_resolve(klass->constructors, "constructor", argc, args);
+    if (match) return match;
 
     if (klass->constructor && klass->constructor->data.script.arg_count == argc) {
         return klass->constructor;
@@ -1422,11 +1748,11 @@ void toad_class_add_abstract_method(toad_class_t *klass, const char *name) {
     if (!klass || !name || !klass->abstract_methods) return;
     if (class_has_own_concrete_method(klass, name)) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->abstract_methods;
+    method_table_t *htab = klass->abstract_methods;
     method_entry_t search;
     method_entry_t result;
     search.name = (char *)name;
-    if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) return;
+    if (method_table_apply(htab, search, TABLE_FIND, &result)) return;
 
     size_t name_len = strlen(name);
     char *method_name = (char *)mem_alloc(klass->arena, name_len + 1);
@@ -1436,7 +1762,7 @@ void toad_class_add_abstract_method(toad_class_t *klass, const char *name) {
     method_entry_t entry;
     entry.name = method_name;
     entry.func = NULL;
-    HTAB_OP(method_entry_t, do)(htab, entry, HTAB_INSERT, &result);
+    method_table_apply(htab, entry, TABLE_INSERT, &result);
 }
 
 static void class_add_abstract_method_signature_entry(toad_class_t *klass,
@@ -1445,11 +1771,11 @@ static void class_add_abstract_method_signature_entry(toad_class_t *klass,
     if (!klass || !name || !signature || !klass->abstract_methods) return;
     if (class_has_own_concrete_method_signature(klass, name, signature)) return;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->abstract_methods;
+    method_table_t *htab = klass->abstract_methods;
     method_entry_t search;
     method_entry_t result;
     search.name = (char *)name;
-    if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) return;
+    if (method_table_apply(htab, search, TABLE_FIND, &result)) return;
 
     char *method_name = class_copy_string(klass->arena, name);
     if (!method_name) return;
@@ -1457,7 +1783,7 @@ static void class_add_abstract_method_signature_entry(toad_class_t *klass,
     method_entry_t entry;
     entry.name = method_name;
     entry.func = signature;
-    HTAB_OP(method_entry_t, do)(htab, entry, HTAB_INSERT, &result);
+    method_table_apply(htab, entry, TABLE_INSERT, &result);
 }
 
 void toad_class_add_abstract_method_arity(
@@ -1509,7 +1835,8 @@ void toad_class_add_abstract_method_signature(
         (toad_func_t *)mem_alloc(klass->arena, sizeof(toad_func_t));
     if (signature) {
         *signature = method;
-        if (signature->closure_env) toad_env_retain(signature->closure_env);
+        if (signature->closure_env && !toad_object_storage(toad_val_class(klass)))
+            toad_env_retain(signature->closure_env);
         signature->name = class_copy_string(klass->arena, name);
         signature->next = NULL;
         class_add_abstract_method_signature_entry(klass, key_value, signature);
@@ -1525,23 +1852,28 @@ void toad_class_add_abstract_methods_from(
 {
     if (!klass || !interface_class || !interface_class->abstract_methods) return;
 
-    HTAB(method_entry_t) *htab =
-        (HTAB(method_entry_t) *)interface_class->abstract_methods;
-    HTAB_EL(method_entry_t) *els_addr =
-        VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    method_table_t *htab =
+        interface_class->abstract_methods;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH && els_addr[i].el.name) {
+    for (size_t i = 0; i < bound; ++i) {
+        method_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item && item->name) {
+            /* A structural instance property may also be implemented by
+             * storage. checked_instance validates it after construction. */
+            if (item->func && !item->func->is_static_method && toad_class_contract(klass) &&
+                toad_accessor_kind(item->func->name) &&
+                class_field_type(klass, NULL, item->func->name + TOAD_ACCESSOR_PREFIX_SIZE, 0))
+                continue;
             if (class_has_concrete_method_signature(
-                    klass, els_addr[i].el.name, els_addr[i].el.func)) {
+                    klass, item->name, item->func)) {
                 continue;
             }
-            if (els_addr[i].el.func) {
+            if (item->func) {
                 class_add_abstract_method_signature_entry(
-                    klass, els_addr[i].el.name, els_addr[i].el.func);
+                    klass, item->name, item->func);
             } else {
-                toad_class_add_abstract_method(klass, els_addr[i].el.name);
+                toad_class_add_abstract_method(klass, item->name);
             }
         }
     }
@@ -1554,14 +1886,14 @@ toad_func_t *toad_class_lookup_method(
 {
     if (!klass || !name) return NULL;
 
-    HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)(is_static ? klass->static_methods : klass->methods);
+    method_table_t *htab = (is_static ? klass->static_methods : klass->methods);
     if (!htab) return NULL;
 
     // Try current class
     method_entry_t search;
     method_entry_t result;
     search.name = (char *)name;
-    if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
+    if (method_table_apply(htab, search, TABLE_FIND, &result)) {
         return result.func;
     }
 
@@ -1573,6 +1905,29 @@ toad_func_t *toad_class_lookup_method(
     return NULL;
 }
 
+/* The default name entry only represents one overload. Look through the
+ * remaining overloads if that entry cannot meet the public contract. */
+int toad_instance_matches_method(toad_instance_t *instance, const toad_type_t *requirement,
+                                 toad_env_t *env) {
+    toad_func_t *named = toad_instance_get_method(instance, requirement->key);
+    if (!named) return requirement->optional != 0;
+    if (named->access_level == TOAD_ACCESS_PUBLIC &&
+        toad_type_accepts(requirement, toad_val_bound_method(instance, named), env)) return 1;
+    for (toad_class_t *klass = instance->klass; klass; klass = klass->prototype) {
+        method_table_t *table = klass->methods;
+        if (!table) continue;
+        size_t bound = hash_map_capacity(&table->map);
+        for (size_t i = 0; i < bound; ++i) {
+            method_entry_t *item = hash_map_value_at(&table->map, i);
+            toad_func_t *method = item ? item->func : NULL;
+            if (!method || method == named || method->access_level != TOAD_ACCESS_PUBLIC ||
+                !method->name || strcmp(method->name, requirement->key)) continue;
+            if (toad_type_accepts(requirement, toad_val_bound_method(instance, method), env)) return 1;
+        }
+    }
+    return 0;
+}
+
 toad_func_t *toad_class_lookup_method_arity(
     toad_class_t *klass,
     const char *name,
@@ -1581,8 +1936,8 @@ toad_func_t *toad_class_lookup_method_arity(
 {
     if (!klass || !name) return NULL;
 
-    HTAB(method_entry_t) *htab =
-        (HTAB(method_entry_t) *)(is_static ? klass->static_methods : klass->methods);
+    method_table_t *htab =
+        (is_static ? klass->static_methods : klass->methods);
     if (!htab) return NULL;
 
     char *key = method_arity_key(name, argc);
@@ -1590,7 +1945,7 @@ toad_func_t *toad_class_lookup_method_arity(
         method_entry_t search;
         method_entry_t result;
         search.name = key;
-        if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
+        if (method_table_apply(htab, search, TABLE_FIND, &result)) {
             free(key);
             return result.func;
         }
@@ -1612,16 +1967,15 @@ toad_func_t *toad_class_lookup_method_signature(
 {
     if (!klass || !signature || !signature->name) return NULL;
 
-    HTAB(method_entry_t) *htab =
-        (HTAB(method_entry_t) *)(signature->is_static_method ? klass->static_methods : klass->methods);
+    method_table_t *htab =
+        (signature->is_static_method ? klass->static_methods : klass->methods);
     if (htab) {
-        HTAB_EL(method_entry_t) *els_addr =
-            VARR_ADDR(HTAB_EL(method_entry_t), htab->els);
-        htab_size_t bound = htab->els_bound;
+        size_t bound = hash_map_capacity(&htab->map);
 
-        for (htab_size_t i = 0; i < bound; ++i) {
-            if (els_addr[i].hash == HTAB_DELETED_HASH) continue;
-            toad_func_t *method = els_addr[i].el.func;
+        for (size_t i = 0; i < bound; ++i) {
+            method_entry_t *item = hash_map_value_at(&htab->map, i);
+            if (!item) continue;
+            toad_func_t *method = item->func;
             if (method_signatures_exactly_match(signature, method)) return method;
         }
     }
@@ -1642,37 +1996,24 @@ toad_func_t *toad_class_lookup_method_typed(
 {
     if (!klass || !name) return NULL;
 
-    HTAB(method_entry_t) *htab =
-        (HTAB(method_entry_t) *)(is_static ? klass->static_methods : klass->methods);
+    method_table_t *htab =
+        (is_static ? klass->static_methods : klass->methods);
     if (!htab) return NULL;
 
-    char *key = method_call_type_key(name, argc, args);
-    if (key) {
-        method_entry_t search;
-        method_entry_t result;
-        search.name = key;
-        if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-            free(key);
-            return result.func;
-        }
-        free(key);
+    /* A single candidate needs neither a temporary string key nor a scan
+     * of the whole table. Keep all type, arity and inherited dispatch rules. */
+    if (!htab->has_overloads) {
+        method_entry_t entry;
+        if (!method_table_find(htab, name, &entry))
+            return toad_class_lookup_method_typed(klass->prototype, name, is_static, argc, args);
+        toad_func_t *single = entry.func;
+        if (single && single->is_script && single->data.script.arg_count == argc &&
+            (!method_has_full_type_signature(single) ||
+             method_match_type_score(single, name, argc, args) > 0)) return single;
     }
 
-    toad_func_t *typed_method =
-        method_table_find_typed_match(htab, name, argc, args);
-    if (typed_method) return typed_method;
-
-    key = method_arity_key(name, argc);
-    if (key) {
-        method_entry_t search;
-        method_entry_t result;
-        search.name = key;
-        if (HTAB_OP(method_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-            free(key);
-            return result.func;
-        }
-        free(key);
-    }
+    toad_func_t *match = method_table_resolve(htab, name, argc, args);
+    if (match) return match;
 
     if (klass->prototype) {
         toad_func_t *parent_method =
@@ -1681,6 +2022,28 @@ toad_func_t *toad_class_lookup_method_typed(
     }
 
     return NULL;
+}
+
+/* Read both pieces from the owning table. An inherited static field
+ * can acquire a new owner even when the two revision numbers coincide. */
+uint64_t toad_read_field_revision(toad_value_t receiver, const char *name,
+                                  toad_value_t *value, const void **owner) {
+    int instance = receiver.type == TOAD_VAL_INSTANCE;
+    toad_class_t *klass = instance ? NULL : receiver.data.class_val.klass;
+    do {
+        field_table_t *fields = instance ? receiver.data.instance_val.instance->fields :
+                                          klass->static_fields;
+        field_entry_t *entry = fields ? hash_map_get(&fields->map, &name) : NULL;
+        if (entry) {
+            *value = toad_value_borrow(entry->value);
+            *owner = fields;
+            return entry->revision;
+        }
+        if (instance) break;
+        klass = klass->prototype;
+    } while (klass);
+    *owner = NULL;
+    return 0;
 }
 
 int toad_class_get_static_field(
@@ -1723,50 +2086,48 @@ toad_value_t *toad_class_get_static_field_slot(
     return NULL;
 }
 
-void toad_class_set_static_field(
-    toad_class_t *klass,
-    const char *name,
-    toad_value_t value)
-{
+static int store_static_field(toad_class_t *klass, const char *name, const char *declared_type,
+                              toad_value_t value, int access, int declare) {
+    field_table_t *fields = klass->static_fields;
+    if (!fields) return 0;
     toad_value_t stored;
-    const char *declared_type;
-    if (!klass || !name || !klass->static_fields) return;
-    declared_type = toad_class_get_static_field_type(klass, name);
-    if (declared_type && !instance_value_matches_field_type(klass, value, declared_type))
-        return;
-    if (toad_value_copy_to_pool(toad_value_borrow(value), klass->arena,
-                                  &stored) != 0)
-        return;
-
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)klass->static_fields;
-
-    field_entry_t search;
-    field_entry_t result;
-    search.name = (char *)name;
-    if (HTAB_OP(field_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-        toad_value_destroy(&result.value);
-        result.value = stored;
-        HTAB_OP(field_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-        return;
+    if (toad_value_copy_to_pool(toad_value_borrow(value), klass->arena, &stored) != 0)
+        return 0;
+    field_entry_t *slot = hash_map_get(&fields->map, &name);
+    if (declared_type && (declare || !slot)) {
+        declared_type = class_copy_string(klass->arena, declared_type);
+        if (!declared_type) goto fail;
     }
-
-    size_t name_len = strlen(name);
-    char *field_name = (char *)mem_alloc(klass->arena, name_len + 1);
-    if (!field_name) {
-        toad_value_destroy(&stored);
-        return;
+    if (slot) {
+        if (slot->revision == UINT64_MAX) goto fail;
+        toad_value_t old = slot->value;
+        slot->value = stored;
+        ++slot->revision;
+        if (declare) {
+            slot->owner_class = klass;
+            slot->access_level = access;
+            slot->declared_type = declared_type;
+        }
+        toad_value_destroy(&old);
+    } else {
+        if (klass->static_field_version == UINT64_MAX) goto fail;
+        field_entry_t entry = {
+            .revision = 1,
+            .name = class_copy_string(klass->arena, name), .value = stored,
+            .access_level = access, .owner_class = klass, .declared_type = declared_type
+        };
+        if (!entry.name || hash_map_put(&fields->map, &entry.name, &entry) != STL_OK) goto fail;
+        ++klass->static_field_version;
     }
-    memcpy(field_name, name, name_len + 1);
+    if (callable_field_type(stored.type)) fields->may_have_callables = 1;
+    return 1;
+fail:
+    toad_value_destroy(&stored);
+    return 0;
+}
 
-    field_entry_t entry;
-    entry.name = field_name;
-    entry.value = stored;
-    entry.access_level = TOAD_ACCESS_PUBLIC;
-    entry.owner_class = klass;
-    entry.declared_type = declared_type;
-
-    HTAB_OP(field_entry_t, do)(htab, entry, HTAB_INSERT, &result);
-    klass->static_field_version++;
+void toad_class_set_static_field(toad_class_t *klass, const char *name, toad_value_t value) {
+    (void)toad_class_set_static_field_checked(klass, name, value, NULL, 0);
 }
 
 void toad_class_declare_static_field(
@@ -1785,48 +2146,9 @@ int toad_class_declare_static_field_typed(
     toad_value_t value,
     int access_level)
 {
-    toad_value_t stored;
     if (!klass || !name || !klass->static_fields) return 0;
-    if (declared_type && !instance_value_matches_field_type(klass, value, declared_type))
-        return 0;
-    if (toad_value_copy_to_pool(toad_value_borrow(value), klass->arena,
-                                  &stored) != 0)
-        return 0;
-
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)klass->static_fields;
-    field_entry_t search;
-    field_entry_t result;
-    search.name = (char *)name;
-    if (HTAB_OP(field_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-        toad_value_destroy(&result.value);
-        result.value = stored;
-        result.access_level = access_level;
-        result.owner_class = klass;
-        result.declared_type = declared_type
-            ? class_copy_string(klass->arena, declared_type) : NULL;
-        HTAB_OP(field_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-        return 1;
-    }
-
-    size_t name_len = strlen(name);
-    char *field_name = (char *)mem_alloc(klass->arena, name_len + 1);
-    if (!field_name) {
-        toad_value_destroy(&stored);
-        return 0;
-    }
-    memcpy(field_name, name, name_len + 1);
-
-    field_entry_t entry;
-    entry.name = field_name;
-    entry.value = stored;
-    entry.access_level = access_level;
-    entry.owner_class = klass;
-    entry.declared_type = declared_type
-        ? class_copy_string(klass->arena, declared_type) : NULL;
-
-    HTAB_OP(field_entry_t, do)(htab, entry, HTAB_INSERT, &result);
-    klass->static_field_version++;
-    return 1;
+    if (declared_type && !instance_value_matches_field_type(klass, value, declared_type)) return 0;
+    return store_static_field(klass, name, declared_type, value, access_level, 1);
 }
 
 const char *toad_class_get_static_field_type(
@@ -1856,12 +2178,15 @@ int toad_class_set_static_field_checked(
         if (error_msg && error_msg_len > 0) {
             snprintf(error_msg, error_msg_len,
                      "static field '%s' expects '%s' but received '%s'",
-                     name, declared_type, value_signature_type(value));
+                     name, declared_type, value.type == TOAD_VAL_INTEGER ? "int64" :
+                         value.type == TOAD_VAL_BOOL ? "boolean" : value_signature_type(value));
         }
         return 0;
     }
-    toad_class_set_static_field(klass, name, value);
-    return 1;
+    if (store_static_field(klass, name, declared_type, value, TOAD_ACCESS_PUBLIC, 0)) return 1;
+    if (error_msg && error_msg_len)
+        snprintf(error_msg, error_msg_len, "Cannot store static field '%s'", name);
+    return 0;
 }
 
 int toad_class_get_static_field_access(
@@ -1955,29 +2280,28 @@ void toad_class_finalize_abstract_methods(toad_class_t *klass) {
     if (!klass) return;
 
     if (klass->prototype && klass->prototype->abstract_methods) {
-        HTAB(method_entry_t) *parent_htab =
-            (HTAB(method_entry_t) *)klass->prototype->abstract_methods;
-        HTAB_EL(method_entry_t) *els_addr =
-            VARR_ADDR(HTAB_EL(method_entry_t), parent_htab->els);
-        htab_size_t bound = parent_htab->els_bound;
+        method_table_t *parent_htab =
+            klass->prototype->abstract_methods;
+        size_t bound = hash_map_capacity(&parent_htab->map);
 
-        for (htab_size_t i = 0; i < bound; ++i) {
-            if (els_addr[i].hash != HTAB_DELETED_HASH &&
+        for (size_t i = 0; i < bound; ++i) {
+            method_entry_t *item = hash_map_value_at(&parent_htab->map, i);
+            if (item &&
                 !class_has_own_concrete_method_signature(
-                    klass, els_addr[i].el.name, els_addr[i].el.func)) {
-                if (els_addr[i].el.func) {
+                    klass, item->name, item->func)) {
+                if (item->func) {
                     class_add_abstract_method_signature_entry(
-                        klass, els_addr[i].el.name, els_addr[i].el.func);
+                        klass, item->name, item->func);
                 } else {
-                    toad_class_add_abstract_method(klass, els_addr[i].el.name);
+                    toad_class_add_abstract_method(klass, item->name);
                 }
             }
         }
     }
 
     if (klass->abstract_methods) {
-        HTAB(method_entry_t) *htab = (HTAB(method_entry_t) *)klass->abstract_methods;
-        if (htab->els_num > 0) klass->is_abstract = 1;
+        method_table_t *htab = klass->abstract_methods;
+        if (hash_map_size(&htab->map) > 0) klass->is_abstract = 1;
     }
 }
 
@@ -2081,40 +2405,42 @@ const cmeta_type_desc *toad_class_cmeta_type(const toad_class_t *klass) {
 void toad_class_destroy(toad_class_t *klass) {
     if (!klass) return;
 
-    // Release captured scopes held by methods before destroying the tables.
-    // func->closure_env is nulled after release so duplicate entries for the
-    // same method (arity/type keys) do not double-release.
-    class_release_method_table_closures(klass->constructors);
-    class_release_method_table_closures(klass->methods);
-    class_release_method_table_closures(klass->static_methods);
-    class_release_method_table_closures(klass->abstract_methods);
+    /* Script methods and inherited signatures borrow their declaring arena.
+     * Native clones independently retain the copied method definitions. */
+    if (!toad_object_storage(toad_val_class(klass))) {
+        class_release_method_table_closures(klass->constructors);
+        class_release_method_table_closures(klass->methods);
+        class_release_method_table_closures(klass->static_methods);
+        class_release_method_table_closures(klass->abstract_methods);
+        for (toad_func_t *fn = toad_class_initializers(klass); fn; fn = fn->next)
+            class_release_method_closure(fn);
+    }
 
     // Free hash tables
     if (klass->constructors) {
-        HTAB(method_entry_t) *constructors_htab = (HTAB(method_entry_t) *)klass->constructors;
-        HTAB_OP(method_entry_t, destroy)(&constructors_htab);
+        method_table_t *constructors_htab = klass->constructors;
+        method_table_destroy(&constructors_htab);
     }
     if (klass->methods) {
-        HTAB(method_entry_t) *methods_htab = (HTAB(method_entry_t) *)klass->methods;
-        HTAB_OP(method_entry_t, destroy)(&methods_htab);
+        method_table_t *methods_htab = klass->methods;
+        method_table_destroy(&methods_htab);
     }
     if (klass->static_methods) {
-        HTAB(method_entry_t) *static_methods_htab = (HTAB(method_entry_t) *)klass->static_methods;
-        HTAB_OP(method_entry_t, destroy)(&static_methods_htab);
+        method_table_t *static_methods_htab = klass->static_methods;
+        method_table_destroy(&static_methods_htab);
     }
     if (klass->static_fields) {
-        HTAB(field_entry_t) *static_fields_htab = (HTAB(field_entry_t) *)klass->static_fields;
-        HTAB_EL(field_entry_t) *entries =
-            VARR_ADDR(HTAB_EL(field_entry_t), static_fields_htab->els);
-        for (htab_size_t i = 0; i < static_fields_htab->els_bound; ++i) {
-            if (entries[i].hash != HTAB_DELETED_HASH)
-                toad_value_destroy(&entries[i].el.value);
+        field_table_t *static_fields_htab = klass->static_fields;
+        for (size_t i = 0; i < hash_map_capacity(&static_fields_htab->map); ++i) {
+            field_entry_t *item = hash_map_value_at(&static_fields_htab->map, i);
+            if (item)
+                toad_value_destroy(&item->value);
         }
-        HTAB_OP(field_entry_t, destroy)(&static_fields_htab);
+        field_table_destroy(&static_fields_htab);
     }
     if (klass->abstract_methods) {
-        HTAB(method_entry_t) *abstract_methods_htab = (HTAB(method_entry_t) *)klass->abstract_methods;
-        HTAB_OP(method_entry_t, destroy)(&abstract_methods_htab);
+        method_table_t *abstract_methods_htab = klass->abstract_methods;
+        method_table_destroy(&abstract_methods_htab);
     }
     if (klass->instance_field_defaults && klass->instance_field_has_default) {
         for (size_t i = 0; i < klass->instance_field_count; ++i) {
@@ -2159,6 +2485,9 @@ static toad_value_t instance_clone_stored_value(toad_instance_t *instance,
                                                    toad_value_t value) {
     mem_pool_t *arena = instance ? instance->arena : NULL;
     if (!arena) return value;
+    if ((toad_is_oop_value(value.type) && toad_object_storage(value)) ||
+        value.type == TOAD_VAL_FUNCTION || value.type == TOAD_VAL_COROUTINE)
+        return toad_value_retain(value);
 
     switch (value.type) {
         case TOAD_VAL_STRING:
@@ -2193,6 +2522,11 @@ static toad_value_t instance_clone_stored_value(toad_instance_t *instance,
                 klass = toad_class_clone_to_arena(klass, arena);
             copy = toad_instance_create(klass, arena);
             if (!copy) return (toad_value_t){ .type = TOAD_VAL_NULL };
+            const toad_type_t *arguments = toad_instance_type_arguments(source);
+            if (!toad_bind_instance_types(copy, arguments, NULL)) {
+                toad_instance_destroy(copy);
+                return (toad_value_t){ .type = TOAD_VAL_NULL };
+            }
             instance_clone_fields_ctx_t clone_ctx = {copy};
             toad_instance_foreach_named_field(source, instance_clone_field, &clone_ctx);
             return toad_val_instance(copy);
@@ -2211,10 +2545,6 @@ static toad_value_t instance_clone_stored_value(toad_instance_t *instance,
         default:
             return value;
     }
-}
-
-static void instance_release_stored_value(toad_value_t value) {
-    toad_value_destroy(&value);
 }
 
 toad_instance_t *toad_instance_create(
@@ -2237,7 +2567,7 @@ toad_instance_t *toad_instance_create(
     instance->field_version = 1;
 
     // Instance-owned raw CSTL table; field names are arena-owned.
-    HTAB(field_entry_t) *fields_htab = field_entry_t_htab_new(SIZE_MAX);
+    field_table_t *fields_htab = field_table_new(SIZE_MAX);
 
     if (!fields_htab) {
         return NULL;
@@ -2245,8 +2575,8 @@ toad_instance_t *toad_instance_create(
 
     instance->fields = fields_htab;
 
-    if (klass->instance_field_count > 0 &&
-        instance_ensure_slot_capacity(instance, klass->instance_field_count)) {
+    if (klass->instance_field_count > 0) {
+        if (!instance_ensure_slot_capacity(instance, klass->instance_field_count)) goto fail;
         for (size_t i = 0; i < klass->instance_field_count; ++i) {
             if (!klass->instance_field_names[i]) continue;
             toad_value_t value;
@@ -2257,11 +2587,14 @@ toad_instance_t *toad_instance_create(
                 memset(&value, 0, sizeof(value));
                 value.type = TOAD_VAL_NULL;
             }
-            toad_instance_set_field(instance, klass->instance_field_names[i], value);
+            if (!toad_instance_set_field_checked(instance, klass->instance_field_names[i], value, NULL, 0))
+                goto fail;
         }
     }
-
     return instance;
+fail:
+    toad_instance_destroy(instance);
+    return NULL;
 }
 
 int toad_instance_get_field(
@@ -2281,13 +2614,13 @@ int toad_instance_get_field(
 
     if (!instance->fields) return 0;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)instance->fields;
+    field_table_t *htab = instance->fields;
 
     field_entry_t search;
     field_entry_t result;
     search.name = (char *)name;
 
-    if (HTAB_OP(field_entry_t, do)(htab, search, HTAB_FIND, &result)) {
+    if (field_table_apply(htab, search, TABLE_FIND, &result)) {
         *out_value = toad_value_borrow(result.value);
         return 1;
     }
@@ -2312,92 +2645,56 @@ toad_value_t *toad_instance_get_field_slot(
     return field_table_find_slot(instance->fields, name);
 }
 
-void toad_instance_set_field(
-    toad_instance_t *instance,
-    const char *name,
-    toad_value_t value)
-{
-    toad_value_t stored;
-    const char *declared_type;
-    if (!instance || !name) return;
-    if (!instance->fields) return;
-    declared_type = toad_class_get_instance_field_type(instance->klass, name);
-    if (declared_type && !instance_value_matches_field_type(
-            instance->klass, value, declared_type))
-        return;
+static int store_instance_field(toad_instance_t *instance, const char *name, toad_value_t value,
+                                const char *declared_type) {
+    if (!instance->fields || !instance->klass) return 0;
+    toad_value_t stored = instance_clone_stored_value(instance, value);
+    if (stored.type != value.type) return 0;
+    size_t index;
+    if (!class_ensure_instance_field(instance->klass, name, &index) || index == SIZE_MAX ||
+        !instance_ensure_slot_capacity(instance, index + 1)) goto fail;
 
-    stored = instance_clone_stored_value(instance, value);
-
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)instance->fields;
-
-    size_t slot_index = 0;
-    int has_slot = class_ensure_instance_field(instance->klass, name, &slot_index) &&
-                   instance_ensure_slot_capacity(instance, slot_index + 1);
-    if (has_slot) {
-        int was_used = instance->field_slot_used[slot_index] ? 1 : 0;
-        if (was_used) instance_release_stored_value(instance->field_slots[slot_index]);
-        instance->field_slots[slot_index] = stored;
-        instance->field_slot_used[slot_index] = 1;
-        {
-            const char *slot_type = instance->klass->instance_field_types
-                ? instance->klass->instance_field_types[slot_index]
-                : NULL;
-            if (instance->cmeta_bool_slots) {
-                instance->cmeta_bool_slots[slot_index] =
-                    slot_type &&
-                    (strcmp(slot_type, "bool") == 0 ||
-                     strcmp(slot_type, "boolean") == 0) &&
-                    stored.type == TOAD_VAL_BOOL &&
-                    stored.data.boolean != 0;
-            }
-            if (instance->cmeta_string_slots) {
-                toad_cmeta_string_slot_t *projection =
-                    &instance->cmeta_string_slots[slot_index];
-                projection->data = NULL;
-                projection->length = 0u;
-                projection->owned = 0u;
-                if (slot_type && strcmp(slot_type, "string") == 0 &&
-                    stored.type == TOAD_VAL_STRING) {
-                    projection->data = (char *)stored.data.string.data;
-                    projection->length = stored.data.string.len;
-                }
-            }
-        }
-        if (slot_index + 1 > instance->field_slot_count) {
-            instance->field_slot_count = slot_index + 1;
-        }
-        if (!was_used) {
-            instance->field_version++;
-        }
+    field_table_t *fields = instance->fields;
+    field_entry_t *slot = hash_map_get(&fields->map, &name);
+    if (slot) {
+        if (slot->revision == UINT64_MAX) goto fail;
+        toad_value_t old = slot->value;
+        slot->value = stored;
+        ++slot->revision;
+        toad_value_destroy(&old);
+    } else {
+        if (instance->field_version == UINT64_MAX) goto fail;
+        field_entry_t entry = {
+            .revision = 1,
+            .name = class_copy_string(instance->arena, name),
+            .value = stored, .access_level = TOAD_ACCESS_PUBLIC, .owner_class = instance->klass
+        };
+        if (!entry.name || hash_map_put(&fields->map, &entry.name, &entry) != STL_OK) goto fail;
+        ++instance->field_version;
     }
-
-    field_entry_t search;
-    field_entry_t result;
-    search.name = (char *)name;
-    if (HTAB_OP(field_entry_t, do)(htab, search, HTAB_FIND, &result)) {
-        if (!has_slot) instance_release_stored_value(result.value);
-        result.value = stored;
-        HTAB_OP(field_entry_t, do)(htab, result, HTAB_REPLACE, &result);
-        return;
+    /* Commit projections only once the owning field is installed. No
+     * fallible operations may follow this point. */
+    if (callable_field_type(stored.type)) fields->may_have_callables = 1;
+    instance->field_slots[index] = stored;
+    instance->field_slot_used[index] = 1;
+    if (index >= instance->field_slot_count) instance->field_slot_count = index + 1;
+    instance->cmeta_bool_slots[index] = stored.type == TOAD_VAL_BOOL && stored.data.boolean &&
+        declared_type && (!strcmp(declared_type, "bool") || !strcmp(declared_type, "boolean"));
+    toad_cmeta_string_slot_t *projection = &instance->cmeta_string_slots[index];
+    if (projection->owned) free(projection->data);
+    *projection = (toad_cmeta_string_slot_t){0};
+    if (stored.type == TOAD_VAL_STRING && declared_type && !strcmp(declared_type, "string")) {
+        projection->data = (char *)stored.data.string.data;
+        projection->length = stored.data.string.len;
     }
+    return 1;
+fail:
+    toad_value_destroy(&stored);
+    return 0;
+}
 
-    // Copy field name into arena
-    size_t name_len = strlen(name);
-    char *field_name = (char *)mem_alloc(instance->arena, name_len + 1);
-    if (!field_name) return;
-    memcpy(field_name, name, name_len + 1);
-
-    // Create entry
-    field_entry_t entry;
-    entry.name = field_name;
-    entry.value = stored;
-    entry.access_level = TOAD_ACCESS_PUBLIC;
-    entry.owner_class = instance->klass;
-    entry.declared_type = NULL;
-
-    // Store in hash table
-    HTAB_OP(field_entry_t, do)(htab, entry, HTAB_INSERT, &result);
-    if (!has_slot) instance->field_version++;
+void toad_instance_set_field(toad_instance_t *instance, const char *name, toad_value_t value) {
+    (void)toad_instance_set_field_checked(instance, name, value, NULL, 0);
 }
 
 static int instance_value_matches_field_type(toad_class_t *klass,
@@ -2407,8 +2704,9 @@ static int instance_value_matches_field_type(toad_class_t *klass,
     if (!klass || !declared_type) return 1;
     if (value.type == TOAD_VAL_NULL) return 1;
     if (strcmp(declared_type, "any") == 0) return 1;
-    if (strcmp(declared_type, "number") == 0 || strcmp(declared_type, "float") == 0)
-        return value.type == TOAD_VAL_NUMBER;
+    if (strcmp(declared_type, "number") == 0)
+        return value.type == TOAD_VAL_NUMBER || value.type == TOAD_VAL_INTEGER;
+    if (strcmp(declared_type, "float") == 0) return value.type == TOAD_VAL_NUMBER;
     if (strcmp(declared_type, "int") == 0 || strcmp(declared_type, "int64") == 0 ||
         strcmp(declared_type, "integer") == 0)
         return value.type == TOAD_VAL_INTEGER;
@@ -2450,12 +2748,15 @@ int toad_instance_set_field_checked(
         if (error_msg && error_msg_len > 0) {
             snprintf(error_msg, error_msg_len,
                      "field '%s' expects '%s' but received '%s'",
-                     name, declared_type, value_signature_type(value));
+                     name, declared_type, value.type == TOAD_VAL_INTEGER ? "int64" :
+                         value.type == TOAD_VAL_BOOL ? "boolean" : value_signature_type(value));
         }
         return 0;
     }
-    toad_instance_set_field(instance, name, value);
-    return 1;
+    if (store_instance_field(instance, name, value, declared_type)) return 1;
+    if (error_msg && error_msg_len)
+        snprintf(error_msg, error_msg_len, "Cannot store instance field '%s'", name);
+    return 0;
 }
 
 void toad_instance_foreach_field(
@@ -2465,13 +2766,13 @@ void toad_instance_foreach_field(
 {
     if (!instance || !instance->fields || !visitor) return;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)instance->fields;
-    HTAB_EL(field_entry_t) *els_addr = VARR_ADDR(HTAB_EL(field_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    field_table_t *htab = instance->fields;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            visitor(&els_addr[i].el.value, user_data);
+    for (size_t i = 0; i < bound; ++i) {
+        field_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item) {
+            visitor(&item->value, user_data);
         }
     }
 }
@@ -2483,13 +2784,13 @@ void toad_instance_foreach_named_field(
 {
     if (!instance || !instance->fields || !visitor) return;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)instance->fields;
-    HTAB_EL(field_entry_t) *els_addr = VARR_ADDR(HTAB_EL(field_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    field_table_t *htab = instance->fields;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            visitor(els_addr[i].el.name, &els_addr[i].el.value, user_data);
+    for (size_t i = 0; i < bound; ++i) {
+        field_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item) {
+            visitor(item->name, &item->value, user_data);
         }
     }
 }
@@ -2501,13 +2802,13 @@ void toad_class_foreach_static_field(
 {
     if (!klass || !klass->static_fields || !visitor) return;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)klass->static_fields;
-    HTAB_EL(field_entry_t) *els_addr = VARR_ADDR(HTAB_EL(field_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    field_table_t *htab = klass->static_fields;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            visitor(&els_addr[i].el.value, user_data);
+    for (size_t i = 0; i < bound; ++i) {
+        field_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item) {
+            visitor(&item->value, user_data);
         }
     }
 }
@@ -2519,13 +2820,13 @@ void toad_class_foreach_named_static_field(
 {
     if (!klass || !klass->static_fields || !visitor) return;
 
-    HTAB(field_entry_t) *htab = (HTAB(field_entry_t) *)klass->static_fields;
-    HTAB_EL(field_entry_t) *els_addr = VARR_ADDR(HTAB_EL(field_entry_t), htab->els);
-    htab_size_t bound = htab->els_bound;
+    field_table_t *htab = klass->static_fields;
+    size_t bound = hash_map_capacity(&htab->map);
 
-    for (htab_size_t i = 0; i < bound; ++i) {
-        if (els_addr[i].hash != HTAB_DELETED_HASH) {
-            visitor(els_addr[i].el.name, &els_addr[i].el.value, user_data);
+    for (size_t i = 0; i < bound; ++i) {
+        field_entry_t *item = hash_map_value_at(&htab->map, i);
+        if (item) {
+            visitor(item->name, &item->value, user_data);
         }
     }
 }
@@ -2562,14 +2863,13 @@ void toad_instance_destroy(toad_instance_t *instance) {
 
     // Free hash table
     if (instance->fields) {
-        HTAB(field_entry_t) *fields_htab = (HTAB(field_entry_t) *)instance->fields;
-        HTAB_EL(field_entry_t) *entries =
-            VARR_ADDR(HTAB_EL(field_entry_t), fields_htab->els);
-        for (htab_size_t i = 0; i < fields_htab->els_bound; ++i) {
-            if (entries[i].hash != HTAB_DELETED_HASH)
-                toad_value_destroy(&entries[i].el.value);
+        field_table_t *fields_htab = instance->fields;
+        for (size_t i = 0; i < hash_map_capacity(&fields_htab->map); ++i) {
+            field_entry_t *item = hash_map_value_at(&fields_htab->map, i);
+            if (item)
+                toad_value_destroy(&item->value);
         }
-        HTAB_OP(field_entry_t, destroy)(&fields_htab);
+        field_table_destroy(&fields_htab);
     }
     if (instance->cmeta_string_slots) {
         for (size_t i = 0; i < instance->field_slot_capacity; ++i) {

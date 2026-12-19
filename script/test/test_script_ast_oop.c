@@ -8,6 +8,611 @@
 #define EPS 1e-9
 
 spec("toad_script_ast_oop") {
+  describe("Class fields and parameter properties") {
+    it("initializes properties after super and binds defaults, patterns and rest parameters") {
+      toad_script_ctx_t *ctx=toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Base{constructor(protected base:number){}read(){return this.base;}}"
+          "class Child extends Base{"
+          "constructor(public start:number,private fee:number=2){super(start-1);this.start++;}"
+          "total({n=0}:{n?:number}={},...rest:number[]):number{"
+          "return this.read()+this.start+this.fee+n+rest.reduce((s,x)=>s+x,0);}}"
+          "let child=new Child(20);answer=child.total();extra=child.total({n:1},2,3);"
+          "errors=0;try{child.fee=0;}catch{errors++;}"
+          "try{let v=child.base;}catch{errors++;}"
+          "try{new Child('wrong');}catch{errors++;}"),0);
+      check_equal(toad_script_get_num(ctx,"answer"),42.0);
+      check_equal(toad_script_get_num(ctx,"extra"),48.0);
+      check_equal(toad_script_get_num(ctx,"errors"),3.0);
+      toad_script_free(ctx);
+    }
+
+    it("preserves readonly and compound contracts on instances after the defining AST is released") {
+      toad_script_ctx_t *ctx=toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Row{static readonly unit='kg';readonly id:number;"
+          "readonly info:{count:number}={count:0};"
+          "constructor(public readonly name:string,public nums:readonly number[],id:number){this.id=id;}"
+          "edit(){this.id++;}}class Child extends Row{}"
+          "let row=new Child('Ada',[20],21);let alias=row;"),0);
+      check_equal(toad_script_run(ctx,
+          "errors=0;try{row.id=0;}catch{errors++;}try{alias.name='bad';}catch{errors++;}"
+          "try{row.edit();}catch{errors++;}try{Child.unit='bad';}catch{errors++;}"
+          "try{row.info={count:0};}catch{errors++;}try{row.nums[0]=0;}catch{errors++;}"
+          "try{alias.nums=['wrong'];}catch{errors++;}row.info.count++;"
+          "answer=row.nums[0]+row.info.count+row.id;name=row.name;unit=Row.unit;"),0);
+      check_equal(toad_script_get_num(ctx,"errors"),7.0);
+      check_equal(toad_script_get_num(ctx,"answer"),42.0);
+      check_equal(toad_script_get_str(ctx,"name"),"Ada");
+      check_equal(toad_script_get_str(ctx,"unit"),"kg");
+      toad_script_free(ctx);
+    }
+
+    it("rejects duplicate properties and bad field initializers before publishing the class") {
+      toad_script_ctx_t *ctx=toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_compile_ast(ctx,"class C{x:number;constructor(public x:number){}}"),-1);
+      check_equal(toad_script_compile_ast(ctx,"class C{constructor(private public x){}}"),-1);
+      check_equal(toad_script_compile_ast(ctx,"class C{method(private x){}}"),-1);
+      check_equal(toad_script_compile_ast(ctx,"class C{constructor(public ...args){}}"),-1);
+      check_equal(toad_script_compile_ast(ctx,"class C{readonly f(){}}"),-1);
+      check_equal(toad_script_compile_ast(ctx,"class C{x:number='bad';}"),-1);
+      check_equal(toad_script_run(ctx,"function input(){return 'wrong';}"),0);
+      check_equal(toad_script_run(ctx,"class Broken{qty:number=input();}"),-1);
+      check_not_null(strstr(toad_script_get_error(ctx),"qty"));
+      check_equal(toad_script_run(ctx,
+          "class Ints{data:int64[]=[1,2];}let holder={v:new Ints()};"
+          "holder.v.data=[20,22];answer=holder.v.data[0]+holder.v.data[1];"
+          "exact=is_int64(holder.v.data[1]);"),0);
+      check_equal(toad_script_get_num(ctx,"answer"),42.0);
+      check_equal(toad_script_get_num(ctx,"exact"),1.0);
+      toad_script_free(ctx);
+    }
+  }
+
+  describe("Generic classes and methods") {
+    it("retains generic callable contracts through fields, arguments, and source replacement") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "type Identity=<T>(x:T)=>T;"
+          "type Ops={id<T>(x:T):T;add(x:number):number};"
+          "function call(op:Identity):number{return op<number>(42);}"
+          "let fn:Identity=<U>(x:U):U=>x;"
+          "let ops:Ops={id<V>(x:V):V{return x;},add(x:number):number{return x+2;}};"
+          "let plain={id<Z>(x:Z):Z{return x;}};"
+          "a=call(fn);b=ops.add(ops.id(40));"), 0);
+      check_equal(toad_script_run(ctx,
+          "let value:number=ops.id<number>(42);let name:string=fn('ok');"
+          "c=value;d=plain.id<number>(42);label=name;"), 0);
+      check_equal(toad_script_get_num(ctx, "a"), 42.0);
+      check_equal(toad_script_get_num(ctx, "b"), 42.0);
+      check_equal(toad_script_get_num(ctx, "c"), 42.0);
+      check_equal(toad_script_get_num(ctx, "d"), 42.0);
+      check_equal(toad_script_get_str(ctx, "label"), "ok");
+      check_equal(toad_script_run(ctx, "let wrong:string=ops.id(42);"), -1);
+      check_contains(toad_script_get_error(ctx), "string");
+      toad_script_free(ctx);
+    }
+
+    it("binds generic method parameters by position and validates returned dynamic values") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "interface Api<T>{map<U>(x:T,fn:(s:T)=>U):U;pair<A,B>(x:A,y:B):[A,B];}"
+          "let api:Api<number>={map<V>(x:number,fn:(y:number)=>V):V{return fn(x);},"
+          "pair<X,Y>(x:X,y:Y):[X,Y]{return [x,y];}};"
+          "label=api.map<string>(42,(x:number):string=>`n${x}`);"
+          "let r=api.pair('x',42);answer=r[1];"
+          "interface Default{take<T=number>():T;}"
+          "let d:Default={take<U=string>():U{let n:any=42;return n;}};"
+          "first=d.take();"
+          "interface Shadow<T>{value:T;id<T>(x:T):T;}"
+          "let s:Shadow<string>={value:'ok',id<U>(x:U):U{return x;}};other=s.id(42);"
+          "let obj:{id<T>(x:T):T}={id<U>(x:U):U{let bad:any='bad';return bad;}};"
+          "let rec:{id<T>(x:T):T}={id:<V>(x:V):V=>{let bad:any='bad';return bad;}};"
+          "errors=0;try{obj.id(42);}catch{errors++;}try{rec.id(42);}catch{errors++;}"), 0);
+      check_equal(toad_script_run(ctx,
+          "second=d.take();try{obj.id(42);}catch{errors++;}try{rec.id(42);}catch{errors++;}"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "first"), 42.0);
+      check_equal(toad_script_get_num(ctx, "second"), 42.0);
+      check_equal(toad_script_get_num(ctx, "other"), 42.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 4.0);
+      check_equal(toad_script_get_str(ctx, "label"), "n42");
+      toad_script_free(ctx);
+    }
+
+    it("specializes generic interface methods and abstract overrides without sharing local names") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "type Row={amount:number;tag:string};"
+          "interface Api<T>{get<K extends keyof T>(x:T,k:K):T[K];}"
+          "class Store<T> implements Api<T>{get<U extends keyof T>(x:T,k:U):T[U]{return x[k];}}"
+          "let api:Api<Row>=new Store<Row>();let row:Row={amount:42,tag:'ok'};"
+          "let n:number=api.get(row,'amount');let tag:string=api.get(row,'tag');"
+          "abstract class Parent<T>{abstract pick<U>(v:T,k:U):U;run(v:T){return this.pick<number>(v,42);}}"
+          "class Child<S> extends Parent<S>{pick<R>(v:S,k:R):R{return k;}}"
+          "let o:Parent<string>=new Child<string>();"
+          "let p:number=o.pick('ok',42);answer=n+p+o.run('ok');label=tag;"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 126.0);
+      check_equal(toad_script_get_str(ctx, "label"), "ok");
+      toad_script_free(ctx);
+    }
+
+    it("rejects narrowing a generic method or substituting an unrelated result") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      const char *bad[] = {
+          "interface I{id<T>(x:T):T;}let a:I={id<U>(x:U):string{return 'bad';}};",
+          "interface I{id<T>(x:T):T;}let a:I={id<U extends number>(x:U):U{return x;}};",
+          "interface I{id<T extends number>(x:T):T;}let a:I={id<U>(x:U):U{return x;}};a.id('bad');",
+          "interface I{get<T>(x:T):Missing;}",
+          "type Id=<T>(x:T)=>T;let f:Id=<U>(x:U):U=>x;let v:string=f(42);",
+          "type Id=<T extends number=string>(x:T)=>T;",
+          "type Id=<T>(x:T)=>T;let f:Id=(x:number):number=>x;",
+          "abstract class A{abstract id<T>(x:T):T;}class B extends A{id<U>(x:U):string{return 'bad';}}",
+          "abstract class A{abstract id<T>(x:T):T;}class B extends A{id(x:number):number{return x;}}",
+          "abstract class A{abstract id<T>(x:T):T;}class B extends A{id<U extends number>(x:U):U{return x;}}",
+      };
+      for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        check_equal(toad_script_compile_ast(ctx, bad[i]), -1);
+        check_contains(toad_script_get_error(ctx), "Type error");
+      }
+      toad_script_free(ctx);
+    }
+
+    it("infers distinct instances and resolves factories declared before their classes") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "function make():Box<number>{return Factory.wrap<number>(40);}"
+          "class Factory{static wrap<T>(x:T):Box<T>{return new Box<T>(x);}}"
+          "class Box<T>{constructor(public value:T){}read():T{return this.value;}"
+          "copy():Box<T>{return new Box<T>(this.value);}id<T>(x:T):T{return x;}}"
+          "let a:Box<number>=make();let b:Box<string>=new Box('ok');"
+          "let c:Box<number>=a.copy();c.value+=2;let read:()=>number=c.read;"
+          "answer=read();start=a.value;label=a.id<string>(b.read());"
+          "let pair=new Box<Box<number>>(Box<number>(42));nested=pair.value.read();"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "nested"), 42.0);
+      check_equal(toad_script_get_num(ctx, "start"), 40.0);
+      check_equal(toad_script_get_str(ctx, "label"), "ok");
+      toad_script_free(ctx);
+    }
+
+    it("specializes public methods and accessors without invoking them during shape checks") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "reads=0;interface Cell<T>{value:T;read():T;put(n:T):void;}"
+          "class Slot<T> implements Cell<T>{constructor(private v:T){}"
+          "get value():T{reads++;return this.v;}set value(n:T){this.v=n;}"
+          "read():T{return this.v;}put(n:T):void{this.v=n;}}"
+          "let row:Cell<number>=new Slot<number>(40);before=reads;row.put(row.value+2);"
+          "answer=row.read();let other:any=row;errors=0;"
+          "try{other.value='x';}catch{errors++;}try{other.put('x');}catch{errors++;}"
+          "try{let bad:Cell<string>=other;}catch{errors++;}after=other.read();"
+          "interface List<T>{all():T[];replace(items:T[]):void;}"
+          "class Items<T> implements List<T>{constructor(public items:T[]){}"
+          "all():T[]{return this.items;}replace(items:T[]){this.items=items;}}"
+          "let items:List<int64>=new Items<int64>([40]);items.replace([42]);"
+          "exact=is_int64(items.all()[0]);"), 0);
+      check_equal(toad_script_get_num(ctx, "before"), 0.0);
+      check_equal(toad_script_get_num(ctx, "reads"), 1.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 3.0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "after"), 42.0);
+      check_equal(toad_script_get_num(ctx, "exact"), 1.0);
+      toad_script_free(ctx);
+    }
+
+    it("binds dependent constraints and validates runtime inputs before executing user code") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "calls=0;errors=0;function wrong():any{return 'bad';}"
+          "class Pair<T,U extends T>{constructor(public a:T,public b:U){calls++;}"
+          "check<V extends T>(v:V):V{calls++;return v;}}"
+          "let p:Pair<number,int64>=new Pair<number,int64>(40,2);"
+          "let q=new Pair(40,2);answer=p.a+p.check<number>(q.b);"
+          "try{new Pair<number,int64>(40,wrong());}catch{errors++;}"
+          "try{p.check<int64>(wrong());}catch{errors++;}"
+          "class Default<T>{x:T=wrong();constructor(){calls++;}}"
+          "try{new Default<number>();}catch{errors++;}"
+          "class Bucket<T>{constructor(public items:T[]){}first():T{return this.items[0];}}"
+          "let b:any=new Bucket<int64>([42]);"
+          "try{b.items[0]='x';}catch{errors++;}try{b.items.push(true);}catch{errors++;}"
+          "exact=is_int64(b.first());after=b.first();"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "after"), 42.0);
+      check_equal(toad_script_get_num(ctx, "exact"), 1.0);
+      check_equal(toad_script_get_num(ctx, "calls"), 3.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 5.0);
+      toad_script_free(ctx);
+    }
+
+    it("retains concrete contracts in objects, closures and suspended generators across programs") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Box<T>{constructor(public value:T){}read():T{return this.value;}"
+          "put(value:T){this.value=value;}}"
+          "function make<T>(x:T){return ()=>new Box<T>(x);}"
+          "function* emit<T>(x:T):Generator<Box<T>>{yield new Box<T>(x);}"
+          "let build=make<number>(42);let it=emit<string>('ok');"
+          "let previous=new Box<number>(40);let saved=previous.read;"), 0);
+      check_equal(toad_script_run(ctx,
+          "let old:Box<number>=build();let yielded:Box<string>=it.next().value;"
+          "let fresh:Box<string>=new Box<string>('hi');errors=0;"
+          "try{previous.put('bad');}catch{errors++;}"
+          "let dynamic:any=yielded;try{let mismatch:Box<number>=dynamic;}catch{errors++;}"
+          "answer=old.read();start=saved();label=yielded.read()+fresh.read();"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "start"), 40.0);
+      check_equal(toad_script_get_str(ctx, "label"), "okhi");
+      check_equal(toad_script_get_num(ctx, "errors"), 2.0);
+      toad_script_free(ctx);
+    }
+
+    it("projects base arguments across inherited constructors, super calls and interfaces") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "interface Source<T>{read():T;}"
+          "class Box<T>{constructor(public value:T){}read():T{return this.value;}"
+          "put(x:T){this.value=x;}}"
+          "class Rows<U> extends Box<U[]>{first():U{return this.value[0];}}"
+          "class Totals extends Rows<int64> implements Source<int64[]>{}"
+          "let data=new Totals([42]);let src:Source<int64[]>=data;"
+          "let base:Box<int64[]>=data;let dyn:any=data;errors=0;"
+          "try{dyn.put(['bad']);}catch{errors++;}try{dyn.value[0]=true;}catch{errors++;}"
+          "answer=src.read()[0];exact=is_int64(data.first());size=base.value.length;"
+          "class Pair<A,B>{constructor(public a:A,public b:B){}read():B{return this.b;}}"
+          "class Flip<B,A> extends Pair<A,B>{constructor(v:B,k:A){super(k,v);}"
+          "override read():B{return super.read();}}"
+          "let pair:Pair<string,number>=new Flip(42,'key');"
+          "flipped=pair.read();label=pair.a;"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "size"), 1.0);
+      check_equal(toad_script_get_num(ctx, "exact"), 1.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 2.0);
+      check_equal(toad_script_get_num(ctx, "flipped"), 42.0);
+      check_equal(toad_script_get_str(ctx, "label"), "key");
+      check_equal(toad_script_run(ctx,
+          "let more:Box<int64[]>=new Totals([40,2]);later=more.read()[0]+more.value[1];"), 0);
+      check_equal(toad_script_get_num(ctx, "later"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("keeps generic signatures on class aliases, bound methods and retained functions") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Box<T>{constructor(public value:T){}"
+          "id<U extends T>(x:U):U{return x;}static wrap<U>(x:U):Box<U>{return new Box<U>(x);}"
+          "read():T{return this.value;}read(x:number):number{return x;}"
+          "read(x:string):string{return x;}}"
+          "function wrap<T>(x:T):Box<T>{return new Box<T>(x);}"
+          "const Alias=Box;let a:Box<number>=new Alias<number>(40);"
+          "let b=Alias.wrap<number>(2);let save=a.id;let fn=wrap;"
+          "total=a.read()+save<number>(b.read());label=a.read('ok');"
+          "numericRead=a.read(42);let c:Box<number>=fn(42);"), 0);
+      check_equal(toad_script_get_num(ctx, "total"), 42.0);
+      check_equal(toad_script_get_num(ctx, "numericRead"), 42.0);
+      check_equal(toad_script_get_str(ctx, "label"), "ok");
+      check_equal(toad_script_run(ctx,
+          "let d:Box<number>=wrap<number>(40);let extra=save<number>(2);"
+          "let result=fn<string>('text');later=a.id<number>(d.read())+extra;"
+          "stored=result.read();"), 0);
+      check_equal(toad_script_get_num(ctx, "later"), 42.0);
+      check_equal(toad_script_get_str(ctx, "stored"), "text");
+      check_equal(toad_script_compile_ast(ctx, "save<string>('bad');"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "Generic constraint"));
+      check_equal(toad_script_compile_ast(ctx, "wrap<string>(42);"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "expects 'string'"));
+      toad_script_free(ctx);
+    }
+
+    it("applies dependent class and method defaults before and after script replacement") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Base<T=number,U=T[]>{constructor(public values:U){}"
+          "read<R=T>(x:any):R{return x;}}"
+          "class Totals extends Base{}class Words extends Base<string>{}"
+          "let totals:Base=new Totals([40,2]);let words:Base<string>=new Words(['ok']);"
+          "let save=totals.read;answer=save(totals.values[0])+totals.read(2);"
+          "let text=words.read('ok');"
+          "class Box<T=number>{constructor(public item:T){}}"
+          "let inferred:Box<string>=new Box('ok');"
+          "class Shape<T extends number=number,U extends T=T>{read(x:U):T{return x;}}"
+          "let shape:Shape=new Shape();let id=shape.read(42);"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_run(ctx,
+          "let other:Base=new Totals([42]);again=save(other.values[0]);"
+          "errors=0;try{save('bad');}catch{errors++;}try{words.values[0]=1;}catch{errors++;}"
+          "try{totals.values.push('bad');}catch{errors++;}result=words.values[0];"), 0);
+      check_equal(toad_script_get_num(ctx, "errors"), 3.0);
+      check_equal(toad_script_get_num(ctx, "again"), 42.0);
+      check_equal(toad_script_get_str(ctx, "result"), "ok");
+      check_equal(toad_script_compile_ast(ctx, "new Totals(['bad']);"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "number"));
+      toad_script_free(ctx);
+    }
+
+    it("rejects invalid substitutions, constraints and static references during validation") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      const char *bad[] = {
+          "class Box<T>{constructor(public x:T){}}new Box<number>('x');",
+          "class Box<T>{constructor(public x:T){}}let b=new Box(42);b.x='x';",
+          "class Box<T>{constructor(public x:T){}}let b:Box<string>=new Box<number>(42);",
+          "class Box<T>{constructor(public x:T){}}let b:Box=new Box<number>(42);",
+          "class Box<T>{constructor(public x:T){}}new Box<number,string>(42);",
+          "class Box<T>{}new Box();",
+          "class Box<T extends number=string>{}",
+          "class Base<T=number>{constructor(public x:T){}}class C extends Base{}new C('bad');",
+          "class Box<T=number>{read(x:T):T{return x;}}new Box().read('bad');",
+          "class Pair<T=number,U extends T=T>{constructor(public x:U){}}new Pair('bad');",
+          "class Pair<T,U=T>{constructor(public x:T,public y:U){}}new Pair<string>('ok',42);",
+          "class Box<T extends number>{}new Box<string>();",
+          "class Pair<T,U extends T>{}new Pair<number,string>();",
+          "class Pair<T,U extends T>{constructor(public x:T,public y:U){}}new Pair(42,'x');",
+          "class Box<T>{static field:T;}",
+          "class Box<T>{static f(t:T):T{return t;}}",
+          "class Box<T>{constructor(public x:T){}put<U>(v:U){this.x=v;}}",
+          "class C{wrap<U extends number>(x:U):U{return x;}}new C().wrap<string>('x');",
+          "class C{wrap<U>(x:U):U{return x;}}let n:string=new C().wrap(42);",
+          "class Box<T>{}class Plain extends Box{}",
+          "class Base<T extends number>{}class Invalid extends Base<string>{}",
+          "class Base<T>{constructor(public x:T){}}class N extends Base<number>{}new N('bad');",
+          "class B<T>{constructor(public x:T){}}class N extends B<number>{}let b:B<string>=new N(1);",
+          "class B<T>{constructor(public x:T){}}class N extends B<number>{}let b=new N(1);b.x='x';",
+          "class Plain{}new Plain<number>();",
+      };
+      for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        check_equal(toad_script_compile_ast(ctx, bad[i]), -1);
+        check_not_null(strstr(toad_script_get_error(ctx), "Type error"));
+      }
+      toad_script_free(ctx);
+    }
+
+    it("bounds retained storage when reusing a plan with generic factories and rejected writes") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      toad_script_compiled_t *plan = toad_script_compile(ctx,
+          "class Cell<T>{constructor(public value:T){}read():T{return this.value;}}"
+          "function factory<T>(x:T){return ()=>new Cell<T>(x);}"
+          "let make=factory<number>(42);let c:any=make();"
+          "try{c.value='bad';}catch{errors++;}answer=c.read();");
+      check_not_null(plan);
+      toad_script_bind_num(ctx, "errors", 0);
+      toad_script_memory_stats_t warm, end;
+      for (int i = 0; i < 16; ++i) check_equal(toad_script_exec(ctx, plan), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &warm), 0);
+      for (int i = 0; i < 1024; ++i) check_equal(toad_script_exec(ctx, plan), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &end), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 1040.0);
+      check_equal(end.context_bytes, warm.context_bytes);
+      toad_script_compiled_free(plan);
+      toad_script_free(ctx);
+    }
+  }
+
+  describe("Class and interface accessors") {
+    it("reads a selected property once and skips both getter and RHS when appropriate") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Counter{private n=0;reads=0;writes=0;"
+          "get value():number{this.reads++;return this.n;}"
+          "set value(n){this.writes++;this.n=n;}peek(){return this.n;}}"
+          "let box=new Counter();"), 0);
+      check_equal(toad_script_run(ctx,
+          "effects=0;box.value=39;before=box.reads;first=box['value']++;next=++box.value;"
+          "box.value+=1;box.value?" "?=(effects++);answer=box.peek();"
+          "reads=box.reads;writes=box.writes;"), 0);
+      check_equal(toad_script_get_num(ctx, "before"), 0.0);
+      check_equal(toad_script_get_num(ctx, "first"), 39.0);
+      check_equal(toad_script_get_num(ctx, "next"), 41.0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "reads"), 4.0);
+      check_equal(toad_script_get_num(ctx, "writes"), 4.0);
+      check_equal(toad_script_get_num(ctx, "effects"), 0.0);
+      toad_script_free(ctx);
+    }
+
+    it("supports inherited, abstract, static and callable properties before argument evaluation") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "order=0;function arg(){order=order*10+2;return 40;}"
+          "abstract class Abstract{abstract get result():number;}"
+          "class Base extends Abstract{n=null;get x(){return this.n;}set x(v){this.n=v;}"
+          "static n=40;static get x(){return Base.n;}static set x(v){Base.n=v;}"
+          "get fn(){order=order*10+1;return n=>n+2;}static get inc(){return n=>n+2;}"
+          "override get result():number{return this.n;}}"
+          "class Child extends Base{override get x(){return super.x+2;}"
+          "override set x(v){super.x=v;}get(){return super.fn(arg());}set(n){this.x=n;}"
+          "update(){super.x?" "?=39;let old=super.x++;++super.x;super.x+=1;super.x||=0;return old;}"
+          "static update(){super.x+=2;return super.inc(40);}}"
+          "let item=new Child();old=item.update();updated=item.result;item.set(40);"
+          "viaSuper=item.x;viaFn=item.get();direct=item.fn(arg());stat=Child.update();staticValue=Child.x;"), 0);
+      check_equal(toad_script_get_num(ctx, "old"), 39.0);
+      check_equal(toad_script_get_num(ctx, "updated"), 42.0);
+      check_equal(toad_script_get_num(ctx, "viaSuper"), 42.0);
+      check_equal(toad_script_get_num(ctx, "viaFn"), 42.0);
+      check_equal(toad_script_get_num(ctx, "direct"), 42.0);
+      check_equal(toad_script_get_num(ctx, "order"), 1212.0);
+      check_equal(toad_script_get_num(ctx, "stat"), 42.0);
+      check_equal(toad_script_get_num(ctx, "staticValue"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("checks structural properties without executing getters until the actual read") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "interface Slot<T>{get value():T;set value(v:T);}"
+          "interface Source{readonly value:number;}"
+          "interface Sink{set value(v:number);}"
+          "class Box implements Slot<number>{n=40;reads=0;"
+          "get value():number{this.reads++;return this.n;}set value(v){this.n=v;}}"
+          "class Stored implements Slot<number>{value:number=42;}"
+          "class Writer implements Sink{n=0;set value(n:number){this.n=n;}}"
+          "let b=new Box();let slot:Slot<number>=b;let src:Source=b;before=b.reads;"
+          "slot.value+=2;answer=src.value;reads=b.reads;stored=new Stored().value;"
+          "let writer=new Writer();let dst:Sink=writer;dst.value=42;written=writer.n;"), 0);
+      check_equal(toad_script_get_num(ctx, "before"), 0.0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "reads"), 2.0);
+      check_equal(toad_script_get_num(ctx, "stored"), 42.0);
+      check_equal(toad_script_get_num(ctx, "written"), 42.0);
+      check_equal(toad_script_run(ctx,
+          "interface Read{get n():number;}class Bad implements Read{get n(){return 'x';}}"
+          "let bad:Read=new Bad();answer=bad.n;"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "number"));
+      check_equal(toad_script_run(ctx,
+          "interface ReadOnly{readonly n:number;}class Unchecked{get n(){return 'x';}}"
+          "let unchecked:ReadOnly=new Unchecked();answer=unchecked['n'];"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "number"));
+      toad_script_free(ctx);
+    }
+
+    it("preserves property snapshots during nested updates and rejects replaced receivers") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Data{v={n:40};reads=0;writes=0;get data(){this.reads++;return this.v;}"
+          "set data(v){this.writes++;this.v=v;}}"
+          "let obj=new Data();obj.data.n+=2;answer=obj.v.n;reads=obj.reads;writes=obj.writes;"
+          "let holder;class Rebind{n=40;get x(){holder=null;return this.n;}set x(v){this.n=v;}}"
+          "holder={row:new Rebind()};let old=holder.row;errors=0;"
+          "try{holder.row.x+=2;}catch{errors++;}retained=old.n;"
+          "let root;class Direct{get x(){root=null;return 42;}}root=new Direct();value=root.x;"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "reads"), 1.0);
+      check_equal(toad_script_get_num(ctx, "writes"), 1.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 1.0);
+      check_equal(toad_script_get_num(ctx, "retained"), 40.0);
+      check_equal(toad_script_get_num(ctx, "value"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("propagates access, type and user errors without publishing failed writes") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Guard{n=40;get value():number{return this.n;}"
+          "set value(v){if(v<0){throw 'negative';}this.n=v;}"
+          "get ro(){return this.n;}set wo(v){this.n=v;}private set hidden(v){this.n=v;}"
+          "get fail(){throw 'getter';}}"
+          "let guard=new Guard();errors=0;try{guard.ro=0;}catch{errors++;}"
+          "try{let val=guard.wo;}catch{errors++;}try{guard.hidden=0;}catch{errors++;}"
+          "try{guard.value=-1;}catch{errors++;}try{guard.value='x';}catch{errors++;}"
+          "try{let val=guard.fail;}catch{errors++;}try{guard['get:ro']();}catch{errors++;}"
+          "try{guard.value();}catch{errors++;}guard.value+=2;answer=guard.value;"), 0);
+      check_equal(toad_script_get_num(ctx, "errors"), 8.0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("initializes dependent fields in order for each instance and stops before a failed constructor") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Base{n=32;get start(){return this.n;}a=this.start+1;b=this.a+1;"
+          "c=this.b+1;d=this.c+1;}"
+          "class Child extends Base{f=this.d+1;g=this.f+1;h=this.g+1;i=this.h+1;"
+          "j=this.i+1;k:number=this.j+1;data:int64[]=[super.start,this.k];}"
+          "let child=new Child();answer=child.k;exact=is_int64(child.data[1]);"
+          "let counter=0;class Pair{get next(){return ++counter;}x=this.next;y=this.next;}"
+          "let first=new Pair();let second=new Pair();"
+          "order=first.x*1000+first.y*100+second.x*10+second.y;"
+          "constructors=0;errors=0;class Invalid{get item(){return 'x';}"
+          "x:number=this.item;constructor(){constructors++;}}"
+          "class Throws{get item(){throw 'stop';}x=this.item;constructor(){constructors++;}}"
+          "try{new Invalid();}catch{errors++;}try{new Throws();}catch{errors++;}"), 0);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      check_equal(toad_script_get_num(ctx, "exact"), 1.0);
+      check_equal(toad_script_get_num(ctx, "order"), 1234.0);
+      check_equal(toad_script_get_num(ctx, "constructors"), 0.0);
+      check_equal(toad_script_get_num(ctx, "errors"), 2.0);
+      toad_script_free(ctx);
+    }
+
+    it("retains a lexical receiver per arrow field and selects a callable before the arguments") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "interface Transform{apply:(x:number)=>number;}"
+          "class Base{add(n){return n+1;}}"
+          "class Calc extends Base implements Transform{"
+          "constructor(private amount:number){this.late=n=>this.amount+n;}"
+          "apply=(n:number):number=>n+this.amount;get fn(){return n=>this.amount+n;}"
+          "parent=n=>super.add(n)+1;static twice=x=>x*2;private hidden=x=>x;}"
+          "let a:any=new Calc(2);let b=new Calc(3);let f=a.apply;let g=a.fn;"
+          "let typed:Transform=b;let p=a.parent;let fromBody=a.late;"
+          "function drop(){a=null;return 40;}first=a.apply(drop());"), 0);
+      check_equal(toad_script_run(ctx,
+          "other=typed.apply(39);escaped=f(40);late=fromBody(40);viaGetter=g(40);"
+          "inherited=p(40);doubled=Calc.twice(21);blocked=0;"
+          "try{b.hidden(1);}catch{blocked++;}"
+          "function replace(){b.apply=n=>n-5;return 39;}"
+          "original=b.apply(replace());replacement=b.apply(40);"), 0);
+      const char *names[] = {"first", "other", "escaped", "late", "viaGetter",
+                             "inherited", "doubled", "original"};
+      for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); ++i)
+        check_equal(toad_script_get_num(ctx, names[i]), 42.0);
+      check_equal(toad_script_get_num(ctx, "blocked"), 1.0);
+      check_equal(toad_script_get_num(ctx, "replacement"), 35.0);
+      toad_script_free(ctx);
+    }
+
+    it("reclaims cycles between arrow fields and their instances after replacing a class") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      check_equal(toad_script_compile_ast(ctx,
+          "class Item{private n=40;read=(x:number)=>this.n+x;}"
+          "let item=new Item();let callback=item.read;answer=callback(2);"), 0);
+      for (int i = 0; i < 16; ++i) check_equal(toad_script_exec_ast(ctx), 0);
+      toad_script_memory_stats_t warm, end;
+      check_equal(toad_script_get_memory_stats(ctx, &warm), 0);
+      for (int i = 0; i < 512; ++i) check_equal(toad_script_exec_ast(ctx), 0);
+      check_equal(toad_script_get_memory_stats(ctx, &end), 0);
+      check_equal(end.context_bytes, warm.context_bytes);
+      check_equal(toad_script_get_num(ctx, "answer"), 42.0);
+      toad_script_free(ctx);
+    }
+
+    it("rejects conflicting definitions, malformed signatures and missing returns") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+      check_not_null(ctx);
+      const char *invalid[] = {
+          "class C{get x(a){return a;}}", "class C{get x():void{}}",
+          "class C{get x(){if(this.flag){return 1;}}}", "class C{get x(){return;}}",
+          "class C{set x(){}}", "class C{set x(v,w){}}", "class C{set x(v=1){}}",
+          "class C{set x(v?){}}", "class C{set x(...v){}}", "class C{set x(v){return 1;}}",
+          "class C{get x():number{return 1;}set x(v:string){}}",
+          "class C{x=0;get x(){return 1;}}", "class C{get x(){return 1;}x(){}}",
+          "class C{get x(){return 1;}get x(){return 2;}}",
+          "interface I{get x():string;set x(n:number);}"
+      };
+      for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); ++i)
+        check_equal(toad_script_compile_ast(ctx, invalid[i]), -1);
+      check_equal(toad_script_run(ctx, "class A{get x(){return 1;}}class B extends A{x=1;}"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "conflict"));
+      check_equal(toad_script_run(ctx, "class D{x=1;}class F extends D{get x(){return 2;}}"), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "conflict"));
+      toad_script_free(ctx);
+    }
+  }
+
   describe("user-defined functions") {
 
     it("should define and call a function") {

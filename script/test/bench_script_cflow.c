@@ -15,7 +15,6 @@
 
 typedef struct ts_cflow_bench_case {
   size_t elements;
-  size_t legacy_iterations;
   size_t runtime_iterations;
   size_t cached_iterations;
 } ts_cflow_bench_case;
@@ -66,33 +65,6 @@ static int ts_bench_number_equals(
   return 0;
 }
 
-static double ts_bench_legacy(
-    toad_script_ctx_t *ctx,
-    const toad_node_t *expr,
-    size_t expected_count,
-    size_t iterations) {
-  const double start = ts_bench_now_us();
-  for (size_t i = 0u; i < iterations; ++i) {
-    ts_bench_begin_eval(ctx);
-    toad_value_t value = toad_eval(expr, &ctx->env);
-    if (!ts_bench_number_equals(&value, (double)expected_count)) {
-      double observed = NAN;
-      if (value.type == TOAD_VAL_NUMBER)
-        observed = value.data.number;
-      else if (value.type == TOAD_VAL_INTEGER)
-        observed = (double)value.data.integer;
-      fprintf(stderr,
-              "legacy benchmark failed: iteration=%zu expected=%zu "
-              "type=%d observed=%.17g\n",
-              i, expected_count, (int)value.type, observed);
-      toad_value_destroy(&value);
-      return -1.0;
-    }
-    toad_value_destroy(&value);
-  }
-  return (ts_bench_now_us() - start) / (double)iterations;
-}
-
 static double ts_bench_runtime(
     toad_script_ctx_t *ctx,
     const toad_node_t *expr,
@@ -105,7 +77,7 @@ static double ts_bench_runtime(
     char error[256] = {0};
     const ts_cflow_runtime_status_t status =
         ts_cflow_runtime_try_scalar_terminal(
-            ctx, expr, &value, error, sizeof(error));
+            ctx, &ctx->env, expr, &value, error, sizeof(error));
     if (status != TS_CFLOW_RUNTIME_HANDLED ||
         !ts_bench_number_equals(&value, (double)expected_count)) {
       fprintf(stderr,
@@ -160,7 +132,6 @@ static int ts_bench_count_case(ts_cflow_bench_case cfg) {
   cflow_plan_compile_stats compile_stats = {0};
   const char *error = NULL;
   const size_t expected_count = cfg.elements / 2u;
-  double legacy_us;
   double runtime_us;
   double cached_us;
 
@@ -181,7 +152,7 @@ static int ts_bench_count_case(ts_cflow_bench_case cfg) {
   if (!pipeline) goto fail;
 
   if (!ts_cflow_lower_pipeline_executable(
-          ctx, pipeline, &lowered, &error)) {
+          ctx, &ctx->env, pipeline, &lowered, &error)) {
     fprintf(stderr, "CFlow benchmark lowering failed: %s\n",
             error ? error : "unknown");
     goto fail;
@@ -193,27 +164,20 @@ static int ts_bench_count_case(ts_cflow_bench_case cfg) {
     goto fail;
   }
 
-  /* Warm all three paths before recording telemetry. */
-  if (ts_bench_legacy(ctx, expr, expected_count, 2u) < 0.0 ||
-      ts_bench_runtime(ctx, expr, expected_count, 1u) < 0.0 ||
+  /* Warm both paths before recording telemetry. */
+  if (ts_bench_runtime(ctx, expr, expected_count, 1u) < 0.0 ||
       ts_bench_cached_plan(
           &plan, input, cfg.elements, expected_count, 4u) < 0.0)
     goto fail;
 
-  legacy_us = ts_bench_legacy(
-      ctx, expr, expected_count, cfg.legacy_iterations);
   runtime_us = ts_bench_runtime(
       ctx, expr, expected_count, cfg.runtime_iterations);
   cached_us = ts_bench_cached_plan(
       &plan, input, cfg.elements, expected_count,
       cfg.cached_iterations);
-  if (legacy_us <= 0.0 || runtime_us <= 0.0 || cached_us <= 0.0)
+  if (runtime_us <= 0.0 || cached_us <= 0.0)
     goto fail;
 
-  printf(
-      "CFLOW_BENCH scenario=filter_map_count elements=%zu "
-      "path=legacy_eager us_per_eval=%.3f iterations=%zu\n",
-      cfg.elements, legacy_us, cfg.legacy_iterations);
   printf(
       "CFLOW_BENCH scenario=filter_map_count elements=%zu "
       "path=current_runtime us_per_eval=%.3f iterations=%zu\n",
@@ -225,15 +189,13 @@ static int ts_bench_count_case(ts_cflow_bench_case cfg) {
   printf(
       "CFLOW_PLAN scenario=filter_map_count elements=%zu "
       "graph_nodes=%zu instructions=%zu map_callbacks=%zu "
-      "inference_queries=%zu runtime_over_cached=%.3f "
-      "legacy_over_cached=%.3f\n",
+      "inference_queries=%zu runtime_over_cached=%.3f\n",
       cfg.elements,
       compile_stats.graph_nodes,
       compile_stats.instructions,
       compile_stats.map_callbacks,
       compile_stats.inference_queries,
-      runtime_us / cached_us,
-      legacy_us / cached_us);
+      runtime_us / cached_us);
 
   cflow_plan_destroy(&plan);
   ts_cflow_lowered_pipeline_destroy(&lowered);
@@ -257,7 +219,6 @@ static int ts_bench_reduce_case(void) {
       ".map(x => x * 2)"
       ".reduce(0, (acc, x) => acc + x);";
   const size_t elements = 4096u;
-  const size_t legacy_iterations = 20u;
   const size_t runtime_iterations = 6u;
   const size_t cached_iterations = 120u;
   toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
@@ -270,7 +231,6 @@ static int ts_bench_reduce_case(void) {
   const char *error = NULL;
   const double expected =
       (double)elements * (double)(elements - 1u);
-  double legacy_us;
   double runtime_us;
   double cached_us;
   double start;
@@ -285,7 +245,7 @@ static int ts_bench_reduce_case(void) {
   expr = ts_bench_single_expr(ctx, script, &root);
   if (!expr) goto fail;
   if (!ts_cflow_lower_pipeline_executable(
-          ctx, expr, &lowered, &error)) {
+          ctx, &ctx->env, expr, &lowered, &error)) {
     fprintf(stderr, "reduce lowering failed: %s\n",
             error ? error : "unknown");
     goto fail;
@@ -294,20 +254,6 @@ static int ts_bench_reduce_case(void) {
           &plan, &lowered.graph, &compile_stats))
     goto fail;
 
-  /* Legacy eager reduce. */
-  start = ts_bench_now_us();
-  for (size_t i = 0u; i < legacy_iterations; ++i) {
-    ts_bench_begin_eval(ctx);
-    toad_value_t value = toad_eval(expr, &ctx->env);
-    if (!ts_bench_number_equals(&value, expected)) {
-      toad_value_destroy(&value);
-      goto fail;
-    }
-    toad_value_destroy(&value);
-  }
-  legacy_us =
-      (ts_bench_now_us() - start) / (double)legacy_iterations;
-
   /* Current runtime cutover: lower/bind/compile each call. */
   start = ts_bench_now_us();
   for (size_t i = 0u; i < runtime_iterations; ++i) {
@@ -315,7 +261,7 @@ static int ts_bench_reduce_case(void) {
     toad_value_t value = toad_val_num(-1.0);
     char runtime_error[256] = {0};
     if (ts_cflow_runtime_try_scalar_terminal(
-            ctx, expr, &value, runtime_error,
+            ctx, &ctx->env, expr, &value, runtime_error,
             sizeof(runtime_error)) != TS_CFLOW_RUNTIME_HANDLED ||
         !ts_bench_number_equals(&value, expected)) {
       toad_value_destroy(&value);
@@ -326,7 +272,7 @@ static int ts_bench_reduce_case(void) {
   runtime_us =
       (ts_bench_now_us() - start) / (double)runtime_iterations;
 
-  /* Reuse already-bound MIR kernels and compiled Plan. */
+  /* Reuse already-bound AST kernels and compiled Plan. */
   start = ts_bench_now_us();
   for (size_t i = 0u; i < cached_iterations; ++i) {
     cflow_result result = {0};
@@ -345,10 +291,6 @@ static int ts_bench_reduce_case(void) {
 
   printf(
       "CFLOW_BENCH scenario=map_reduce elements=%zu "
-      "path=legacy_eager us_per_eval=%.3f iterations=%zu\n",
-      elements, legacy_us, legacy_iterations);
-  printf(
-      "CFLOW_BENCH scenario=map_reduce elements=%zu "
       "path=current_runtime us_per_eval=%.3f iterations=%zu\n",
       elements, runtime_us, runtime_iterations);
   printf(
@@ -358,13 +300,12 @@ static int ts_bench_reduce_case(void) {
   printf(
       "CFLOW_PLAN scenario=map_reduce elements=%zu "
       "graph_nodes=%zu instructions=%zu map_callbacks=%zu "
-      "runtime_over_cached=%.3f legacy_over_cached=%.3f\n",
+      "runtime_over_cached=%.3f\n",
       elements,
       compile_stats.graph_nodes,
       compile_stats.instructions,
       compile_stats.map_callbacks,
-      runtime_us / cached_us,
-      legacy_us / cached_us);
+      runtime_us / cached_us);
 
   cflow_plan_destroy(&plan);
   ts_cflow_lowered_pipeline_destroy(&lowered);
@@ -391,7 +332,6 @@ static int ts_bench_file_text_case(void) {
       ".lines().count();";
   const size_t source_lines = 4096u;
   const size_t expected_count = source_lines + 1u;
-  const size_t legacy_iterations = 8u;
   const size_t runtime_iterations = 8u;
   const char line[] = "value\n";
   const size_t line_len = sizeof(line) - 1u;
@@ -402,7 +342,6 @@ static int ts_bench_file_text_case(void) {
   toad_node_t *root = NULL;
   toad_node_t *expr;
   fs_buf_t file_buf;
-  double legacy_us;
   double runtime_us;
 
   if (!ctx) goto fail;
@@ -419,31 +358,20 @@ static int ts_bench_file_text_case(void) {
   expr = ts_bench_single_expr(ctx, script, &root);
   if (!expr) goto fail;
 
-  if (ts_bench_legacy(
-          ctx, expr, expected_count, 1u) < 0.0 ||
-      ts_bench_runtime(
+  if (ts_bench_runtime(
           ctx, expr, expected_count, 1u) < 0.0)
     goto fail;
 
-  legacy_us = ts_bench_legacy(
-      ctx, expr, expected_count, legacy_iterations);
   runtime_us = ts_bench_runtime(
       ctx, expr, expected_count, runtime_iterations);
-  if (legacy_us <= 0.0 || runtime_us <= 0.0)
+  if (runtime_us <= 0.0)
     goto fail;
 
   printf(
       "CFLOW_FILE_BASELINE scenario=read_file_lines_count "
-      "source_lines=%zu path=legacy_eager "
-      "us_per_eval=%.3f iterations=%zu\n",
-      source_lines, legacy_us, legacy_iterations);
-  printf(
-      "CFLOW_FILE_BASELINE scenario=read_file_lines_count "
       "source_lines=%zu path=current_runtime "
-      "us_per_eval=%.3f iterations=%zu "
-      "runtime_over_legacy=%.3f\n",
-      source_lines, runtime_us, runtime_iterations,
-      runtime_us / legacy_us);
+      "us_per_eval=%.3f iterations=%zu\n",
+      source_lines, runtime_us, runtime_iterations);
 
   toad_free(root);
   fs_unlink(path);
@@ -461,9 +389,9 @@ fail:
 
 int main(void) {
   const ts_cflow_bench_case cases[] = {
-      {16u, 300u, 12u, 2000u},
-      {4096u, 30u, 6u, 160u},
-      {8192u, 16u, 4u, 120u},
+      {16u, 12u, 2000u},
+      {4096u, 6u, 160u},
+      {8192u, 4u, 120u},
   };
 
   printf("Toad CFlow qualification telemetry\n");

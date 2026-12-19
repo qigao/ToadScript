@@ -54,7 +54,7 @@ typedef enum {
   TOAD_NODE_THROW,
   TOAD_NODE_FUNCTION_EXPRESSION,
   TOAD_NODE_YIELD,              // yield 表达式
-  TOAD_NODE_GENERATOR_FUNCTION, // func* 生成器函数定义
+  TOAD_NODE_GENERATOR_FUNCTION, // function* 生成器函数定义
   // OOP nodes
   TOAD_NODE_CLASS_DEF,          // class 定义
   TOAD_NODE_METHOD,             // 方法定义
@@ -62,10 +62,66 @@ typedef enum {
   TOAD_NODE_NEW,                // new 表达式 (实例化)
   TOAD_NODE_THIS,               // this 关键字
   TOAD_NODE_SUPER,              // super 关键字
-  TOAD_NODE_INSTANCEOF          // instanceof 操作符
+  TOAD_NODE_INSTANCEOF,         // instanceof 操作符
+  TOAD_NODE_INDEX_SET,
+  TOAD_NODE_INVOKE,
+  TOAD_NODE_TYPE_ALIAS,
+  TOAD_NODE_TYPE_ASSERTION
 } toad_node_type_t;
 
 typedef struct toad_node_s toad_node_t;
+
+/* Type expressions use the syntax arena. Children describe union alternatives,
+ * tuple entries, record fields, type arguments or callable parameters. */
+typedef enum {
+  TOAD_TYPE_NAME,
+  TOAD_TYPE_UNION,
+  TOAD_TYPE_ARRAY,
+  TOAD_TYPE_RECORD,
+  TOAD_TYPE_TUPLE,
+  TOAD_TYPE_CALLABLE,
+  TOAD_TYPE_PARAMETER,
+  TOAD_TYPE_LITERAL
+} toad_type_kind_t;
+
+enum {
+  TOAD_READONLY_FIELD = 1, /* The parent record cannot replace this property. */
+  TOAD_READONLY_ITEMS = 2  /* The array, tuple or record cannot edit its own entries. */
+};
+
+typedef struct toad_type_s {
+  toad_type_kind_t kind;
+  const char *name;
+  const char *key;
+  int optional;
+  unsigned qualifiers;
+  struct toad_type_s *children;
+  struct toad_type_s *result;
+  struct toad_type_s *next;
+  /* Literal names carry the base scalar type. Text is length-delimited
+   * and lives in the same arena as the type. */
+  union {
+    vstr text;
+    int64_t integer;
+    double number;
+  } literal;
+} toad_type_t;
+
+typedef enum {
+  TOAD_UPDATE_NONE,
+  TOAD_UPDATE_PREFIX,
+  TOAD_UPDATE_POSTFIX,
+  TOAD_UPDATE_NULLISH,
+  TOAD_UPDATE_AND,
+  TOAD_UPDATE_OR
+} toad_update_t;
+
+typedef enum {
+  TOAD_ASSERT_AS,
+  TOAD_ASSERT_SATISFIES,
+  TOAD_ASSERT_CONST,
+  TOAD_ASSERT_NON_NULL
+} toad_assertion_kind_t;
 
 struct toad_node_s {
   toad_node_type_t type;
@@ -73,12 +129,22 @@ struct toad_node_s {
   int line;
   int column;
   int inferred_type; // Type inference result: TOAD_VAL_* or -1 if unknown
+  unsigned char optional_chain;
+  unsigned char grouped;
+  unsigned char update;
+  unsigned char optional_parameter;
+  toad_type_t *annotation;
+  toad_type_t *type_args;
   union {
     double number;
     int64_t integer;
     struct {
       char *name;
     } variable;
+    struct {
+      toad_assertion_kind_t kind;
+      toad_node_t *expression;
+    } type_assertion;
     struct {
       int op; // Token ID
       toad_node_t *left;
@@ -88,10 +154,12 @@ struct toad_node_s {
       char *name;
       toad_node_t **args;
       size_t arg_count;
+      toad_node_t *callee; // expression for TOAD_NODE_INVOKE
     } function;
     struct {
       char *name;
-      toad_node_t *value; // For assignment: var := value
+      toad_node_t *value;
+      int declaration; // 0 for assignment, otherwise the declaration keyword
     } assignment;
     struct {
       toad_node_t *condition;
@@ -111,6 +179,15 @@ struct toad_node_s {
     struct {
       toad_node_t **statements;
       size_t count;
+      int has_lexical_declarations;
+      int has_named_functions;
+      int has_var;
+      int is_program;
+      int check_types;
+      int types_checked;
+      int is_async_body;
+      int is_generator;
+      int bind_receiver;
     } block;
     struct {
       int type;             // toad_TOKEN_BREAK, _CONTINUE, _RETURN
@@ -126,6 +203,8 @@ struct toad_node_s {
     struct {
       toad_node_t *array;
       toad_node_t *index;
+      toad_node_t *value;
+      int op;
     } index_access;
     struct {
       toad_node_t *array;
@@ -158,6 +237,7 @@ struct toad_node_s {
       char **keys;
       toad_node_t **values;
       size_t count;
+      int has_binding_default;
     } map_literal;
     struct {
       toad_node_t *object;
@@ -171,6 +251,8 @@ struct toad_node_s {
     } member_set;
     struct {
       char *var_name;
+      int declaration;
+      int of_values;
       toad_node_t *collection;
       toad_node_t *body;
     } for_in;
@@ -187,17 +269,20 @@ struct toad_node_s {
       toad_node_t *targets; // TOAD_NODE_VECTOR or TOAD_NODE_MAP_LITERAL
       toad_node_t *value;
       int is_constant;
+      int declaration;
     } destructuring;
     struct {
       toad_node_t *try_body;
       char *catch_var; // variable name for the caught error
       toad_node_t *catch_body;
+      toad_node_t *finally_body;
     } try_catch;
     struct {
       toad_node_t *value; // expression to throw
     } throw_stmt;
     struct {
       toad_node_t *value; // yield 的值（可为 NULL）
+      int delegate;
     } yield_expr;
     struct {
       char *name;

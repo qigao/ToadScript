@@ -229,7 +229,9 @@ static void ts_aot_expr(ts_aot_emit_t *e, const toad_node_t *node) {
       return;
     }
     switch (op) {
+    case toad_TOKEN_STRICT_EQ:
     case toad_TOKEN_EQ: symbol = "=="; break;
+    case toad_TOKEN_STRICT_NE:
     case toad_TOKEN_NE: symbol = "!="; break;
     case toad_TOKEN_LT: symbol = "<"; break;
     case toad_TOKEN_LE: symbol = "<="; break;
@@ -315,6 +317,11 @@ static int ts_aot_is_compound_assign(int op) {
 
 static void ts_aot_clause(ts_aot_emit_t *e, const toad_node_t *node) {
   if (!node) return;
+  if (node->type == TOAD_NODE_BLOCK) {
+    for (size_t i = 0; i < node->data.block.count; ++i)
+      ts_aot_clause(e, node->data.block.statements[i]);
+    return;
+  }
   ts_aot_pad(e);
   if (node->type == TOAD_NODE_ASSIGNMENT) {
     ts_aot_assign_value(e, node->data.assignment.name, node->data.assignment.value);
@@ -340,6 +347,7 @@ static void ts_aot_push_loop(ts_aot_emit_t *e, int break_label, int continue_lab
 static void ts_aot_stmt(ts_aot_emit_t *e, const toad_node_t *node) {
   if (!node || e->failed) return;
   switch (node->type) {
+  case TOAD_NODE_CONSTANT_DECL:
   case TOAD_NODE_ASSIGNMENT:
     ts_aot_pad(e);
     ts_aot_assign_value(e, node->data.assignment.name, node->data.assignment.value);
@@ -505,7 +513,7 @@ static int ts_aot_emit_function(ts_aot_emit_t *e, size_t index, const toad_node_
     for (size_t i = 0; i < body->data.block.count && !e->failed; ++i) {
       const toad_node_t *stmt = body->data.block.statements[i];
       char id[16];
-      if (!stmt || stmt->type != TOAD_NODE_ASSIGNMENT ||
+      if (!stmt || (stmt->type != TOAD_NODE_ASSIGNMENT && stmt->type != TOAD_NODE_CONSTANT_DECL) ||
           ts_aot_var_id(e, stmt->data.assignment.name))
         continue;
       snprintf(id, sizeof(id), "v%zu", local_counter++);

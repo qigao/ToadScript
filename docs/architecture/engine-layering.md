@@ -3,24 +3,24 @@
 ## 职责与依赖
 
 `engine/` 拥有语法、AST、解释执行、动态值、环境、类与内建函数。
-`script/` 拥有脚本生命周期、宿主 API、插件加载策略、任务/计时器和 MIR/JIT。
-保留这两个 owner，避免让通用解释器依赖宿主调度及 MIR 生命周期。
+`script/` 拥有脚本生命周期、宿主 API、插件加载策略、任务、计时器、编译计划和 AST 缓存。
+保留这两个 owner，避免让通用解释器依赖宿主调度及计划生命周期。
 
 - `toad_syntax` 静态库包含 re2c lexer、递归下降与 Pratt parser、AST，
   以及 `toad_parse*`、`toad_free`。公开依赖 Base 的日期类型及 Utils 的绑定描述。
 - `toad_engine` 静态库包含值、环境、解释执行、类、集合和内建模块。
   公开依赖 Syntax，容器实现使用 CMeta 的 CSTL。
-- `toad_script` 共享库包含宿主入口与 MIR/JIT。
+- `toad_script` 共享库包含宿主入口与 AST 执行管理。
   它依赖 Engine，插件加载实现保留在独立私有 loader 组件。
 
-Syntax 不依赖 Engine 的执行实现；Engine 不依赖 Script 或 MIR。
+Syntax 不依赖 Engine 的执行实现；Engine 不依赖 Script。
 目录、目标和文件名称表达 owner，不建立第二份运行时或语法事实源。
 
 ## 2026-11-13 命名迁移
 
 旧 `exprtk/` 和 `turbo_script/` 目录分别改为 `engine/` 与 `script/`。
 内部文件依赖所在目录提供上下文：`engine/src/eval.c`、`engine/src/value.c`、
-`script/src/host/instance.c`、`script/src/mir/api.c`，不重复完整模块前缀。
+`script/src/host/instance.c`、`script/src/ast_exec.c`，不重复完整模块前缀。
 Universe 的脚本适配为 `modules/fin/src/universe_bindings.c`，与原生
 `universe.c` 区分，避免直接去前缀后发生文件覆盖。
 
@@ -74,7 +74,7 @@ Slate 从 `engine/parser/lexer.re` 生成 lexer。语句、声明和类型位置
 随该 arena 一起释放。复制 AST 时将两者复制到目标 arena。递归解析最多进入
 512 层，超限和语法错误经现有错误输出返回。宿主模块的 AST 节点和导入配额
 覆盖插值子树，模板原始文本计入字符串配额。迁移使用 Engine 语法回归和
-Script 的 MIR/JIT 用例验收。
+Script 的 AST、缓存和编译计划用例验收。
 需要回滚时一并撤回 parser、模板 AST 消费和 Slate 构建变更。
 
 测试保留在 owner 的 `test/` 目录，名称使用 `test_engine_*` 与

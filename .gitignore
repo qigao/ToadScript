@@ -18,6 +18,7 @@ stage/
 .vs/
 .idea/
 .openidea/
+.lucid/
 .vscode/
 !.vscode/extensions.json
 !.vscode/launch.json

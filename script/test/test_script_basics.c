@@ -242,11 +242,54 @@ spec("toad_script_basics") {
 
       check_not_null(ctx);
       check((toad_script_get_memory_stats(ctx, &before)) == (0));
-      /* Each iteration creates a closure that captures a fresh 1 KiB string;
-       * the captured snapshot is retained by the root env closure chain. */
+      /* The last closure and its captured string outlive the loop. */
       check((toad_script_run(ctx, "for (i = 0; i < 50; i += 1) { txt = repeat(\"x\", 1024); f = (x) => x + txt; } result = 1;")) == (0));
       check((toad_script_get_memory_stats(ctx, &after)) == (0));
       check_true(after.context_bytes > before.context_bytes + 1024);
+      toad_script_free(ctx);
+    }
+
+    it("counts nested instance and static field containers once and enforces the context limit") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      toad_script_memory_policy_t policy;
+      toad_script_memory_stats_t empty, full, released;
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "class Store{static logs=list();}obj=new Store();also=obj;"
+          "function fill(n){var rows=list();"
+          "for(var i=0;i<n;i++){rows.push({value:repeat('x',1024)});}"
+          "obj.rows=rows;Store.logs=rows;}"),0);
+      check_equal(toad_script_compile_ast(ctx,"fill(count);"),0);
+      toad_script_bind_num(ctx,"count",0);
+      check_equal(toad_script_exec_ast(ctx),0);
+      check_equal(toad_script_get_memory_stats(ctx,&empty),0);
+      toad_script_bind_num(ctx,"count",32);
+      check_equal(toad_script_exec_ast(ctx),0);
+      check_equal(toad_script_get_memory_stats(ctx,&full),0);
+      check_true(full.context_bytes >= empty.context_bytes + 2U * 32U * 1024U);
+      toad_script_bind_num(ctx,"count",0);
+      check_equal(toad_script_exec_ast(ctx),0);
+      check_equal(toad_script_get_memory_stats(ctx,&released),0);
+      toad_script_memory_stats_t warmed = released;
+      for (int i=0;i<8;++i) {
+        toad_script_bind_num(ctx,"count",32);
+        check_equal(toad_script_exec_ast(ctx),0);
+        toad_script_bind_num(ctx,"count",0);
+        check_equal(toad_script_exec_ast(ctx),0);
+        check_equal(toad_script_get_memory_stats(ctx,&released),0);
+      }
+      /* The first fill warms both field arenas. Their recycle lists may
+       * retain space, but the data must go away and usage must stabilize. */
+      check_true(full.context_bytes >= released.context_bytes + 2U * 32U * 1024U);
+      check_equal(released.context_bytes,warmed.context_bytes);
+      check_equal(toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_SANDBOX,&policy),0);
+      policy.max_external_value_bytes = 64U * 1024U;
+      policy.max_task_bytes = 64U * 1024U;
+      policy.max_context_bytes = released.context_bytes + released.scratch_bytes + 128U * 1024U;
+      check_equal(toad_script_set_memory_policy(ctx,&policy),0);
+      toad_script_bind_num(ctx,"count",128);
+      check_equal(toad_script_exec_ast(ctx),-1);
+      check_equal(toad_script_get_error_code(ctx),TOAD_SCRIPT_ERROR_OOM);
       toad_script_free(ctx);
     }
 
@@ -417,19 +460,19 @@ spec("toad_script_basics") {
       check_not_null(ctx);
 
       check((toad_script_run(ctx, "x = 1; y = x + 2;")) == (0));
-      first_expr = ctx->expr;
+      first_expr = ctx->prepared->root;
       check_not_null(first_expr);
 
       check((toad_script_run(ctx, "x = 1; y = x + 2;")) == (0));
-      check((ctx->expr) == (first_expr));
+      check((ctx->prepared->root) == (first_expr));
       check(fabs((double)(toad_script_get_num(ctx, "y")) - (double)(3.0)) <= (double)(0.001));
 
       check((toad_script_run(ctx, "x = 2; y = x + 2;")) == (0));
       check(fabs((double)(toad_script_get_num(ctx, "y")) - (double)(4.0)) <= (double)(0.001));
-      check(strcmp((ctx->expr_source), ("x = 2; y = x + 2;")) == 0);
-      check((ctx->expr->type) == (TOAD_NODE_BLOCK));
-      check(((int)ctx->expr->data.block.count) == (2));
-      assign = ctx->expr->data.block.statements[0];
+      check(strcmp((ctx->prepared->source), ("x = 2; y = x + 2;")) == 0);
+      check((ctx->prepared->root->type) == (TOAD_NODE_BLOCK));
+      check(((int)ctx->prepared->root->data.block.count) == (2));
+      assign = ctx->prepared->root->data.block.statements[0];
       check_not_null(assign);
       check((assign->type) == (TOAD_NODE_ASSIGNMENT));
       check_not_null(assign->data.assignment.value);
@@ -586,6 +629,21 @@ spec("toad_script_basics") {
   }
 
   describe("Error Handling") {
+    it("uses the same truth and length rules with every builtin module loaded") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "assert(true);assert(40+2===42,'boolean');assert(0.00000000001);"
+          "assert(size([1,2])===2);assert(size('abc')===3);"
+          "assert(len(Array.of(1,'x'))===2);assert(len({x:1})===1);answer=42;"),0);
+      check_equal(toad_script_get_num(ctx, "answer"),42.0);
+      check_equal(toad_script_run(ctx, "assert(false,'flag is false');answer=0;"),-1);
+      check_not_null(strstr(toad_script_get_error(ctx),"Assertion failed: flag is false"));
+      check_equal(toad_script_get_num(ctx, "answer"),42.0);
+      check_equal(toad_script_run(ctx, "assert(true);"),0);
+      toad_script_free(ctx);
+    }
+
     it("should report parse errors") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check((toad_script_run(ctx, "x = 10 + * 5")) == (-1));
@@ -599,13 +657,16 @@ spec("toad_script_basics") {
     it("should reject invalid index l-value assignment without crashing") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
-      check((toad_script_run(ctx, "bag = map {}; bag[\"k1\"] = repeat(\"a\", 16);")) == (-1));
+      check_equal(toad_script_run(ctx,
+          "bag=map{}; bag[\"k1\"]=repeat(\"a\",16); size=bag.k1.length;"), 0);
+      check_equal(toad_script_get_num(ctx, "size"), 16.0);
+      check_equal(toad_script_run(ctx, "bag?.[\"k1\"] = 3;"), -1);
       check(((int)toad_script_get_error_code(ctx)) == ((int)TOAD_SCRIPT_ERROR_PARSE));
       check_not_null(strstr(toad_script_get_error(ctx), "Invalid l-value"));
       toad_script_free(ctx);
     }
 
-    it("should evaluate chained member calls and typed array indexing in MIR without AST fallback") {
+    it("evaluates chained member calls and typed array indexing") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
       check((toad_script_run(

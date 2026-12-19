@@ -8,6 +8,8 @@
           "src/class.c",
           "src/cmeta_object.c",
           "src/eval.c",
+          "src/generator.c",
+          "src/iterator.c",
           "src/map.c",
           "src/mod_core.c",
           "src/mod_io.c",
@@ -18,7 +20,9 @@
           "src/re.c",
           "src/registry.c",
           "src/runtime.c",
+          "src/sequence.c",
           "src/simd_helpers.c",
+          "src/typecheck.c",
           "src/validate.c",
           "src/value.c"
         ]

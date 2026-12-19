@@ -10,6 +10,43 @@
 void toad_parse_source(const char *input, size_t length, toad_parse_ctx_t *ctx);
 
 
+static toad_type_t *copy_types(const toad_type_t *src, mem_pool_t *pool,
+                               const toad_type_path_t *outer) {
+    toad_type_t *head = NULL, **tail = &head;
+    for (; src; src = src->next) {
+        toad_type_t *copy = MEM_ALLOC(pool, toad_type_t);
+        if (!copy) return NULL;
+        *copy = *src;
+        if (src->name && !(copy->name = mem_strdup(pool, src->name))) return NULL;
+        if (src->key && !(copy->key = mem_strdup(pool, src->key))) return NULL;
+        if (src->kind == TOAD_TYPE_LITERAL && src->name && !strcmp(src->name, "string")) {
+            vstr text = src->literal.text;
+            if (text.len == SIZE_MAX || (!text.data && text.len)) return NULL;
+            char *buffer = mem_alloc(pool, text.len + 1);
+            if (!buffer) return NULL;
+            if (text.len) memcpy(buffer, text.data, text.len);
+            buffer[text.len] = '\0';
+            copy->literal.text.data = buffer;
+        }
+        toad_type_path_t path = {src, copy, outer};
+        if (src->children && !(copy->children = copy_types(src->children, pool, &path))) return NULL;
+        if (src->result) {
+            const toad_type_path_t *back = toad_type_reference(src)
+                                           ? toad_type_parent(&path, src->result) : NULL;
+            copy->result = back ? back->copy : copy_types(src->result, pool, &path);
+            if (!copy->result) return NULL;
+        }
+        copy->next = NULL;
+        *tail = copy;
+        tail = &copy->next;
+    }
+    return head;
+}
+
+toad_type_t *toad_type_copy(const toad_type_t *src, mem_pool_t *pool) {
+    return copy_types(src, pool, NULL);
+}
+
 // Deep copy an AST node and its children into a new arena
 toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
     if (!src) return NULL;
@@ -18,6 +55,8 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
 
     memcpy(dst, src, sizeof(toad_node_t));
     dst->arena = dest_arena;
+    if (src->annotation && !(dst->annotation = toad_type_copy(src->annotation, dest_arena))) return NULL;
+    if (src->type_args && !(dst->type_args = toad_type_copy(src->type_args, dest_arena))) return NULL;
 
     switch (src->type) {
         case TOAD_NODE_NUMBER:
@@ -27,6 +66,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
         case TOAD_NODE_REST_PARAMETER:
             break;
 
+        case TOAD_NODE_TYPE_ALIAS:
         case TOAD_NODE_VARIABLE:
             if (src->data.variable.name) {
                 dst->data.variable.name = mem_strdup(dest_arena, src->data.variable.name);
@@ -39,7 +79,12 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             dst->data.binary.right = toad_node_copy(src->data.binary.right, dest_arena);
             break;
 
+        case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL:
+            if (src->data.function.callee) {
+                dst->data.function.callee = toad_node_copy(src->data.function.callee, dest_arena);
+                if (!dst->data.function.callee) return NULL;
+            }
             if (src->data.function.name) dst->data.function.name = mem_strdup(dest_arena, src->data.function.name);
             if (src->data.function.arg_count > 0) {
                 dst->data.function.args = (toad_node_t**)mem_alloc(dest_arena, src->data.function.arg_count * sizeof(toad_node_t*));
@@ -108,7 +153,12 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             }
             break;
 
+        case TOAD_NODE_INDEX_SET:
         case TOAD_NODE_INDEX:
+            if (src->data.index_access.value) {
+                dst->data.index_access.value = toad_node_copy(src->data.index_access.value, dest_arena);
+                if (!dst->data.index_access.value) return NULL;
+            }
             dst->data.index_access.array = toad_node_copy(src->data.index_access.array, dest_arena);
             dst->data.index_access.index = toad_node_copy(src->data.index_access.index, dest_arena);
             break;
@@ -155,6 +205,11 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
                 toad_node_copy(src->data.instanceof_expr.class_expr, dest_arena);
             break;
 
+        case TOAD_NODE_TYPE_ASSERTION:
+            dst->data.type_assertion.expression =
+                toad_node_copy(src->data.type_assertion.expression, dest_arena);
+            if (!dst->data.type_assertion.expression) return NULL;
+            break;
         case TOAD_NODE_SPREAD:
             dst->data.spread.child = toad_node_copy(src->data.spread.child, dest_arena);
             break;
@@ -244,6 +299,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             if (src->data.try_catch.catch_var)
                 dst->data.try_catch.catch_var = mem_strdup(dest_arena, src->data.try_catch.catch_var);
             dst->data.try_catch.catch_body = toad_node_copy(src->data.try_catch.catch_body, dest_arena);
+            dst->data.try_catch.finally_body = toad_node_copy(src->data.try_catch.finally_body, dest_arena);
             break;
 
         case TOAD_NODE_THROW:
@@ -375,6 +431,7 @@ toad_node_t *toad_node_create(mem_pool_t *arena, toad_node_type_t type) {
     if (n) {
         memset(n, 0, sizeof(toad_node_t));
         n->type = type;
+        n->inferred_type = -1;
         n->arena = arena;
         n->line = 0;
         n->column = 0;
@@ -389,23 +446,23 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
         double l = left->data.number;
         double r = right->data.number;
         double res = 0;
-        int folded = 1;
+        int folded = 1, logical = 0;
 
+        /* Leave equality, division, and remainder to the execution backend.
+         * Native evaluation and numeric AOT have distinct float rules. */
         switch (op) {
             case toad_TOKEN_PLUS: res = l + r; break;
             case toad_TOKEN_MINUS: res = l - r; break;
             case toad_TOKEN_MULTIPLY: res = l * r; break;
-            case toad_TOKEN_DIVIDE: if (r != 0) res = l / r; else folded = 0; break;
-            case toad_TOKEN_MOD: if (r != 0) res = fmod(l, r); else folded = 0; break;
             case toad_TOKEN_POWER: res = pow(l, r); break;
-            case toad_TOKEN_EQ: res = (l == r); break;
-            case toad_TOKEN_NE: res = (l != r); break;
-            case toad_TOKEN_LT: res = (l < r); break;
-            case toad_TOKEN_LE: res = (l <= r); break;
-            case toad_TOKEN_GT: res = (l > r); break;
-            case toad_TOKEN_GE: res = (l >= r); break;
-            case toad_TOKEN_AND: res = (l && r); break;
-            case toad_TOKEN_OR: res = (l || r); break;
+            case toad_TOKEN_LT: logical = 1; res = l < r; break;
+            case toad_TOKEN_LE: logical = 1; res = l <= r; break;
+            case toad_TOKEN_GT: logical = 1; res = l > r; break;
+            case toad_TOKEN_GE: logical = 1; res = l >= r; break;
+            case toad_TOKEN_AND:
+                logical = 1; res = l != 0 && !isnan(l) && r != 0 && !isnan(r); break;
+            case toad_TOKEN_OR:
+                logical = 1; res = (l != 0 && !isnan(l)) || (r != 0 && !isnan(r)); break;
             default: folded = 0; break;
         }
 
@@ -413,6 +470,7 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
             toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
             if (n) {
                 n->data.number = res;
+                if (logical) n->inferred_type = TOAD_VAL_BOOL;
                 n->line = left->line;
                 n->column = left->column;
             }
@@ -422,6 +480,9 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
 
     // String concatenation folding
     if (op == toad_TOKEN_PLUS && left->type == TOAD_NODE_STRING && right->type == TOAD_NODE_STRING) {
+        if (right->data.string.value.len == SIZE_MAX ||
+            left->data.string.value.len > SIZE_MAX - 1 - right->data.string.value.len)
+            return NULL;
         size_t new_len = left->data.string.value.len + right->data.string.value.len;
         char *buf = (char*)mem_alloc(ctx->arena, new_len + 1);
         if (buf) {
@@ -440,7 +501,8 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
     }
 
     // Number + String concatenation folding
-    if (op == toad_TOKEN_PLUS &&
+    if (op == toad_TOKEN_PLUS && left->inferred_type != TOAD_VAL_BOOL &&
+        right->inferred_type != TOAD_VAL_BOOL &&
         ((left->type == TOAD_NODE_STRING && right->type == TOAD_NODE_NUMBER) ||
          (left->type == TOAD_NODE_NUMBER && right->type == TOAD_NODE_STRING))) {
         char n_buf[32];
@@ -464,6 +526,7 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
             r_len = right->data.string.value.len;
         }
 
+        if (r_len == SIZE_MAX || l_len > SIZE_MAX - r_len - 1) return NULL;
         size_t new_len = l_len + r_len;
         char *buf = (char*)mem_alloc(ctx->arena, new_len + 1);
         if (buf) {
@@ -493,6 +556,18 @@ toad_node_t *toad_fold_binary(toad_parse_ctx_t *ctx, int op, toad_node_t *left, 
 
 toad_node_t *toad_fold_unary(toad_parse_ctx_t *ctx, int op, toad_node_t *child) {
     if (!child) return NULL;
+    if (op == toad_TOKEN_NOT &&
+        (child->type == TOAD_NODE_NUMBER || child->type == TOAD_NODE_INTEGER)) {
+        int truthy = child->type == TOAD_NODE_INTEGER ? child->data.integer != 0
+            : child->data.number != 0 && !isnan(child->data.number);
+        toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
+        if (!n) return NULL;
+        n->inferred_type = TOAD_VAL_BOOL;
+        n->data.number = !truthy;
+        n->line = child->line;
+        n->column = child->column;
+        return n;
+    }
     if (child->type == TOAD_NODE_NUMBER) {
         double v = child->data.number;
         if (op == toad_TOKEN_MINUS) {
@@ -503,14 +578,9 @@ toad_node_t *toad_fold_unary(toad_parse_ctx_t *ctx, int op, toad_node_t *child) 
             n->column = child->column;
             return n;
         }
-        if (op == toad_TOKEN_PLUS) return child;
-        if (op == toad_TOKEN_NOT) {
-            toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
-            if (!n) return NULL;
-            n->data.number = (v == 0.0 ? 1.0 : 0.0);
-            n->line = child->line;
-            n->column = child->column;
-            return n;
+        if (op == toad_TOKEN_PLUS) {
+            child->inferred_type = TOAD_VAL_NUMBER;
+            return child;
         }
     }
     if (child->type == TOAD_NODE_INTEGER) {
@@ -524,14 +594,6 @@ toad_node_t *toad_fold_unary(toad_parse_ctx_t *ctx, int op, toad_node_t *child) 
             return n;
         }
         if (op == toad_TOKEN_PLUS) return child;
-        if (op == toad_TOKEN_NOT) {
-            toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_NUMBER);
-            if (!n) return NULL;
-            n->data.number = (v == 0 ? 1.0 : 0.0);
-            n->line = child->line;
-            n->column = child->column;
-            return n;
-        }
     }
 
     toad_node_t *n = toad_node_create(ctx->arena, TOAD_NODE_BINARY_OP);
@@ -564,7 +626,10 @@ toad_node_t *toad_parse_ext(const char *input, size_t length,
 
     toad_parse_ctx_t ctx = {0};
     ctx.arena = arena;
-    toad_parse_source(input, length, &ctx);
+    if (length > PTRDIFF_MAX || memchr(input, 0, length)) {
+        ctx.error = 1;
+        snprintf(ctx.error_msg, sizeof(ctx.error_msg), "Invalid script length or embedded NUL");
+    } else toad_parse_source(input, length, &ctx);
 
     if (error) *error = ctx.error;
     if (ctx.error && error_msg && error_msg_len > 0) {
@@ -626,7 +691,9 @@ size_t toad_node_count(const toad_node_t *node) {
                 count += toad_node_count(node->data.block.statements[i]);
             }
             break;
+        case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL:
+            count += toad_node_count(node->data.function.callee);
             for (size_t i = 0; i < node->data.function.arg_count; ++i) {
                 count += toad_node_count(node->data.function.args[i]);
             }
@@ -636,7 +703,9 @@ size_t toad_node_count(const toad_node_t *node) {
                 count += toad_node_count(node->data.vector.elements[i]);
             }
             break;
+        case TOAD_NODE_INDEX_SET:
         case TOAD_NODE_INDEX:
+            count += toad_node_count(node->data.index_access.value);
             count += toad_node_count(node->data.index_access.array);
             count += toad_node_count(node->data.index_access.index);
             break;
@@ -692,6 +761,9 @@ size_t toad_node_count(const toad_node_t *node) {
             count += toad_node_count(node->data.for_in.collection);
             count += toad_node_count(node->data.for_in.body);
             break;
+        case TOAD_NODE_TYPE_ASSERTION:
+            count += toad_node_count(node->data.type_assertion.expression);
+            break;
         case TOAD_NODE_SPREAD:
             count += toad_node_count(node->data.spread.child);
             break;
@@ -712,6 +784,7 @@ size_t toad_node_count(const toad_node_t *node) {
         case TOAD_NODE_TRY_CATCH:
             count += toad_node_count(node->data.try_catch.try_body);
             count += toad_node_count(node->data.try_catch.catch_body);
+            count += toad_node_count(node->data.try_catch.finally_body);
             break;
         case TOAD_NODE_THROW:
             if (node->data.throw_stmt.value) count += toad_node_count(node->data.throw_stmt.value);
@@ -759,6 +832,7 @@ size_t toad_node_count(const toad_node_t *node) {
             break;
         case TOAD_NODE_NUMBER:
         case TOAD_NODE_INTEGER:
+        case TOAD_NODE_TYPE_ALIAS:
         case TOAD_NODE_VARIABLE:
         case TOAD_NODE_STRING:
         case TOAD_NODE_THIS:
@@ -799,7 +873,9 @@ size_t toad_node_depth(const toad_node_t *node) {
                 d = toad_node_depth(node->data.block.statements[i]); if (d > max_d) max_d = d;
             }
             break;
+        case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL:
+            d = toad_node_depth(node->data.function.callee); if (d > max_d) max_d = d;
             for (size_t i = 0; i < node->data.function.arg_count; ++i) {
                 d = toad_node_depth(node->data.function.args[i]); if (d > max_d) max_d = d;
             }
@@ -809,7 +885,9 @@ size_t toad_node_depth(const toad_node_t *node) {
                 d = toad_node_depth(node->data.vector.elements[i]); if (d > max_d) max_d = d;
             }
             break;
+        case TOAD_NODE_INDEX_SET:
         case TOAD_NODE_INDEX:
+            d = toad_node_depth(node->data.index_access.value); if (d > max_d) max_d = d;
             d = toad_node_depth(node->data.index_access.array); if (d > max_d) max_d = d;
             d = toad_node_depth(node->data.index_access.index); if (d > max_d) max_d = d;
             break;
@@ -871,6 +949,10 @@ size_t toad_node_depth(const toad_node_t *node) {
             d = toad_node_depth(node->data.for_in.collection); if (d > max_d) max_d = d;
             d = toad_node_depth(node->data.for_in.body); if (d > max_d) max_d = d;
             break;
+        case TOAD_NODE_TYPE_ASSERTION:
+            d = toad_node_depth(node->data.type_assertion.expression);
+            if (d > max_d) max_d = d;
+            break;
         case TOAD_NODE_SPREAD:
             d = toad_node_depth(node->data.spread.child); if (d > max_d) max_d = d;
             break;
@@ -892,6 +974,7 @@ size_t toad_node_depth(const toad_node_t *node) {
         case TOAD_NODE_TRY_CATCH:
             d = toad_node_depth(node->data.try_catch.try_body); if (d > max_d) max_d = d;
             d = toad_node_depth(node->data.try_catch.catch_body); if (d > max_d) max_d = d;
+            d = toad_node_depth(node->data.try_catch.finally_body); if (d > max_d) max_d = d;
             break;
         case TOAD_NODE_THROW:
             if (node->data.throw_stmt.value) { d = toad_node_depth(node->data.throw_stmt.value); if (d > max_d) max_d = d; }
@@ -935,6 +1018,7 @@ size_t toad_node_depth(const toad_node_t *node) {
             break;
         case TOAD_NODE_NUMBER:
         case TOAD_NODE_INTEGER:
+        case TOAD_NODE_TYPE_ALIAS:
         case TOAD_NODE_VARIABLE:
         case TOAD_NODE_STRING:
         case TOAD_NODE_THIS:

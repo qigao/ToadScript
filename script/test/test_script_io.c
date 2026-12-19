@@ -466,70 +466,45 @@ spec("toad_script_io") {
       toad_script_free(ctx);
     }
 
-    it("should support Java-style streams over containers") {
+    it("should execute numeric container streams through CFlow") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
-          "var rows = list(map{price:10, qty:2}, map{price:3, qty:5}, map{price:8, qty:1}); "
-          "var total = rows.stream()"
-          "  .filter(r => r.price > 5)"
-          "  .map(r => r.price * r.qty)"
-          "  .reduce(0, (acc, v) => acc + v); "
+          "var values = list(1, 2, 3, 4); "
+          "var total = values.stream().filter(x => x > 2)"
+          "  .map(x => x * 10).reduce(0, (acc, v) => acc + v); "
           "var nums = [1, 2, 3, 4].stream().filter(x => x > 2).map(x => x * 10).toList(); "
-          "var entries = map{a:1, b:2, c:3}.stream().filter(v => v > 1).collect(); "
-          "var line_count = \"a\\nb\\n\".stream().count(); "
           "var plain = map{__ts_stream:1, source:list(1,2)}; "
-          "var marker_len = plain.length(); "
-          "var score = total + nums.length() + nums[0] + entries.length() + line_count + marker_len;";
-      int res = toad_script_run(ctx, script);
-      if (res != 0) printf("Java-style container stream Error: %s\n", toad_script_get_error(ctx));
-      check((res) == (0));
-      check(fabs((double)(toad_script_get_num(ctx, "total")) - (double)(28.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "score")) - (double)(67.0)) <= (double)(0.001));
+          "var score = total + nums.length() + nums[0] + plain.length();";
+      check_equal(toad_script_run_ast(ctx, script), 0);
+      check_equal(toad_script_get_num(ctx, "total"), 70.0);
+      check_equal(toad_script_get_num(ctx, "score"), 104.0);
       toad_script_free(ctx);
     }
 
-    it("should support Java-style streams through MIR JIT") {
+    it("should report unsupported streams of records") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
-          "var rows = list(map{price:10, qty:2}, map{price:3, qty:5}, map{price:8, qty:1}); "
+          "var rows = list(map{price:10, qty:2}, map{price:3, qty:5}); "
           "var total = rows.stream()"
           "  .filter(r => r.price > 5)"
           "  .map(r => r.price * r.qty)"
-          "  .reduce(0, (acc, v) => acc + v); "
-          "var count = [1, 2, 3, 4].stream().filter(x => x > 2).count(); "
-          "var score = total + count;";
-      int res = toad_script_run_jit(ctx, script);
-      if (res != 0) printf("Java-style JIT stream Error: %s\n", toad_script_get_error(ctx));
-      check((res) == (0));
-      check(fabs((double)(toad_script_get_num(ctx, "total")) - (double)(28.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "score")) - (double)(30.0)) <= (double)(0.001));
+          "  .reduce(0, (acc, v) => acc + v);";
+      check_equal(toad_script_run_ast(ctx, script), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "Unsupported stream method 'filter'"));
       toad_script_free(ctx);
     }
 
-    it("should support text streams through MIR JIT") {
+    it("should report unsupported text transformations") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
-          "var line_total = stream.text(\" a \\nbb\\n\\nccc\")"
-          "  .lines()"
-          "  .map(line => line.trim())"
-          "  .filter(line => line.length() > 0)"
-          "  .map(line => line.length())"
-          "  .reduce(0, (acc, n) => acc + n); "
-          "var token_total = stream.text(\"AAPL,MSFT,TSLA\")"
-          "  .split(\",\")"
-          "  .map(sym => sym.length())"
-          "  .reduce(0, (acc, n) => acc + n); "
-          "var score = line_total + token_total;";
-      int res = toad_script_run_jit(ctx, script);
-      if (res != 0) printf("Java-style text stream JIT Error: %s\n", toad_script_get_error(ctx));
-      check((res) == (0));
-      check(fabs((double)(toad_script_get_num(ctx, "line_total")) - (double)(6.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "token_total")) - (double)(12.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "score")) - (double)(18.0)) <= (double)(0.001));
+          "var trimmed = stream.text(\" a \\nbb\").lines()"
+          "  .map(line => line.trim()).toList();";
+      check_equal(toad_script_run_ast(ctx, script), -1);
+      check_not_null(strstr(toad_script_get_error(ctx), "Unsupported stream method 'lines'"));
       toad_script_free(ctx);
     }
 
-    it("should support file source streams through MIR JIT") {
+    it("should count lines and tokens from file sources through CFlow") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *line_text = " a \nbb\n\nccc";
       const char *token_text = "AAPL,MSFT,TSLA";
@@ -548,25 +523,17 @@ spec("toad_script_io") {
       check((fs_write_file(token_path, &buf)) == (0));
 
       snprintf(script, sizeof(script),
-          "var line_total = stream.text(io.read_file(\"%s\"))"
-          "  .lines()"
-          "  .map(line => line.trim())"
-          "  .filter(line => line.length() > 0)"
-          "  .map(line => line.length())"
-          "  .reduce(0, (acc, n) => acc + n); "
-          "var token_total = stream.text(io.read_file(\"%s\"))"
-          "  .split(\",\")"
-          "  .map(sym => sym.length())"
-          "  .reduce(0, (acc, n) => acc + n); "
+          "var line_total = stream.text(io.read_file(\"%s\")).lines().count(); "
+          "var token_total = stream.text(io.read_file(\"%s\")).split(\",\").count(); "
           "var score = line_total + token_total;",
           line_path, token_path);
 
-      res = toad_script_run_jit(ctx, script);
-      if (res != 0) printf("Java-style file source stream Error: %s\n", toad_script_get_error(ctx));
+      res = toad_script_run_ast(ctx, script);
+      if (res != 0) printf("CFlow file source stream error: %s\n", toad_script_get_error(ctx));
       check((res) == (0));
-      check(fabs((double)(toad_script_get_num(ctx, "line_total")) - (double)(6.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "token_total")) - (double)(12.0)) <= (double)(0.001));
-      check(fabs((double)(toad_script_get_num(ctx, "score")) - (double)(18.0)) <= (double)(0.001));
+      check(fabs((double)(toad_script_get_num(ctx, "line_total")) - (double)(4.0)) <= (double)(0.001));
+      check(fabs((double)(toad_script_get_num(ctx, "token_total")) - (double)(3.0)) <= (double)(0.001));
+      check(fabs((double)(toad_script_get_num(ctx, "score")) - (double)(7.0)) <= (double)(0.001));
       fs_unlink(line_path);
       fs_unlink(token_path);
       toad_script_free(ctx);

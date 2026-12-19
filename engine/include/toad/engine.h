@@ -80,17 +80,20 @@ TOAD_C_API void toad_env_release(toad_env_t *env);
 TOAD_C_API void toad_env_sweep_closures(toad_env_t *root);
 /**
  * Return retained bytes for one value (including owned map/list containers
- * and nested children) with cycle protection. Returns SIZE_MAX on overflow.
+ * and nested children) with cycle protection. Returns SIZE_MAX if the count
+ * overflows or traversal storage cannot be allocated.
  */
 TOAD_C_API size_t toad_value_retained_bytes(const toad_value_t *value);
 /**
- * Return retained bytes for one environment (arena + live map/list containers).
- * Returns SIZE_MAX on overflow.
+ * Return bytes retained by one environment, including the arena, binding
+ * table, owned containers, contracts, shared cells and suspended generators.
+ * Returns SIZE_MAX on overflow or traversal allocation failure.
  */
 TOAD_C_API size_t toad_env_retained_bytes(const toad_env_t *env);
 /**
  * Return retained bytes across @p root's closure snapshot chain under the
- * closure-chain lock. Returns SIZE_MAX on overflow.
+ * closure-chain lock, excluding cells already charged to the root. Returns
+ * SIZE_MAX on overflow or traversal allocation failure.
  */
 TOAD_C_API size_t toad_env_closure_chain_bytes(const toad_env_t *root);
 /**
@@ -100,7 +103,7 @@ TOAD_C_API size_t toad_env_closure_chain_bytes(const toad_env_t *root);
  */
 TOAD_C_API void toad_env_set(toad_env_t *env, const char *name, toad_value_t value);
 TOAD_C_API void toad_env_set_local(toad_env_t *env, const char *name, toad_value_t value);
-/** Return a borrowed value invalidated by replacement or environment release. */
+/** Return a borrowed value valid until binding mutation or environment release. */
 TOAD_C_API toad_value_t toad_env_get(toad_env_t *env, const char *name);
 /** Return an independently owned value; destroy it unless ownership is moved. */
 TOAD_C_API toad_value_t toad_value_clone_to_env(toad_value_t value,

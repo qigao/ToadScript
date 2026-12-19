@@ -14,10 +14,11 @@
 
 const toad_module_t *toad_module_string(void);
 
-/* Helper to convert toad_value_t to double (handles INTEGER and NUMBER) */
+/* Helper to convert toad_value_t to double (handles INTEGER, NUMBER and BOOL) */
 static double value_to_double(toad_value_t val) {
     if (val.type == TOAD_VAL_INTEGER) return (double)val.data.integer;
     if (val.type == TOAD_VAL_NUMBER) return val.data.number;
+    if (val.type == TOAD_VAL_BOOL) return val.data.boolean ? 1.0 : 0.0;
     return 0.0;
 }
 /* Helper for native function testing */
@@ -185,6 +186,24 @@ suite("toad_grammar") {
             toad_env_free(&env);
         }
 
+        it("rolls back insertions and replacements when a value cannot be copied") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_env_set_local(&env, "missing", toad_val_vec(NULL, 1));
+            check_true(env.aborted);
+            check_false(toad_env_has(&env, "missing"));
+            toad_env_free(&env);
+
+            toad_env_init(&env);
+            toad_env_set_local(&env, "saved", toad_val_str(vstr_from_cstr("original")));
+            toad_env_set(&env, "saved", toad_val_vec(NULL, 1));
+            check_true(env.aborted);
+            toad_value_t saved = toad_env_get(&env, "saved");
+            check_equal(saved.type, TOAD_VAL_STRING);
+            check_equal(strcmp(saved.data.string.data, "original"), 0);
+            toad_env_free(&env);
+        }
+
         it("should copy managed payloads across environment pools") {
             toad_env_t source;
             toad_env_t destination;
@@ -235,6 +254,42 @@ suite("toad_grammar") {
 
             toad_value_destroy(&list);
             toad_value_destroy(&map);
+        }
+
+        it("counts retained values past 64 levels and counts shared storage once") {
+            toad_value_t leaf = toad_val_list_empty();
+            check_equal(toad_list_push(&leaf,toad_val_str(vstr_from_cstr("retained"))),0);
+            const size_t bytes = toad_value_retained_bytes(&leaf);
+            check_true(bytes > sizeof(toad_value_t));
+            toad_value_t levels[257];
+            levels[0] = toad_value_borrow(leaf);
+            for (size_t i=1;i<257;++i)
+                levels[i]=toad_val_list_ex(&levels[i-1],1,0);
+            check_equal(toad_value_retained_bytes(&levels[256]),bytes);
+
+            toad_value_t shared[] = {levels[256], levels[0], levels[64]};
+            toad_value_t view = toad_val_list_ex(shared,3,0);
+            check_equal(toad_value_retained_bytes(&view),bytes);
+            /* A borrowed host view can reference itself without owning itself. */
+            shared[0] = view;
+            check_equal(toad_value_retained_bytes(&view),bytes);
+            toad_value_destroy(&leaf);
+        }
+
+        it("charges each distinct map in wide collections, including aliases at index growth") {
+            toad_value_t items[256];
+            size_t expected = 0;
+            for (size_t i = 0; i < 128; ++i) {
+                items[i] = toad_val_map();
+                check_equal(toad_map_set(&items[i],"n",toad_val_int((int64_t)i)),0);
+                size_t bytes = toad_value_retained_bytes(&items[i]);
+                check_true(bytes > 0 && bytes < SIZE_MAX / 128);
+                expected += bytes;
+                items[255-i] = toad_value_borrow(items[i]);
+            }
+            toad_value_t all = toad_val_list_ex(items,256,0);
+            check_equal(toad_value_retained_bytes(&all),expected);
+            for (size_t i=0;i<128;++i) toad_value_destroy(&items[i]);
         }
 
         it("should manage vector and typed-array payloads with mem buffers") {
@@ -846,6 +901,61 @@ suite("toad_grammar") {
     }
 
     group("Optimizations & AST") {
+        it("owns every recursive field and its back reference after copying a checked tree") {
+            toad_node_t *root = toad_parse("interface Link{v:number;next?:Link}"
+                                           "let n:Link={v:40,next:{v:2}};", 0);
+            check_not_null(root);
+            char error[256];
+            check_equal(toad_validate(root, NULL, error, sizeof(error)), 0);
+            mem_pool_t arena;
+            check_equal(mem_init(&arena, 4096), 0);
+            toad_node_t *copy = toad_node_copy(root, &arena);
+            check_not_null(copy);
+            toad_type_t *record = copy->data.block.statements[1]->annotation;
+            check_not_null(record);
+            check_equal(record->kind, TOAD_TYPE_RECORD);
+            check_not_null(record->children);
+            toad_type_t *ref = record->children->next;
+            check_not_null(ref);
+            check_not_null(ref->result);
+            check(ref->result != root->data.block.statements[1]->annotation->children->next->result);
+            toad_free(root);
+            check_equal(ref->name, "Link");
+            check_equal(ref->key, "next");
+            check_equal(ref->result->kind, TOAD_TYPE_RECORD);
+            check_not_null(ref->result->children);
+            check_equal(ref->result->children->key, "v");
+            check_not_null(ref->result->children->next);
+            check(ref->result->children->next->result == ref->result);
+            check_equal(toad_validate(copy, NULL, error, sizeof(error)), 0);
+            mem_destroy(&arena);
+        }
+
+        it("lowers const enum reads to ordinary owned literals in a validated tree") {
+            const char *source = "const enum State{Open=40,Middle,Done,Label='A\\0Z'}"
+                                 "answer=State.Done;label=State['Label'];";
+            toad_node_t *root = toad_parse(source, strlen(source));
+            check_not_null(root);
+            char error[256];
+            check_equal(toad_validate(root, NULL, error, sizeof(error)), 0);
+            mem_pool_t arena;
+            check_equal(mem_init(&arena, 4096), 0);
+            toad_node_t *copy = toad_node_copy(root, &arena);
+            toad_free(root);
+            check_not_null(copy);
+            check_equal(toad_validate(copy, NULL, error, sizeof(error)), 0);
+            check_equal(copy->data.block.count, (size_t)3);
+            check_equal(copy->data.block.statements[0]->type, TOAD_NODE_TYPE_ALIAS);
+            toad_node_t *answer = copy->data.block.statements[1]->data.assignment.value;
+            toad_node_t *label = copy->data.block.statements[2]->data.assignment.value;
+            check_equal(answer->type, TOAD_NODE_INTEGER);
+            check_equal(answer->data.integer, INT64_C(42));
+            check_equal(label->type, TOAD_NODE_STRING);
+            check_equal(label->data.string.value.len, (size_t)3);
+            check_equal(memcmp(label->data.string.value.data, "A\0Z", 3), 0);
+            mem_destroy(&arena);
+        }
+
         it("should perform constant folding on numeric expressions") {
             const char *input = "1 + 2 * 3"; /* Should evaluate to 7 */
             toad_node_t *root = toad_parse(input, 0);
@@ -877,6 +987,24 @@ suite("toad_grammar") {
     }
 
     group("Safety & Limits") {
+        it("admits the last node of a budget and refuses the next step without wrapping") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_node_t literal = {.type = TOAD_NODE_INTEGER, .data.integer = 42};
+            env.max_nodes = UINT32_MAX;
+            env.curr_nodes = UINT32_MAX - 1;
+            toad_value_t value = toad_eval(&literal, &env);
+            check_equal(value.type, TOAD_VAL_INTEGER);
+            check_equal(value.data.integer, INT64_C(42));
+            check_equal(env.aborted, 0);
+            check_equal(env.curr_nodes, UINT32_MAX);
+            (void)toad_eval(&literal, &env);
+            check_equal(env.aborted, 1);
+            check_equal(env.curr_nodes, UINT32_MAX);
+            check_contains(env.error_msg, "Node limit exceeded");
+            toad_env_free(&env);
+        }
+
         it("should abort on exceeded recursion depth") {
             toad_env_t env;
             toad_env_init(&env);

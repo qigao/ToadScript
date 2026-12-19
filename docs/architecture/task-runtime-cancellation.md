@@ -110,7 +110,7 @@ Timer 仍拥有触发计划；callback execution 交给 managed task。周期 ti
 - 新 task API 是增加项；原有脚本继续运行；
 - timer 的 fixed-delay、串行 callback 与错误查询行为保持不变。
 
-迁移顺序：先统一 MIR/解释器调用语义，再实现 CoroNet token，随后接入 Salts、
+迁移顺序：先统一 各 AST 入口的调用语义，再实现 CoroNet token，随后接入 Salts、
 Toad task/timer，最后启用 REPL runtime driver。每一阶段都可独立回滚到上一层的
 无 token 调用，不能保留只在部分 I/O 阶段生效的公开取消 API。
 
@@ -119,7 +119,7 @@ Toad task/timer，最后启用 REPL runtime driver。每一阶段都可独立回
 - cancel-before-start、sleep、join、DNS/connect/send/recv、timeout 与 completion race；
 - cancellation callback 恰好一次、registration 销毁次序与 context shutdown drain；
 - 取消后的 pooled transport 不复用，HTTP 不重试；
-- concise/block arrow 在解释器与 MIR 路径下一致；
+- concise/block arrow 在源码与编译计划入口下一致；
 - timer callback 的 HTTP/yield/cancel 和 fixed-delay；
 - REPL 等待输入时 timer/task 仍推进，EOF/exit 能完整 drain；
 - Debug、Release、ASan，并运行 CoroNet shutdown regressions。

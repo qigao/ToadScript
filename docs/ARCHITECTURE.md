@@ -3,21 +3,8 @@
 ## Overview
 
 Toad is a high-performance embeddable scripting engine with TypeScript-like syntax.
-The public execution backend is MIR only:
-
-```text
-source
-  -> lexer/parser
-  -> AST
-  -> validation
-  -> MIR lowering
-  -> MIR module
-       |-> MIR interpreter   (`toad_script_run`)
-       |-> MIR native code   (`toad_script_run_jit`)
-```
-
-The AST is the frontend representation. It is not a public execution backend.
-Unsupported language forms must fail during validation, MIR lowering, or runtime helper execution.
+The native runtime parses and validates scripts, then evaluates the AST.
+The browser numeric compiler traverses its admitted AST subset to emit C.
 
 ## Frontend
 
@@ -34,9 +21,9 @@ names that collide with global engine builtins so direct builtin lowering cannot
 shadow host callbacks). The compiler rejects ambient builtins (including
 filesystem, process and clock helpers), imports, unknown calls, callable
 rebinding/shadowing, nested/anonymous functions, dynamic member calls, template
-evaluation, destructuring and OOP or generator forms before MIR lowering. A
+evaluation, destructuring and OOP or generator forms before execution. A
 bounded table admits at most `max_exports` named functions, including unexported
-helpers, with a hard cap of 256. Both interpreter and JIT execute the admitted
+helpers, with a hard cap of 256. Both legacy execution modes run the admitted
 module through the same Host ABI. Existing modules with flags zero retain their
 established language behavior.
 
@@ -52,7 +39,7 @@ improvement is claimed; the synchronized registry has an admission/lookup cost.
 Formal regressions are `test_script_host_policy` and
 `test_script_host_concurrency`, alongside the existing Host suites. The latter
 starts eight owners together and creates/calls/destroys 128 contexts, alternating
-interpreter and JIT. This is a regression test, not a data-race sanitizer proof.
+the two execution mode values. Thread sanitizer coverage is separate.
 
 ### Frontend implementation
 
@@ -61,37 +48,329 @@ The frontend is implemented by `engine`:
 - `parser/lexer.re`: re2c lexer.
 - `src/grammar/recursive_parser.c` implements recursive descent and Pratt expression parsing.
 - `include/toad/types.h`: AST nodes and runtime value shapes.
-- `src/validate.c`: validation and semantic checks.
+- `src/validate.c` checks program structure and scopes.
+- `src/typecheck.c` resolves annotations, infers local types and checks contracts.
 
-The parser owns syntax and AST construction. Constant folding and simple syntax normalization can happen here, but execution policy belongs to the MIR backend.
+The parser builds and folds syntax. The script layer manages prepared programs
+and the engine evaluates nodes.
 
-## Runtime State
+## Runtime state and ownership
 
-`toad_script_ctx_t` owns one script environment and the MIR state:
+Ordinary scripts seed unresolved top-level function names for forward calls.
+Existing bindings stay visible until execution reaches the replacement declaration.
+Host modules seed their definitions before the initializer runs.
 
-- `toad_env_t env`: variables, constants, functions, classes, modules, and runtime error state.
-- `mir_interp_ctx`: MIR context used by `toad_script_run` and `toad_script_run_mir_interp`.
-- `mir_ctx`: MIR context used by `toad_script_run_jit`.
-- JIT cache: script hash to compiled native function pointer.
-- Plugin handles and script import state.
+The environment's CSTL hash map owns variable names and stored values. Closure
+capture, imports, memory accounting and teardown enumerate that table directly.
+Maintaining a second copy of every entry required rebuilding it after each write
+and could leave stale list pointers after growth. A failed value copy rolls back
+a new binding or leaves the previous value in place.
 
-Variables persist across runs on the same context because the environment is the single source of runtime state.
+Member dispatch selects the receiver before evaluating arguments. A list variable's
+`push` method looks up the writable binding after argument evaluation. The slot is
+borrowed only for the append. The list copies the incoming item before growing
+its array, so appending a list to itself records its previous contents. Array
+growth costs amortized O(1) per append in addition to copying the incoming value.
+Borrowed lists need an independent copy on the first write. Earlier arguments,
+indexed receivers and loop inputs may need snapshots across script execution,
+which costs space proportional to the values copied.
 
-## MIR Backend
+Engine stream dispatch borrows the receiver for registered provider methods.
+CFlow executes admitted built-in pipelines. Unsupported stream methods raise
+a runtime error.
 
-`script/src/mir.c` is the backend:
+The parser leaves floating equality, division, and remainder in the AST. Native
+execution applies its existing tolerance rules, and browser numeric AOT emits
+those operators using its IEEE behavior.
 
-- Parses and validates source.
-- Lowers AST nodes to MIR instructions.
-- Emits runtime helper calls for dynamic values, OOP, maps, strings, parser/data binding, and other non-scalar operations.
-- Emits optimized paths for numeric expressions, loops, direct math calls, OOP method call caches, and public numeric instance fields after validating the current receiver through CMeta. Vector indexing and map reads resolve the current environment value at each access rather than caching pointers into mutable containers.
-- Executes the same MIR through either MIR interpreter or MIR JIT.
 
-`toad_script_run()` and `toad_script_run_jit()` share this pipeline. They differ only in the final MIR execution mode.
+A context keeps variables, functions, imports and plugin handles between calls.
+Keeping every parsed tree until shutdown made alternating sources accumulate
+even when no function escaped. Freeing a tree immediately on source change
+would invalidate callbacks and nested imports. The runtime separates these
+lifetimes as follows.
+
+- Under the context lock, the prepared slot, each active evaluation and each
+  occupied compatibility cache slot hold references to a program. The final
+  release frees its copied source and AST arena. Memory statistics count each
+  program once. Admission checks the context quota before executing statements.
+- `toad_script_run` reuses the current source. `toad_script_run_jit` also checks
+  a fixed-size cache keyed by source and environment structure epoch. Cache
+  replacement releases the previous entry. Both paths call the AST evaluator.
+- Ordinary scripts and Host initializers register top-level functions first.
+  Only Host initializers skip export metadata calls. A function snapshot owns
+  its parameter and body syntax. Copying this syntax costs memory per live
+  definition but preserves escaped values across source changes and rebinding.
+- A call selects the returned value before cloning it into its caller. The
+  local owner releases the original before destroying the frame. CFlow borrows
+  the calling environment for synchronous evaluation and uses the context for
+  plugin lookup.
+
+Existing callers keep their API and mode constants. Contexts have no persisted
+program format. To roll back, drain active work and recreate contexts with the
+previous runtime and matching engine build.
+
+## Choosing a program lifetime
+
+| Entry point | Owner and work per call |
+|---|---|
+| `toad_script_run` | The context prepares the source and can reuse a matching prepared program. |
+| `toad_script_compile` and `toad_script_exec` | The caller owns the validated plan. Execution borrows it, charges its bytes to the active context and uses that context's bindings. Free the plan after the final call. Sequential reuse across contexts is supported. |
+| `toad_script_run_jit` | This compatibility name selects the bounded AST cache. It generates no machine code. |
+| `toad_script_compile_ast` and `toad_script_exec_ast` | Internal preparation and execution of the context slot. Benchmarks use this pair to measure execution separately. |
+
+Keeping a detached plan lets a host alternate programs without evicting
+the prepared slot. A detached plan consumes caller-owned memory between
+calls. It stays alive until `toad_script_compiled_free`. A nested callback
+can temporarily replace the prepared slot. Execution keeps the original
+program alive and restores it when the callback returns.
+
+## Language state across runs
+
+The parser retains syntax in its arena. Validation uses temporary symbols
+and flow refinements. Explicit annotations and checked expressions retain
+resolved trees in syntax storage. Generic instantiations and record utilities
+use the same field, tuple and union checks as direct annotations. A separate
+copy budget counts repeated occurrences in a shared type tree. This bounds
+the expansion of nested generic aliases before copying. Intersections,
+conditional branches and mapped properties share the resolution budget.
+A conditional pattern accumulates inference candidates in validation
+storage. Each alternative restores the previous list on failure. Only
+the true branch sees the inferred symbols. A mapped key is resolved in
+the original key scope before the value is projected. A tuple stores
+optional positions in the fixed sequence and the rest array separately.
+Worker cache keys include the assertion kind, qualifiers, literal payload
+and type children.
+
+Template types alternate literal spans and placeholders. Finite products
+reduce to ordinary literal contracts. Open patterns keep their spans for
+the same bounded, left-to-right matcher used for inference. The checker
+charges both generated nodes and generated text to the expansion budget.
+A dependent key, index or string operation retains already-resolved type
+parameters. Substituting them in the receiving frame avoids modifying shared
+syntax while another invocation uses different type arguments. A local
+that escapes takes a durable copy. Validation of a one-off assertion uses
+scratch storage so a loop cannot grow the frame with each assertion.
+
+A generic callable owns a local type parameter list beside its result.
+This keeps constraints and defaults alive when a record is copied or a
+function crosses a script boundary. Structural checks compare the two
+signatures using the same placeholders. Dispatch binds the arguments by
+position to the implementation's local names. The syntax tree layout
+and the worker codec are unchanged.
+
+Operators over a shape that is still unknown retain resolved operands
+in the syntax arena. A conditional stores its subject, test and two
+branches in order. A mapped type stores its domain, local key, optional
+renaming expression and value type. Substitution visits only the selected
+conditional branch and computes mapped names before values. Local keys
+and captures shadow outer parameters. Comparing two signatures accounts
+for those binders by position and checks all operands, including the key
+argument to `Pick`. A concrete call uses the same operator implementation
+as an ordinary annotation.
+
+A concrete index lookup and a conditional with a closed test can
+borrow one selected type for a synchronous return check. The view
+lives on the call stack through result materialization. A projection
+that may require distribution, capture, optional fields or more type
+substitution uses the general resolver. Stored bindings and suspended
+invocations copy their contracts into the owning arena.
+
+Sequence callbacks share the direct call inference rules. The callback
+arguments are stored at the collection call site, so two uses of one
+function can have different element types. The synchronous dispatcher
+borrows that site through the callback's last use. Builtin selection
+still honors registrations before applying the core adapters for
+`Array.from` and `sort`. No callback metadata lives in global state.
+
+A predicate stores the subject's parameter index and a resolved type
+on its boolean result. Parameter names may differ across implementations.
+The evaluator records membership before the body can reassign the parameter
+and checks the returned boolean in both directions. The callback fast path
+uses the same check. Narrowing is limited to a variable at a direct call.
+
+An assertion signature carries the parameter index on a `void` result.
+The call retains the original argument until the normal or exceptional
+exit. A normal exit validates the asserted type or truth value. An
+exception bypasses this check and releases the retained argument. A
+plain `void` callback cannot implement an assertion signature.
+
+A `const enum` stores keyed literals on a type alias. Validation
+resolves the visible binding and lowers each member read to an ordinary
+literal in the syntax arena. Runtime scopes and the checker share the
+walks for lexical declarations and hoisted variables. Local declarations
+therefore hide outer enum members even before initialization. Normal
+enums retain their runtime table and reverse lookup.
+
+A `declare const` declaration gives existing data a block-local contract.
+The checker attaches the resolved input type to each reference. A retained
+closure or generator owns those references with its copied AST. Storing
+the host value in a plan would freeze the first context's input. Installing
+a constant in the environment would change later programs. Checking at
+each read avoids both dependencies, at the cost of visiting collection
+elements on each read. Numeric CFlow materialization reads the binding
+directly, so it performs the same check before allocating the input buffer.
+Names introduced by a new local declaration keep their own mutability.
+
+A `declare function` node is an erased value declaration. Its signature
+has the block's lexical scope. The checker persists each specialized
+direct call in the program and the evaluator checks expanded arguments
+before invoking the existing registry. No function pointer is stored in a
+plan, so another context may supply its own implementation.
+
+Promise constructors and chained calls borrow the submitting site during
+synchronous admission. The task copies the source location and concrete
+types into its own arena before invoking the executor or claiming an input.
+This avoids constructing a second script function just to validate a
+result. An escaped resolver retains the ticket and the chosen branch.
+The scheduler checks an adopted result once it has settled and keeps
+the first completion. See [task ownership and cancellation](advanced/tasks.md)
+for the bounded registry and the release protocol.
+
+The checker hoists declaration names. It prepares a signature on first
+reference or declaration in the declaring block's lexical scope. Aliases
+and interfaces resolve their arguments in the caller and bind defaults
+in declaration order. A later program containing only untyped calls may
+still require validation when it references a retained generic declaration.
+The scope pass identifies those calls using metadata without invoking user
+code. Validation copies concrete arguments into the caller's syntax.
+
+Class syntax retains an optional base type followed by the implemented
+interfaces. Validation resolves the interfaces to a structural contract.
+The class owns an independent syntax copy. Each instance retains its
+class and stores a projection for every generic class in the prototype
+chain. The declaring class selects the concrete arguments for inherited
+methods, fields and accessors. This avoids changing shared class state
+when two instances use different arguments.
+
+Synchronous calls can borrow concrete type arguments until the caller
+resumes. Capturing a closure or suspending a generator requires a durable
+copy. A generic factory resolves references to its caller's parameters
+before storing them in the new instance. This costs memory per instance
+and avoids generating a separate executable or method body per type.
+The host ABI and the browser numeric subset stay independent of these
+runtime projections.
+
+Functions borrow parameter metadata from a retained definition during a
+call. An escaping closure owns its definition and shares only the captured
+bindings through stable cells. This avoids copying an entire environment
+and lets sibling closures see updates. Each loop iteration publishes new
+cells for captured lexical names. Suspended generators own their frames,
+iterator state and pending cleanup. At a collection boundary the runtime
+discounts internal references, traces remaining roots and frees unreachable
+cycles. This adds traversal work at collection boundaries and allows
+recursive closures and suspended iterators to be released before shutdown.
+
+The parser resolves each labelled jump to a count of intervening loops
+and switches. Only this integer is copied into the flow node. A loop or
+switch consumes its own jump and forwards more distant jumps with a
+decremented count. The pending completion saves the count across iterator
+close and `finally`, including a suspended `finally`. An abrupt exit from
+the cleanup replaces the pending jump.
+
+A generator uses heap frames for syntax continuations. Each
+frame borrows immutable syntax from the definition. A private copy of the
+parent node refers to owned values for operands evaluated before a pause.
+The interpreter consumes these values in order. An abrupt completion drops
+the pending operands and unwinds through `finally`. This keeps the native
+stack out of suspended state and allows independent iterators to share
+one program. The collector traces saved operands, iterator values and
+getter results as well as local bindings.
+
+A destructuring pattern that can suspend evaluates its source once.
+The pattern walker saves a path of child indices and tuple positions
+when it requests a missing default. Resuming visits only the active
+path, with space proportional to nesting plus staged assignment values.
+A separate eager pass over defaults would evaluate absent and present
+items alike and break declaration order. The normal walker performs
+the same binding checks. The collector follows the source snapshot and
+each staged value. Unwinding discards them and leaves committed side
+effects of earlier declarations in place.
+
+Synchronous array patterns keep a cursor over the current iterator.
+Only a rest target collects the remaining stream. On suspension each active
+level owns the current item and the iterator close obligation. Explicit
+unwinding closes the innermost iterator first and preserves an existing
+throw. Passive collection releases the saved references without invoking
+script. The enclosing frame detaches the cursor before running finalizers.
+
+Repeated loop resumes recycle up to four cleared frames per generator
+and one cleared operand buffer for each of the sizes one and two. This
+bounds idle storage independently of loop count and AST depth. The
+retained-byte counter includes that idle storage. Completion and
+collection both free it. Larger buffers and copied child arrays are
+freed on every pop. Removing this reuse only changes allocation cost.
+
+Async generators use the same continuation representation. Calls bind
+their parameters immediately, retaining the instance for a method. Each
+resume submits an ordinary scheduler task with a retained iterator and
+an input snapshot. A task holds one slot through consumption. The
+scheduler mutex protects links between requests for the same iterator.
+Admission finds the tail in the bounded registry, with O(capacity) worst
+case lookup. Completion, cancellation and submission rollback detach
+the request and wake the next head if necessary. The environment lock
+is released across executor waits. A dependency walk over active slots
+detects self-delegation without recursing on the C stack.
+
+Scheduling per request costs more than synchronous iteration but leaves
+a paused iterator free of an executor stack or idle task. A separate
+unbounded request queue would bypass admission and cancellation. Existing
+programs require no data migration. The async syntax needs the Script
+scheduler. To withdraw this feature, reject the new grammar forms and
+remove the private submit hook together. Bare Engine execution still
+supports synchronous generators.
+
+A variable slot can move when the environment table grows. Member updates
+remember a binding revision and reacquire a slot after evaluating user code.
+Assignment prepares the replacement before releasing the old value. A
+failed contract check preserves the previous binding. A script can still
+observe other side effects of a failed expression.
+
+Nested writes select the root and each key before the right-hand side.
+A key or the right-hand side may call other code or yield. Rechecking a
+pointer alone could accept a replacement at a reused address. Instance
+and static fields therefore have individual revisions in the private
+field table. Direct writes to a list or map can change one slot in place.
+The root tracks the selected first slots of active nested writes, using
+the closure-chain lock for link changes. A successful direct store marks
+matching selections as replaced. This costs a scan of active selections
+on those stores and leaves writes to unrelated slots valid. Deeper edits
+commit a new binding or field through the same checked path. Completing,
+abandoning or collecting a frame releases its selection. These details stay
+private to the evaluator and do not change the host data format.
+
+`sequence.c` owns array callbacks, stable sorting and collection helpers.
+`iterator.c` shares iteration and cleanup between loops, generators and
+collection consumers. Stable merge sorting uses O(n) auxiliary indices and
+O(n log n) comparisons. Snapshots keep the input alive across callbacks.
+The class table records whether overloads exist. Single-candidate calls
+avoid key formatting when arity and types match. Overloaded dispatch uses
+the complete runtime tags before considering broader declarations.
+
+The class retains receiver-dependent field expressions as initializer
+bodies. Construction copies ordinary defaults, then evaluates these bodies
+and generic initializers from base to derived class before the constructor.
+An initializer failure propagates through the same call-frame cleanup as
+a method failure. A stored arrow captures its own receiver.
+
+Class accessors use ordinary method bodies and a class-owned index of
+getter and setter pairs. The index borrows method pointers from the same
+class. It is rebuilt when cloning a class. Structural checks inspect
+signatures without running getters. Each accessor call retains the
+receiver until the return contract has been checked. A nested update
+owns a snapshot of each getter result until the setter finishes or the
+update fails. Rechecking the selected path never invokes a getter again.
+Reflection and host data binding still describe stored fields independently
+of computed properties.
+
+For a coordinated rollback, drain tasks, release caller-owned plans and
+recreate contexts using a matching engine, script runtime and headers.
+Revalidate sources against the selected parser before deployment. New
+syntax and type operators require the corresponding frontend and runtime.
 
 ## Runtime Helpers
 
-Runtime helpers are C functions callable from MIR. They are used when an operation is dynamic or host-owned:
+The interpreter calls C helpers for dynamic and host-owned operations.
 
 - environment load/store
 - string/list/map/vector operations
@@ -99,44 +378,31 @@ Runtime helpers are C functions callable from MIR. They are used when an operati
 - OOP class definition, instance creation, member access, method dispatch, `super`, and `instanceof`
 - parser/data binding, file, datetime, math/statistics, and plugin-backed functionality
 
-Helpers must preserve the same semantics in MIR interpreter and MIR JIT mode. They should report errors through the context/environment state instead of manufacturing default values that hide failures.
+Helpers propagate failures through the environment and context diagnostics.
 
 ## Modules
 
 Core built-ins live under `engine/src` and optional extensions live under `modules/*`.
 
-Important module groups:
-
-- `core`, `math`, `stats`, `string`, `regex`, `io`
-- `mapper`: class-first JSON/YAML/XML mapping through Salts DataBind parser APIs
-- `ts`, `ta`, `fin`: time-series, technical analysis, and finance helpers
-- `net`, `db`, and other plugin modules
-
-The mapper is the canonical path for structured JSON/YAML/XML values. Toad
-class field declarations are the type metadata and Salts DataBind parser APIs
-owns document syntax. Data modules should consume typed class instances rather
-than introducing a second schema format.
+The engine registers the core, math, statistics, string, regex and I/O
+functions. The [module manifest](../modules/module.json) selects time-series,
+technical analysis, finance and networking extensions. The host uses
+[DataBind class metadata](../script/src/databind/class_databind.h) for
+structured values crossing the native boundary.
 
 ## Error Policy
 
-Toad should fail explicitly when a script cannot be represented by MIR:
-
-- parse errors use `TOAD_SCRIPT_ERROR_PARSE`
-- validation errors use `TOAD_SCRIPT_ERROR_VALIDATE`
-- MIR lowering or native compilation errors use `TOAD_SCRIPT_ERROR_JIT`
-- runtime helper failures use `TOAD_SCRIPT_ERROR_RUNTIME`
-
-No execution mode should silently switch to another backend. The host may choose MIR interpreter or MIR JIT explicitly, but both use the same MIR lowering contract.
+Parsing and validation use `TOAD_SCRIPT_ERROR_PARSE` and
+`TOAD_SCRIPT_ERROR_VALIDATE`. Execution reports runtime errors, cancellation
+or quota exhaustion through the context. Recreate an exhausted context before
+running more scripts.
 
 ## Testing
 
-Use focused tests first:
-
-- `test_script_ast`: MIR lowering, MIR interpreter, MIR JIT, and parity between both modes.
-- `test_script`: public host API behavior.
-- module-specific tests under `modules/*/test`.
-
-For performance-sensitive changes, run `bench_script_ast` and compare warm/JIT exec-only results.
+Run `slate test --preset tests` for the native suite. The AST core tests
+cover source replacement, cache eviction, function lifetime and quota errors.
+The CFlow runtime tests cover local source and separator bindings. Host,
+task and worker tests exercise retained results and callbacks across calls.
 
 ## Split SDK migration (2026-11-12)
 

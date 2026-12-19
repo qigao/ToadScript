@@ -26,6 +26,17 @@ and plugins should be loaded. Embedders can reject unapproved native plugin
 names before DLL loading with `toad_script_init_with_plugin_authorizer()`; this
 is admission control, not process isolation.
 
+The [language guide](docs/language-guide.md) covers lexical bindings,
+closures, structural types, generic functions and classes, destructuring, modules,
+synchronous and async generators, and single-consumer Promise handles.
+Use [declared inputs](docs/language-guide.md#declaring-host-values) and
+[function signatures](docs/language-guide.md#declaring-host-functions) to
+check values supplied by the host on each execution. Run
+[typed_pipeline.toad](examples/typed_pipeline.toad) with
+`toad --file examples/typed_pipeline.toad` to exercise the native AST
+path. The example prints `42`. See the [native benchmarks](script/test/README.md)
+for cold preparation, repeated execution and long-lived context checks.
+
 ## Native naming
 
 The native SDK is named Toad. Its public entry points are:

@@ -1,5 +1,6 @@
 #include "../src/internal.h"
 #include "../src/graph/cflow_lower.h"
+#include "../src/graph/cflow_runtime.h"
 
 #include <toad/engine.h>
 #include "tinytest.h"
@@ -62,7 +63,8 @@ spec("Toad CFlow qualification") {
     cflow_plan_compile_stats compile_stats = {0};
     cflow_result direct = {0};
     cflow_result compiled = {0};
-    toad_value_t legacy = {.type = TOAD_VAL_NULL};
+    toad_value_t runtime = {.type = TOAD_VAL_NULL};
+    char runtime_error[256] = {0};
     const cflow_subgraph *surface_root;
     const cflow_subgraph *optimized_root;
     const cflow_node *fused_map;
@@ -87,12 +89,14 @@ spec("Toad CFlow qualification") {
     pipeline = ts_cflow_qualification_count_pipeline(expr);
     check_not_null(pipeline);
 
-    legacy = toad_eval(expr, &ctx->env);
-    check_equal(legacy.type, TOAD_VAL_NUMBER);
-    check(fabs(legacy.data.number - 4.0) <= 1e-9);
+    check_equal(ts_cflow_runtime_try_scalar_terminal(
+                    ctx, &ctx->env, expr, &runtime, runtime_error, sizeof(runtime_error)),
+                TS_CFLOW_RUNTIME_HANDLED);
+    check_equal(runtime.type, TOAD_VAL_NUMBER);
+    check(fabs(runtime.data.number - 4.0) <= 1e-9);
 
     check_true(ts_cflow_lower_pipeline_executable(
-        ctx, pipeline, &lowered, &error));
+        ctx, &ctx->env, pipeline, &lowered, &error));
     check_null(error);
     check_true(lowered.executable);
     check_equal(lowered.kernel_binding_count, (size_t)2u);
@@ -156,12 +160,12 @@ spec("Toad CFlow qualification") {
     cflow_graph_destroy(&optimized);
     cflow_graph_destroy(&normalized);
     ts_cflow_lowered_pipeline_destroy(&lowered);
-    toad_value_destroy(&legacy);
+    toad_value_destroy(&runtime);
     toad_free(root);
     toad_script_free(ctx);
   }
 
-  it("reuses one compiled Plan without rebuilding MIR kernel bindings") {
+  it("reuses one compiled Plan without rebuilding AST kernel bindings") {
     toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
     double input[64];
     toad_node_t *root = NULL;
@@ -189,7 +193,7 @@ spec("Toad CFlow qualification") {
     check_not_null(pipeline);
 
     check_true(ts_cflow_lower_pipeline_executable(
-        ctx, pipeline, &lowered, &error));
+        ctx, &ctx->env, pipeline, &lowered, &error));
     check_null(error);
     check_equal(lowered.kernel_binding_count, (size_t)2u);
     check_true(cflow_plan_compile_surface(

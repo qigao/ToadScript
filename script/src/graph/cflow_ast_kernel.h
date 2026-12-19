@@ -27,7 +27,7 @@ typedef struct ts_cflow_ast_kernel_binding {
  * callable. MAP/FILTER use one numeric argument; REDUCE uses the canonical
  * homogeneous (accumulator, value) -> accumulator contract.
  */
-bool ts_cflow_ast_kernel_bind(toad_script_ctx_t *runtime_ctx,
+bool ts_cflow_ast_kernel_bind(toad_env_t *env,
                               const toad_node_t *lambda,
                               ts_cmeta_lambda_role_t role,
                               ts_cflow_ast_kernel_binding_t *out,

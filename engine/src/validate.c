@@ -1,4 +1,4 @@
-#include <toad/engine.h>
+#include "internal.h"
 #include <toad/detail/grammar_gen.h>
 #include <stdbool.h>
 #include <stdarg.h>
@@ -11,6 +11,8 @@ typedef struct validate_ctx_s {
     mem_pool_t scratch;
     int loop_depth;
     int switch_depth;
+    bool check_types;
+    const toad_node_t *generator_statement;
     struct scope_s {
         char **vars;
         size_t count;
@@ -144,6 +146,10 @@ static void validate_param_pattern(validate_ctx_t *ctx, toad_node_t *arg) {
         case TOAD_NODE_VARIABLE:
             validate_bind_param_name(ctx, arg, arg->data.variable.name);
             break;
+        case TOAD_NODE_DESTRUCTURING_ASSIGNMENT:
+            validate_node(ctx, arg->data.destructuring.value);
+            validate_param_pattern(ctx, arg->data.destructuring.targets);
+            break;
         case TOAD_NODE_ASSIGNMENT:
             validate_node(ctx, arg->data.assignment.value);
             validate_bind_param_name(ctx, arg, arg->data.assignment.name);
@@ -155,18 +161,14 @@ static void validate_param_pattern(validate_ctx_t *ctx, toad_node_t *arg) {
                 report_error(ctx, arg, "Rest parameter must be a variable name");
             }
             break;
-        case TOAD_NODE_MEMBER_ACCESS:
-            // Typed method parameter: name: Type
-            if (arg->data.member_access.object &&
-                arg->data.member_access.object->type == TOAD_NODE_VARIABLE) {
-                validate_bind_param_name(ctx, arg,
-                    arg->data.member_access.object->data.variable.name);
-            }
-            break;
         case TOAD_NODE_VECTOR:
             for (size_t i = 0; i < arg->data.vector.count; ++i) {
                 toad_node_t *elem = arg->data.vector.elements[i];
                 if (elem && elem->type == TOAD_NODE_NULL) continue;
+                if (elem && elem->type == TOAD_NODE_SPREAD && i + 1 != arg->data.vector.count) {
+                    report_error(ctx, elem, "Rest element must be last in a parameter pattern");
+                    return;
+                }
                 validate_param_pattern(ctx, elem);
             }
             break;
@@ -186,12 +188,18 @@ static void validate_param_pattern(validate_ctx_t *ctx, toad_node_t *arg) {
             }
             break;
         default:
+            report_error(ctx, arg, "Invalid destructuring parameter target");
             break;
     }
 }
 
 static void validate_destructuring_target(validate_ctx_t *ctx, toad_node_t *target) {
     if (!target || ctx->p_ctx->error) return;
+    if (target->type == TOAD_NODE_ASSIGNMENT) {
+        validate_node(ctx, target->data.assignment.value);
+        scope_add(ctx, target->data.assignment.name);
+        return;
+    }
     if (target->type == TOAD_NODE_VARIABLE) {
         scope_add(ctx, target->data.variable.name);
         return;
@@ -240,16 +248,100 @@ static void validate_destructuring_target(validate_ctx_t *ctx, toad_node_t *targ
                 report_error(ctx, target, "Invalid map destructuring target");
                 return;
             }
-            if (val->type == TOAD_NODE_ASSIGNMENT) {
-                validate_node(ctx, val->data.assignment.value);
-                scope_add(ctx, val->data.assignment.name);
-            } else {
-                validate_destructuring_target(ctx, val);
-            }
+            validate_destructuring_target(ctx, val);
         }
         return;
     }
     report_error(ctx, target, "Invalid destructuring assignment target");
+}
+
+static void check_decl_name(validate_ctx_t *ctx, toad_node_t *node, const char *name,
+                            int lexical) {
+    if (!ctx->scope || !name) return;
+    for (size_t i = 0; i < ctx->scope->count; ++i) {
+        if (ctx->scope->vars[i] && strcmp(ctx->scope->vars[i], name) == 0) {
+            report_error(ctx, node, "Duplicate declaration of '%s'", name);
+            return;
+        }
+    }
+    if (lexical) scope_add(ctx, name);
+}
+
+static void check_decl_pattern(validate_ctx_t *ctx, toad_node_t *node, int lexical) {
+    if (!node || ctx->p_ctx->error) return;
+    switch (node->type) {
+        case TOAD_NODE_ASSIGNMENT:
+            check_decl_name(ctx, node, node->data.assignment.name, lexical);
+            break;
+        case TOAD_NODE_VARIABLE:
+            check_decl_name(ctx, node, node->data.variable.name, lexical);
+            break;
+        case TOAD_NODE_SPREAD:
+            check_decl_pattern(ctx, node->data.spread.child, lexical);
+            break;
+        case TOAD_NODE_VECTOR:
+            for (size_t i = 0; i < node->data.vector.count; ++i)
+                check_decl_pattern(ctx, node->data.vector.elements[i], lexical);
+            break;
+        case TOAD_NODE_MAP_LITERAL:
+            for (size_t i = 0; i < node->data.map_literal.count; ++i)
+                check_decl_pattern(ctx, node->data.map_literal.values[i], lexical);
+            break;
+        default: break;
+    }
+}
+
+/* Only lexical declarations reserve a name. A repeated var is legal,
+ * but cannot collide with a lexical name in the same block. */
+static void validate_declarations(validate_ctx_t *ctx, toad_node_t *block) {
+    for (int lexical = 1; lexical >= 0 && !ctx->p_ctx->error; --lexical) {
+        for (size_t i = 0; i < block->data.block.count; ++i) {
+            toad_node_t *node = block->data.block.statements[i];
+            if (!node) continue;
+            if (node->type == TOAD_NODE_ASSIGNMENT || node->type == TOAD_NODE_CONSTANT_DECL) {
+                int decl = node->data.assignment.declaration;
+                if (decl && (decl != toad_TOKEN_VAR) == lexical)
+                    check_decl_name(ctx, node, node->data.assignment.name, lexical);
+            } else if (node->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT) {
+                int decl = node->data.destructuring.declaration;
+                if (decl && (decl != toad_TOKEN_VAR) == lexical)
+                    check_decl_pattern(ctx, node->data.destructuring.targets, lexical);
+            } else if (lexical && toad_erased_binding(node)) {
+                check_decl_name(ctx, node, node->data.variable.name, 1);
+            } else if (lexical == !block->data.block.is_program &&
+                       (node->type == TOAD_NODE_FUNCTION_DEFINITION ||
+                        node->type == TOAD_NODE_GENERATOR_FUNCTION)) {
+                check_decl_name(ctx, node, node->data.func_def.name, lexical);
+            } else if (!lexical && node->type == TOAD_NODE_CLASS_DEF) {
+                check_decl_name(ctx, node, node->data.class_def.name, 0);
+            }
+        }
+    }
+}
+
+static void validate_statement(validate_ctx_t *ctx, const toad_node_t *parent, toad_node_t *node) {
+    const toad_node_t *previous = ctx->generator_statement;
+    if (previous == parent) ctx->generator_statement = node;
+    validate_node(ctx, node);
+    ctx->generator_statement = previous;
+}
+
+static void validate_callable(validate_ctx_t *ctx, toad_node_t **args, size_t count,
+                              toad_node_t *body) {
+    int saved_loop = ctx->loop_depth;
+    int saved_switch = ctx->switch_depth;
+    const toad_node_t *saved_statement = ctx->generator_statement;
+    ctx->loop_depth = ctx->switch_depth = 0;
+    ctx->generator_statement = NULL;
+    scope_push(ctx);
+    for (size_t i = 0; i < count; ++i) validate_param_pattern(ctx, args[i]);
+    if (body && body->type == TOAD_NODE_BLOCK && body->data.block.is_generator)
+        ctx->generator_statement = body;
+    validate_node(ctx, body);
+    scope_pop(ctx);
+    ctx->generator_statement = saved_statement;
+    ctx->loop_depth = saved_loop;
+    ctx->switch_depth = saved_switch;
 }
 
 static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
@@ -261,6 +353,7 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
         case TOAD_NODE_STRING:
         case TOAD_NODE_NULL:
         case TOAD_NODE_THIS:
+        case TOAD_NODE_TYPE_ALIAS:
         case TOAD_NODE_REST_PARAMETER:
             break;
 
@@ -295,74 +388,56 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             }
             break;
 
+        case TOAD_NODE_GENERATOR_FUNCTION:
         case TOAD_NODE_FUNCTION_EXPRESSION:
-        case TOAD_NODE_FUNCTION_DEFINITION: {
-            int saved_loop = ctx->loop_depth;
-            int saved_switch = ctx->switch_depth;
-            ctx->loop_depth = 0;
-            ctx->switch_depth = 0;
-            scope_push(ctx);
-            for (size_t i = 0; i < node->data.func_def.arg_count; ++i) {
-                validate_param_pattern(ctx, node->data.func_def.arg_params[i]);
-            }
-            validate_node(ctx, node->data.func_def.body);
-            scope_pop(ctx);
-            ctx->loop_depth = saved_loop;
-            ctx->switch_depth = saved_switch;
+        case TOAD_NODE_FUNCTION_DEFINITION:
+            validate_callable(ctx, node->data.func_def.arg_params, node->data.func_def.arg_count,
+                              node->data.func_def.body);
             if (node->data.func_def.name) scope_add(ctx, node->data.func_def.name);
             break;
-        }
-
-        case TOAD_NODE_GENERATOR_FUNCTION: {
-            int saved_loop = ctx->loop_depth;
-            int saved_switch = ctx->switch_depth;
-            ctx->loop_depth = 0;
-            ctx->switch_depth = 0;
-            scope_push(ctx);
-            for (size_t i = 0; i < node->data.generator_def.arg_count; ++i) {
-                validate_param_pattern(ctx, node->data.generator_def.arg_params[i]);
-            }
-            validate_node(ctx, node->data.generator_def.body);
-            scope_pop(ctx);
-            ctx->loop_depth = saved_loop;
-            ctx->switch_depth = saved_switch;
-            if (node->data.generator_def.name) scope_add(ctx, node->data.generator_def.name);
-            break;
-        }
 
         case TOAD_NODE_BLOCK:
-            for (size_t i = 0; i < node->data.block.count; ++i) {
-                validate_node(ctx, node->data.block.statements[i]);
+            if (node->data.block.has_lexical_declarations || node->data.block.has_named_functions) {
+                scope_push(ctx);
+                validate_declarations(ctx, node);
             }
+            for (size_t i = 0; i < node->data.block.count; ++i)
+                validate_statement(ctx, node, node->data.block.statements[i]);
+            if (node->data.block.has_lexical_declarations || node->data.block.has_named_functions) scope_pop(ctx);
             break;
 
         case TOAD_NODE_IF:
             validate_node(ctx, node->data.if_stmt.condition);
-            validate_node(ctx, node->data.if_stmt.if_branch);
-            validate_node(ctx, node->data.if_stmt.else_branch);
+            validate_statement(ctx, node, node->data.if_stmt.if_branch);
+            validate_statement(ctx, node, node->data.if_stmt.else_branch);
             break;
 
         case TOAD_NODE_WHILE:
             validate_node(ctx, node->data.while_loop.condition);
             ctx->loop_depth++;
-            validate_node(ctx, node->data.while_loop.body);
+            validate_statement(ctx, node, node->data.while_loop.body);
             ctx->loop_depth--;
             break;
 
         case TOAD_NODE_DO_WHILE:
             ctx->loop_depth++;
-            validate_node(ctx, node->data.do_while.body);
+            validate_statement(ctx, node, node->data.do_while.body);
             ctx->loop_depth--;
             validate_node(ctx, node->data.do_while.condition);
             break;
 
         case TOAD_NODE_FOR:
             scope_push(ctx);
-            validate_node(ctx, node->data.for_loop.init);
+            if (node->data.for_loop.init && node->data.for_loop.init->type == TOAD_NODE_BLOCK) {
+                validate_declarations(ctx, node->data.for_loop.init);
+                validate_statement(ctx, node, node->data.for_loop.init);
+            } else validate_node(ctx, node->data.for_loop.init);
             validate_node(ctx, node->data.for_loop.condition);
-            validate_node(ctx, node->data.for_loop.post);
+            if (node->data.for_loop.post && node->data.for_loop.post->type == TOAD_NODE_BLOCK)
+                validate_statement(ctx, node, node->data.for_loop.post);
+            else validate_node(ctx, node->data.for_loop.post);
             ctx->loop_depth++;
-            validate_node(ctx, node->data.for_loop.body);
+            validate_statement(ctx, node, node->data.for_loop.body);
             ctx->loop_depth--;
             scope_pop(ctx);
             break;
@@ -372,7 +447,7 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             validate_node(ctx, node->data.for_in.collection);
             scope_add(ctx, node->data.for_in.var_name);
             ctx->loop_depth++;
-            validate_node(ctx, node->data.for_in.body);
+            validate_statement(ctx, node, node->data.for_in.body);
             ctx->loop_depth--;
             scope_pop(ctx);
             break;
@@ -382,13 +457,22 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             ctx->switch_depth++;
             for (size_t i = 0; i < node->data.switch_stmt.case_count; ++i) {
                 validate_node(ctx, node->data.switch_stmt.cases[i * 2]);
-                validate_node(ctx, node->data.switch_stmt.cases[i * 2 + 1]);
+                validate_statement(ctx, node, node->data.switch_stmt.cases[i * 2 + 1]);
             }
-            validate_node(ctx, node->data.switch_stmt.default_case);
+            validate_statement(ctx, node, node->data.switch_stmt.default_case);
             ctx->switch_depth--;
             break;
 
         case TOAD_NODE_FLOW:
+            if ((node->data.flow.type == toad_TOKEN_BREAK ||
+                 node->data.flow.type == toad_TOKEN_CONTINUE) && node->data.flow.value) {
+                const toad_node_t *jump = node->data.flow.value;
+                if (jump->type != TOAD_NODE_INTEGER || jump->data.integer < 0 ||
+                    jump->data.integer >= (int64_t)ctx->loop_depth + ctx->switch_depth) {
+                    report_error(ctx, node, "Jump target outside the current function");
+                    break;
+                }
+            }
             if (node->data.flow.type == toad_TOKEN_BREAK) {
                 if (ctx->loop_depth == 0 && ctx->switch_depth == 0) {
                     report_error(ctx, node, "'break' statement outside of loop or switch");
@@ -403,11 +487,12 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             break;
 
         case TOAD_NODE_TRY_CATCH:
-            validate_node(ctx, node->data.try_catch.try_body);
+            validate_statement(ctx, node, node->data.try_catch.try_body);
             scope_push(ctx);
             if (node->data.try_catch.catch_var) scope_add(ctx, node->data.try_catch.catch_var);
-            validate_node(ctx, node->data.try_catch.catch_body);
+            validate_statement(ctx, node, node->data.try_catch.catch_body);
             scope_pop(ctx);
+            validate_statement(ctx, node, node->data.try_catch.finally_body);
             break;
 
         case TOAD_NODE_THROW:
@@ -415,10 +500,18 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             break;
 
         case TOAD_NODE_YIELD:
+            if (!ctx->generator_statement)
+                report_error(ctx, node, "'yield' outside a generator function");
+            else if (!eval_generator_supports_yield(ctx->generator_statement, node))
+                report_error(ctx, node, "Unsupported position for 'yield' in a generator");
             validate_node(ctx, node->data.yield_expr.value);
             break;
 
+        case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL:
+            if (!ctx->check_types && ctx->env)
+                ctx->check_types = toad_calls_retained_generic(ctx->env, node);
+            validate_node(ctx, node->data.function.callee);
             for (size_t i = 0; i < node->data.function.arg_count; ++i) {
                 validate_node(ctx, node->data.function.args[i]);
             }
@@ -458,6 +551,8 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             break;
 
         case TOAD_NODE_MEMBER_CALL:
+            if (!ctx->check_types && ctx->env)
+                ctx->check_types = toad_calls_retained_generic(ctx->env, node);
             if (node->data.member_call.object && node->data.member_call.object->type == TOAD_NODE_VARIABLE) {
                 const char *obj_name = node->data.member_call.object->data.variable.name;
                 if (!is_module_prefix(ctx, obj_name)) {
@@ -480,7 +575,9 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             validate_node(ctx, node->data.member_set.value);
             break;
 
+        case TOAD_NODE_INDEX_SET:
         case TOAD_NODE_INDEX:
+            validate_node(ctx, node->data.index_access.value);
             validate_node(ctx, node->data.index_access.array);
             validate_node(ctx, node->data.index_access.index);
             break;
@@ -489,6 +586,14 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             validate_node(ctx, node->data.slice.array);
             validate_node(ctx, node->data.slice.start);
             validate_node(ctx, node->data.slice.end);
+            break;
+
+        case TOAD_NODE_TYPE_ASSERTION:
+            if (!node->data.type_assertion.expression ||
+                (unsigned)node->data.type_assertion.kind > TOAD_ASSERT_NON_NULL ||
+                (node->data.type_assertion.kind < TOAD_ASSERT_CONST && !node->annotation))
+                report_error(ctx, node, "Invalid type assertion");
+            else validate_node(ctx, node->data.type_assertion.expression);
             break;
 
         case TOAD_NODE_SPREAD:
@@ -508,12 +613,18 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             break;
 
         case TOAD_NODE_MAP_LITERAL:
+            if (node->data.map_literal.has_binding_default) {
+                report_error(ctx, node, "A shorthand default requires a destructuring pattern");
+                return;
+            }
             for (size_t i = 0; i < node->data.map_literal.count; ++i) {
                 validate_node(ctx, node->data.map_literal.values[i]);
             }
             break;
 
         case TOAD_NODE_CLASS_DEF:
+            if (!ctx->check_types && ctx->env)
+                ctx->check_types = toad_calls_retained_generic(ctx->env, node);
             if (node->data.class_def.name) scope_add(ctx, node->data.class_def.name);
             validate_node(ctx, node->data.class_def.constructor);
             for (size_t i = 0; i < node->data.class_def.method_count; ++i) {
@@ -524,27 +635,18 @@ static void validate_node(validate_ctx_t *ctx, toad_node_t *node) {
             }
             break;
 
-        case TOAD_NODE_METHOD: {
-            int saved_loop = ctx->loop_depth;
-            int saved_switch = ctx->switch_depth;
-            ctx->loop_depth = 0;
-            ctx->switch_depth = 0;
-            scope_push(ctx);
-            for (size_t i = 0; i < node->data.method.arg_count; ++i) {
-                validate_param_pattern(ctx, node->data.method.arg_params[i]);
-            }
-            validate_node(ctx, node->data.method.body);
-            scope_pop(ctx);
-            ctx->loop_depth = saved_loop;
-            ctx->switch_depth = saved_switch;
+        case TOAD_NODE_METHOD:
+            validate_callable(ctx, node->data.method.arg_params, node->data.method.arg_count,
+                              node->data.method.body);
             break;
-        }
 
         case TOAD_NODE_FIELD_DECL:
             validate_node(ctx, node->data.field_decl.initializer);
             break;
 
         case TOAD_NODE_NEW:
+            if (!ctx->check_types && ctx->env)
+                ctx->check_types = toad_calls_retained_generic(ctx->env, node);
             for (size_t i = 0; i < node->data.new_expr.arg_count; ++i) {
                 validate_node(ctx, node->data.new_expr.args[i]);
             }
@@ -573,6 +675,8 @@ int toad_validate(toad_node_t *root, toad_env_t *env, char *error_msg, size_t ms
     memset(&ctx, 0, sizeof(ctx));
     ctx.p_ctx = &p_ctx;
     ctx.env = env;
+    ctx.check_types = root->type == TOAD_NODE_BLOCK &&
+                      (root->data.block.check_types || root->data.block.types_checked);
     ctx.scope = NULL;
     if (mem_init(&ctx.scratch, 4096) != 0) {
         if (error_msg && msg_len > 0) {
@@ -594,6 +698,13 @@ int toad_validate(toad_node_t *root, toad_env_t *env, char *error_msg, size_t ms
         }
         mem_destroy(&ctx.scratch);
         return 1;
+    }
+    if (root->type == TOAD_NODE_BLOCK && ctx.check_types && !root->data.block.types_checked) {
+        if (toad_check_types(root, env, &ctx.scratch, error_msg, msg_len) != 0) {
+            mem_destroy(&ctx.scratch);
+            return -1;
+        }
+        root->data.block.types_checked = 1;
     }
     mem_destroy(&ctx.scratch);
     return 0;

@@ -20,6 +20,7 @@ typedef struct {
     int line;
     int column;
     int last_token;
+    int last_token_line;
     char error[256];
 } toad_lexer_t;
 

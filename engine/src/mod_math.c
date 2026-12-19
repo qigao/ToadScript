@@ -2155,19 +2155,6 @@ static toad_value_t fn_round(size_t argc, toad_value_t *args, toad_env_t *env,
   return toad_val_num(0);
 }
 
-static toad_value_t fn_len(size_t argc, toad_value_t *args, toad_env_t *env,
-                             mem_pool_t *arena) {
-  (void)env;
-  (void)arena;
-  if (argc == 1) {
-    if (args[0].type == TOAD_VAL_STRING)
-      return toad_val_num((double)args[0].data.string.len);
-    if (args[0].type == TOAD_VAL_VECTOR)
-      return toad_val_num((double)args[0].data.vector.size);
-  }
-  return toad_val_num(0);
-}
-
 static toad_value_t fn_min(size_t argc, toad_value_t *args, toad_env_t *env,
                              mem_pool_t *arena) {
   (void)env;
@@ -3580,7 +3567,7 @@ static const toad_func_entry_t math_entries[] = {
     {"inverse_lerp", fn_inverse_lerp},
     {"kurtosis", fn_kurtosis},
     {"lerp", fn_lerp},
-    {"len", fn_len},
+    {"len", toad_collection_size},
     {"log", fn_log},
     {"log10", fn_log10},
     {"log1p", fn_log1p},
@@ -3677,7 +3664,7 @@ static const toad_func_entry_t math_entries[] = {
     {"sin", fn_sin},
     {"sigmoid", fn_sigmoid},
     {"sinh", fn_sinh},
-    {"size", fn_len},
+    {"size", toad_collection_size},
     {"saturate", fn_saturate},
     {"skewness", fn_skewness},
     {"softplus", fn_softplus},
@@ -3722,7 +3709,7 @@ static const toad_func_entry_t math_entries[] = {
     {"vec.cumsum", fn_vec_cumsum},
     {"vec.diff", fn_vec_diff},
     {"vec.find", fn_vector_find_value},
-    {"vec.len", fn_len},
+    {"vec.len", toad_collection_size},
     {"vec.max", fn_max},
     {"vec.min", fn_min},
     {"vec.range", fn_vec_range},

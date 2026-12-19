@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <math.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -499,30 +500,6 @@ static double toad_numeric_value(toad_value_t value) {
     return 0.0;
 }
 
-static int toad_value_truthy(toad_value_t value) {
-    if (value.type == TOAD_VAL_NUMBER) return fabs(value.data.number) > 1e-9;
-    if (value.type == TOAD_VAL_INTEGER) return value.data.integer != 0;
-    if (value.type == TOAD_VAL_BOOL) return value.data.boolean != 0;
-    if (value.type == TOAD_VAL_STRING) return value.data.string.len > 0;
-    if (value.type == TOAD_VAL_BYTES) return value.data.bytes.len > 0;
-    if (value.type == TOAD_VAL_UUID) return 1;
-    if (value.type == TOAD_VAL_DATETIME || value.type == TOAD_VAL_DATE ||
-        value.type == TOAD_VAL_TIME || value.type == TOAD_VAL_DURATION ||
-        value.type == TOAD_VAL_DECIMAL || value.type == TOAD_VAL_BIGINT ||
-        value.type == TOAD_VAL_MONEY || value.type == TOAD_VAL_ENUM ||
-        value.type == TOAD_VAL_FLAGS || value.type == TOAD_VAL_OFFSET_DATETIME)
-        return 1;
-    if (value.type == TOAD_VAL_VECTOR) return value.data.vector.size > 0;
-    if (value.type == TOAD_VAL_LIST || value.type == TOAD_VAL_SET)
-        return value.data.list.count > 0;
-    if (value.type == TOAD_VAL_TYPED_ARRAY) return value.data.typed_array.count > 0;
-    if (toad_value_is_object_like(&value)) return toad_map_count(&value) > 0;
-    if (value.type == TOAD_VAL_FUNCTION || value.type == TOAD_VAL_CLASS ||
-        value.type == TOAD_VAL_INSTANCE || value.type == TOAD_VAL_BOUND_METHOD)
-        return 1;
-    return 0;
-}
-
 static toad_value_t toad_call_callable(toad_value_t callable, size_t argc, toad_value_t *args,
                                            toad_env_t *env, mem_pool_t *arena) {
     static const char *temp_name = "__ts_pipeline_fn";
@@ -561,21 +538,6 @@ static toad_value_t stream_make_text(toad_value_t text) {
     return stream;
 }
 
-static int stream_is_value(toad_value_t stream) {
-    toad_value_t kind;
-    const char *marker = "Toad.Stream.v1";
-    size_t marker_len = strlen(marker);
-
-    if (stream.type != TOAD_VAL_MAP || !toad_map_has(&stream, "__ts_stream_kind") ||
-        !toad_map_has(&stream, "source")) {
-        return 0;
-    }
-    kind = toad_map_get(&stream, "__ts_stream_kind");
-    return kind.type == TOAD_VAL_STRING &&
-           kind.data.string.len == marker_len &&
-           memcmp(kind.data.string.data, marker, marker_len) == 0;
-}
-
 static toad_value_t stream_map_entries(toad_value_t source) {
     toad_value_t values = toad_val_list_empty();
     toad_map_iter_t it;
@@ -599,414 +561,39 @@ static toad_value_t stream_of_value(toad_value_t value) {
     return stream_make(stream_source_from_value(value));
 }
 
-static toad_value_t stream_lines_from_string(toad_value_t text, mem_pool_t *arena) {
-    toad_value_t lines = toad_val_list_empty();
-    size_t start = 0;
-
-    if (text.type != TOAD_VAL_STRING || !arena) return lines;
-    for (size_t i = 0; i <= text.data.string.len; ++i) {
-        if (i == text.data.string.len || text.data.string.data[i] == '\n') {
-            size_t end = i;
-            if (end > start && text.data.string.data[end - 1] == '\r') end--;
-            char *buf = (char *)mem_alloc(arena, end - start + 1);
-            if (!buf) return lines;
-            memcpy(buf, text.data.string.data + start, end - start);
-            buf[end - start] = '\0';
-            toad_list_push(&lines, toad_val_str(vstr_from_buf(buf, end - start)));
-            start = i + 1;
-        }
-    }
-    return lines;
-}
-
-static int stream_list_append_string(toad_value_t *list, mem_pool_t *arena,
-                                     const char *data, size_t len) {
-    char *buf;
-
-    if (!list || !arena || !data) return 0;
-    buf = (char *)mem_alloc(arena, len + 1);
-    if (!buf) return 0;
-    memcpy(buf, data, len);
-    buf[len] = '\0';
-    toad_list_push(list, toad_val_str(vstr_from_buf(buf, len)));
-    return 1;
-}
-
-static toad_value_t stream_split_string(toad_value_t text, toad_value_t sep,
-                                          mem_pool_t *arena) {
-    toad_value_t parts = toad_val_list_empty();
-    vstr s;
-    vstr delimiter;
-    size_t cursor = 0;
-
-    if (text.type != TOAD_VAL_STRING || sep.type != TOAD_VAL_STRING || !arena)
-        return parts;
-    s = text.data.string;
-    delimiter = sep.data.string;
-
-    if (delimiter.len == 0) {
-        for (size_t i = 0; i < s.len; ++i) {
-            if (!stream_list_append_string(&parts, arena, s.data + i, 1)) return toad_val_list_empty();
-        }
-        return parts;
-    }
-
-    while (cursor <= s.len) {
-        size_t found = VSTR_NPOS;
-        for (size_t i = cursor; i + delimiter.len <= s.len; ++i) {
-            if (memcmp(s.data + i, delimiter.data, delimiter.len) == 0) {
-                found = i;
-                break;
-            }
-        }
-        if (found == VSTR_NPOS) {
-            if (!stream_list_append_string(&parts, arena, s.data + cursor, s.len - cursor))
-                return toad_val_list_empty();
-            break;
-        }
-        if (!stream_list_append_string(&parts, arena, s.data + cursor, found - cursor))
-            return toad_val_list_empty();
-        cursor = found + delimiter.len;
-    }
-    return parts;
-}
-
-static int stream_text_value(toad_value_t stream, toad_value_t *out) {
-    toad_value_t text;
-
-    if (!out || !stream_is_value(stream)) return 0;
-    if (toad_map_has(&stream, "text_text")) {
-        text = toad_map_get(&stream, "text_text");
-        if (text.type == TOAD_VAL_STRING) {
-            *out = text;
-            return 1;
-        }
-    }
-    if (toad_map_has(&stream, "source")) {
-        text = toad_map_get(&stream, "source");
-        if (text.type == TOAD_VAL_STRING) {
-            *out = text;
-            return 1;
-        }
-    }
-    return 0;
-}
-
-static int stream_value_equals_cstr(toad_value_t value, const char *text) {
-    size_t len = text ? strlen(text) : 0;
-    return value.type == TOAD_VAL_STRING &&
-           value.data.string.len == len &&
-           value.data.string.data &&
-           memcmp(value.data.string.data, text, len) == 0;
-}
-
-static int stream_source_kind_value(toad_value_t stream, toad_value_t *out) {
-    toad_value_t kind;
-
-    if (!out || !stream_is_value(stream) || !toad_map_has(&stream, "source_kind"))
-        return 0;
-    kind = toad_map_get(&stream, "source_kind");
-    if (kind.type != TOAD_VAL_STRING || !kind.data.string.data) return 0;
-    *out = kind;
-    return 1;
-}
-
-static int stream_dispatch_provider_member(toad_value_t stream, const char *method,
-                                           size_t argc, toad_value_t *args,
-                                           toad_env_t *env, mem_pool_t *arena,
-                                           toad_value_t *out) {
-    toad_value_t kind;
+toad_value_t toad_stream_member_call(toad_value_t stream, const char *method,
+                                     size_t argc, toad_value_t *args,
+                                     toad_env_t *env) {
+    const toad_value_t kind = toad_map_get(&stream, "source_kind");
     char fn_name[160];
-    toad_value_t stack_args[8];
-    toad_value_t *call_args = stack_args;
-    size_t total_argc;
 
-    if (!method || !env || !out || !stream_source_kind_value(stream, &kind)) return 0;
-    if (kind.data.string.len + strlen(method) + strlen("stream..") >= sizeof(fn_name))
-        return 0;
-    snprintf(fn_name, sizeof(fn_name), "stream.%.*s.%s",
-             (int)kind.data.string.len, kind.data.string.data, method);
-    if (!toad_env_has_func(env, fn_name) && !toad_find_builtin(fn_name, env)) return 0;
-
-    total_argc = argc + 1;
-    if (total_argc > sizeof(stack_args) / sizeof(stack_args[0])) {
-        call_args = (toad_value_t *)malloc(total_argc * sizeof(toad_value_t));
-        if (!call_args) return 0;
-    }
-    call_args[0] = stream;
-    for (size_t i = 0; i < argc; ++i) call_args[i + 1] = args[i];
-
-    *out = toad_call_internal(fn_name, total_argc, call_args, env);
-    if (call_args != stack_args) free(call_args);
-    return 1;
-}
-
-static toad_value_t stream_collect_value(toad_value_t stream) {
-    if (toad_value_is_object_like(&stream) && toad_map_has(&stream, "source"))
-        return toad_map_get(&stream, "source");
-    return toad_val_list_empty();
-}
-
-static size_t stream_count_source(toad_value_t source) {
-    if (source.type == TOAD_VAL_LIST) return source.data.list.count;
-    if (source.type == TOAD_VAL_VECTOR) return source.data.vector.size;
-    if (toad_value_is_object_like(&source)) return toad_map_count(&source);
-    return 0;
-}
-
-/*
- * Legacy barrier-only execution.
- *
- * CFlow-admitted stream pipelines are intercepted by the Toad MIR
- * runtime before toad_stream_member_call is reached. These helpers remain
- * only for pre-admission barriers (capturing/effectful callables, dynamic
- * seeds, heterogeneous values, and other unsupported shapes).
- */
-static size_t stream_legacy_sequence_count(toad_value_t source) {
-    if (source.type == TOAD_VAL_VECTOR) return source.data.vector.size;
-    if (source.type == TOAD_VAL_LIST) return source.data.list.count;
-    return 0;
-}
-
-static int stream_legacy_sequence_item(toad_value_t source, size_t index,
-                                       toad_value_t *out) {
-    if (!out) return 0;
-    if (source.type == TOAD_VAL_VECTOR) {
-        if (index >= source.data.vector.size) return 0;
-        *out = toad_val_num(source.data.vector.data[index]);
-        return 1;
-    }
-    if (source.type == TOAD_VAL_LIST) {
-        if (index >= source.data.list.count) return 0;
-        *out = source.data.list.items[index];
-        return 1;
-    }
-    return 0;
-}
-
-static toad_value_t stream_legacy_filter_value(toad_value_t stream, toad_value_t predicate,
-                                                  toad_env_t *env, mem_pool_t *arena) {
-    toad_value_t source = stream_collect_value(stream);
-    const size_t count = stream_legacy_sequence_count(source);
-    const int vector_source = source.type == TOAD_VAL_VECTOR;
-    const int list_source = source.type == TOAD_VAL_LIST;
-    double *vector_out = NULL;
-    toad_value_t list_out = toad_val_list_empty();
-    size_t kept = 0;
-
-    if (!vector_source && !list_source) {
-        toad_value_t result = stream_make(list_out);
-        toad_value_destroy(&list_out);
-        toad_value_destroy(&stream);
-        return result;
-    }
-
-    if (vector_source && count > 0u) {
-        vector_out = MEM_ALLOC_ARRAY(arena, double, count);
-        if (!vector_out) {
-            toad_value_destroy(&list_out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-    }
-
-    for (size_t i = 0; i < count; ++i) {
-        toad_value_t item;
-        toad_value_t pred;
-        if (!stream_legacy_sequence_item(source, i, &item)) {
-            toad_value_destroy(&list_out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-        pred = toad_call_callable(predicate, 1, &item, env, arena);
-        if (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) {
-            toad_value_destroy(&pred);
-            toad_value_destroy(&list_out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-        if (toad_value_truthy(pred)) {
-            if (vector_source) {
-                vector_out[kept++] = source.data.vector.data[i];
-            } else if (toad_list_push(&list_out, item) != 0) {
-                toad_value_destroy(&pred);
-                toad_value_destroy(&list_out);
-                toad_value_destroy(&stream);
-                return toad_val_num(0);
+    if (kind.type == TOAD_VAL_STRING && kind.data.string.data &&
+        kind.data.string.len < sizeof(fn_name)) {
+        const int len = snprintf(fn_name, sizeof(fn_name), "stream.%.*s.%s",
+                                 (int)kind.data.string.len, kind.data.string.data,
+                                 method);
+        if (len > 0 && (size_t)len < sizeof(fn_name) &&
+            (toad_env_has_func(env, fn_name) || toad_find_builtin(fn_name, env))) {
+            toad_value_t stack_args[8];
+            toad_value_t *call_args = stack_args;
+            if (argc >= SIZE_MAX / sizeof(*call_args))
+                return throw_error(env, NULL, "Too many arguments to stream method '%s'", method);
+            const size_t total_argc = argc + 1;
+            if (total_argc > sizeof(stack_args) / sizeof(stack_args[0])) {
+                call_args = (toad_value_t *)malloc(total_argc * sizeof(*call_args));
+                if (!call_args)
+                    return throw_error(env, NULL, "Cannot allocate arguments for stream method '%s'", method);
             }
-        }
-        toad_value_destroy(&pred);
-    }
+            call_args[0] = stream;
+            for (size_t i = 0; i < argc; ++i) call_args[i + 1] = args[i];
 
-    if (vector_source) {
-        toad_value_t result = stream_make(toad_val_vec(vector_out, kept));
-        toad_value_destroy(&list_out);
-        toad_value_destroy(&stream);
-        return result;
-    }
-
-    {
-        toad_value_t result = stream_make(list_out);
-        toad_value_destroy(&list_out);
-        toad_value_destroy(&stream);
-        return result;
-    }
-}
-
-static toad_value_t stream_legacy_map_value(toad_value_t stream, toad_value_t mapper,
-                                               toad_env_t *env, mem_pool_t *arena) {
-    toad_value_t source = stream_collect_value(stream);
-    toad_value_t out = toad_val_list_empty();
-    const size_t count = stream_legacy_sequence_count(source);
-
-    for (size_t i = 0; i < count; ++i) {
-        toad_value_t item;
-        toad_value_t mapped;
-        if (!stream_legacy_sequence_item(source, i, &item)) {
-            toad_value_destroy(&out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-        mapped = toad_call_callable(mapper, 1, &item, env, arena);
-        if (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) {
-            toad_value_destroy(&mapped);
-            toad_value_destroy(&out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-        if (toad_list_push(&out, mapped) != 0) {
-            toad_value_destroy(&mapped);
-            toad_value_destroy(&out);
-            toad_value_destroy(&stream);
-            return toad_val_num(0);
-        }
-        toad_value_destroy(&mapped);
-    }
-
-    {
-        toad_value_t result = stream_make(out);
-        toad_value_destroy(&out);
-        toad_value_destroy(&stream);
-        return result;
-    }
-}
-
-static toad_value_t stream_legacy_reduce_value(toad_value_t stream, toad_value_t init,
-                                                  toad_value_t reducer, toad_env_t *env,
-                                                  mem_pool_t *arena) {
-    toad_value_t source = stream_collect_value(stream);
-    toad_value_t acc = init;
-    toad_value_t call_args[2];
-    const size_t count = stream_legacy_sequence_count(source);
-
-    for (size_t i = 0; i < count; ++i) {
-        toad_value_t item;
-        if (!stream_legacy_sequence_item(source, i, &item))
-            return toad_val_num(0);
-        call_args[0] = acc;
-        call_args[1] = item;
-        acc = toad_call_callable(reducer, 2, call_args, env, arena);
-        if (env && (env->aborted || env->flow != toad_FLOW_NORMAL))
-            return toad_val_num(0);
-    }
-    return acc;
-}
-
-static toad_value_t stream_to_list_value(toad_value_t stream) {
-    toad_value_t source = stream_collect_value(stream);
-    toad_value_t out = toad_val_list_empty();
-
-    if (source.type == TOAD_VAL_LIST) return source;
-    if (source.type == TOAD_VAL_VECTOR) {
-        for (size_t i = 0; i < source.data.vector.size; ++i)
-            toad_list_push(&out, toad_val_num(source.data.vector.data[i]));
-    }
-    return out;
-}
-
-static toad_value_t stream_to_vector_value(toad_value_t stream, mem_pool_t *arena) {
-    toad_value_t source = stream_collect_value(stream);
-
-    if (source.type == TOAD_VAL_VECTOR) return source;
-    if (source.type == TOAD_VAL_LIST) {
-        size_t n = source.data.list.count;
-        double *out = MEM_ALLOC_ARRAY(arena, double, n);
-        if (!out && n > 0) return toad_val_vec(NULL, 0);
-        for (size_t i = 0; i < n; ++i)
-            out[i] = toad_numeric_value(source.data.list.items[i]);
-        return toad_val_vec(out, n);
-    }
-    return toad_val_vec(NULL, 0);
-}
-
-toad_value_t toad_stream_member_call(toad_value_t stream, const char *method, size_t argc,
-                                         toad_value_t *args, toad_env_t *env,
-                                         mem_pool_t *arena) {
-    toad_value_t source;
-    toad_value_t text;
-    toad_value_t kind;
-    toad_value_t provider_result;
-    if (!method || !stream_is_value(stream))
-        return toad_val_num(0);
-
-    if (stream_dispatch_provider_member(stream, method, argc, args, env, arena,
-                                        &provider_result))
-        return provider_result;
-    int has_source_kind = stream_source_kind_value(stream, &kind);
-
-    if (strcmp(method, "lines") == 0 && argc == 0) {
-        if (has_source_kind && !stream_value_equals_cstr(kind, "text"))
-            return stream_make(toad_val_list_empty());
-        if (!stream_text_value(stream, &text)) return stream_make(toad_val_list_empty());
-        return stream_make(stream_lines_from_string(text, arena));
-    }
-    if (strcmp(method, "split") == 0 && argc == 1) {
-        if (has_source_kind && !stream_value_equals_cstr(kind, "text"))
-            return stream_make(toad_val_list_empty());
-        if (!stream_text_value(stream, &text)) return stream_make(toad_val_list_empty());
-        return stream_make(stream_split_string(text, args[0], arena));
-    }
-    if (strcmp(method, "filter") == 0 && argc == 1)
-        return stream_legacy_filter_value(stream, args[0], env, arena);
-    if ((strcmp(method, "filterExpr") == 0 || strcmp(method, "where") == 0) && argc == 1)
-        return stream_make(toad_val_list_empty());
-    if (strcmp(method, "map") == 0 && argc == 1)
-        return stream_legacy_map_value(stream, args[0], env, arena);
-    if (strcmp(method, "reduce") == 0 && argc == 2)
-        return stream_legacy_reduce_value(stream, args[0], args[1], env, arena);
-    if (strcmp(method, "collect") == 0)
-        return stream_collect_value(stream);
-    if (strcmp(method, "toList") == 0)
-        return stream_to_list_value(stream);
-    if (strcmp(method, "toVector") == 0)
-        return stream_to_vector_value(stream, arena);
-    if (strcmp(method, "count") == 0) {
-        double count;
-        source = stream_collect_value(stream);
-        count = (double)stream_count_source(source);
-        toad_value_destroy(&stream);
-        return toad_val_num(count);
-    }
-    if (strcmp(method, "forEach") == 0 && argc == 1) {
-        source = stream_collect_value(stream);
-        if (source.type == TOAD_VAL_VECTOR) {
-            for (size_t i = 0; i < source.data.vector.size; ++i) {
-                toad_value_t item = toad_val_num(source.data.vector.data[i]);
-                (void)toad_call_callable(args[0], 1, &item, env, arena);
-                if (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) return toad_val_num(0);
-            }
-            return toad_val_num((double)source.data.vector.size);
-        }
-        if (source.type == TOAD_VAL_LIST) {
-            for (size_t i = 0; i < source.data.list.count; ++i) {
-                (void)toad_call_callable(args[0], 1, &source.data.list.items[i], env, arena);
-                if (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) return toad_val_num(0);
-            }
-            return toad_val_num((double)source.data.list.count);
+            toad_value_t result = toad_call_internal(fn_name, total_argc, call_args, env);
+            if (call_args != stack_args) free(call_args);
+            return result;
         }
     }
 
-    return toad_val_num(0);
+    return throw_error(env, NULL, "Unsupported stream method '%s' for this pipeline", method);
 }
 
 /* =========================================================================
@@ -1045,6 +632,7 @@ static toad_value_t fn_typeof(size_t argc, toad_value_t *args,
             case TOAD_VAL_NULL:   name = "null";   len = 4; break;
             case TOAD_VAL_LIST:   name = "list";   len = 4; break;
             case TOAD_VAL_FUNCTION: name = "function"; len = 8; break;
+            case TOAD_VAL_COROUTINE: name = "generator"; len = 9; break;
             case TOAD_VAL_CLASS:  name = "class";  len = 5; break;
             case TOAD_VAL_INSTANCE: name = "instance"; len = 8; break;
             case TOAD_VAL_BOUND_METHOD: name = "function"; len = 8; break;
@@ -1551,7 +1139,7 @@ static toad_value_t fn_is_instance(size_t argc, toad_value_t *args,
 static toad_value_t fn_await(size_t argc, toad_value_t *args,
                                 toad_env_t *env, mem_pool_t *arena) {
     (void)env; (void)arena;
-    return argc == 1 ? args[0] : toad_val_num(0);
+    return argc == 1 ? toad_value_borrow(args[0]) : toad_val_num(0);
 }
 
 /* =========================================================================
@@ -1633,14 +1221,20 @@ static toad_value_t fn_print(size_t argc, toad_value_t *args,
 static toad_value_t fn_assert(size_t argc, toad_value_t *args,
                                  toad_env_t *env, mem_pool_t *arena) {
     (void)arena;
-    if (argc < 1) return toad_val_num(0);
-    if (!toad_value_truthy(args[0])) {
-        if (argc >= 2 && args[1].type == TOAD_VAL_STRING) {
-            fprintf(stderr, "Assertion failed: %.*s\n", (int)args[1].data.string.len, args[1].data.string.data);
-        } else {
-            fprintf(stderr, "Assertion failed\n");
+    if (!argc || argc > 2 || (argc == 2 && args[1].type != TOAD_VAL_STRING))
+        return throw_error(env, NULL, "assert expects a condition and optional string message");
+    if (!eval_value_truthy(args[0])) {
+        if (env) {
+            env->aborted = 1;
+            if (argc == 2 && args[1].data.string.len) {
+                vstr text = args[1].data.string;
+                size_t length = text.len < sizeof(env->error_msg) ? text.len : sizeof(env->error_msg);
+                snprintf(env->error_msg, sizeof(env->error_msg), "Assertion failed: %.*s",
+                         (int)length, text.data);
+            } else {
+                snprintf(env->error_msg, sizeof(env->error_msg), "Assertion failed");
+            }
         }
-        if (env) env->aborted = 1;
         return toad_val_num(0);
     }
     return toad_val_num(1);
@@ -1652,12 +1246,93 @@ static toad_value_t fn_assert(size_t argc, toad_value_t *args,
 
 static toad_value_t fn_list(size_t argc, toad_value_t *args,
                                toad_env_t *env, mem_pool_t *arena) {
-    (void)env; (void)arena;
+    (void)arena;
     toad_value_t result = toad_val_list_empty();
     for (size_t i = 0; i < argc; ++i) {
-        toad_list_push(&result, args[i]);
+        if (toad_list_push(&result, args[i]) != 0) {
+            toad_value_destroy(&result);
+            return throw_error(env, NULL, "Cannot allocate list");
+        }
     }
     return result;
+}
+
+static toad_value_t sort_values(size_t argc, toad_value_t *args, toad_env_t *env,
+                                const toad_node_t *site) {
+    if (!argc || argc > 2 || (args[0].type != TOAD_VAL_LIST && args[0].type != TOAD_VAL_VECTOR &&
+                              args[0].type != TOAD_VAL_TYPED_ARRAY))
+        return throw_error(env, NULL, "sort expects an array and optional comparator");
+    mc_ctx_t call = {.obj = toad_value_borrow(args[0]), .method = "sort", .args = args + 1,
+                     .argc = argc - 1, .env = env, .site = site};
+    return eval_sequence_method(&call, TOAD_SEQ_SORT);
+}
+
+static toad_value_t fn_sort(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    return sort_values(argc, args, env, NULL);
+}
+
+static toad_value_t fn_array_is_array(size_t argc, toad_value_t *args,
+                                      toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 1) return throw_error(env, NULL, "Array.isArray expects one value");
+    return toad_val_bool(args[0].type == TOAD_VAL_VECTOR || args[0].type == TOAD_VAL_LIST);
+}
+
+static toad_value_t array_from(size_t argc, toad_value_t *args, toad_env_t *env,
+                               const toad_node_t *site) {
+    if (!argc || argc > 2) return throw_error(env, site, "Array.from expects an iterable and optional mapper");
+    return toad_collect_iterable(args[0], argc == 2 ? &args[1] : NULL, 0, env, site);
+}
+
+static toad_value_t fn_array_from(size_t argc, toad_value_t *args,
+                                  toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    return array_from(argc, args, env, NULL);
+}
+
+/* Only the selected core builtin consumes the callback's type arguments.
+ * External registrations keep their original calling convention. */
+toad_value_t eval_typed_builtin(toad_builtin_fn fn, size_t argc, toad_value_t *args,
+                                toad_env_t *env, mem_pool_t *arena, const toad_node_t *site) {
+    if (fn == fn_sort) return sort_values(argc, args, env, site);
+    if (fn == fn_array_from) return array_from(argc, args, env, site);
+    return fn(argc, args, env, arena);
+}
+
+static toad_value_t fn_object_from_entries(size_t argc, toad_value_t *args,
+                                           toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 1) return throw_error(env, NULL, "Object.fromEntries expects one iterable");
+    return toad_collect_iterable(args[0], NULL, 1, env, NULL);
+}
+
+static toad_value_t fn_object_has_own(size_t argc, toad_value_t *args,
+                                      toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 2) return throw_error(env, NULL, "Object.hasOwn expects an object and key");
+    return toad_object_has_own(args[0], args[1], env);
+}
+
+static toad_value_t fn_object_keys(size_t argc, toad_value_t *args,
+                                   toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 1) return throw_error(env, NULL, "Object.keys expects one object");
+    return toad_enumerate_own(args[0], TOAD_SEQ_KEYS, env);
+}
+
+static toad_value_t fn_object_values(size_t argc, toad_value_t *args,
+                                     toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 1) return throw_error(env, NULL, "Object.values expects one object");
+    return toad_enumerate_own(args[0], TOAD_SEQ_VALUES, env);
+}
+
+static toad_value_t fn_object_entries(size_t argc, toad_value_t *args,
+                                      toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    if (argc != 1) return throw_error(env, NULL, "Object.entries expects one object");
+    return toad_enumerate_own(args[0], TOAD_SEQ_ENTRIES, env);
 }
 
 static toad_value_t fn_set(size_t argc, toad_value_t *args,
@@ -1715,7 +1390,7 @@ static toad_value_t fn_map(size_t argc, toad_value_t *args,
     return toad_val_num(0);
 }
 
-static toad_value_t fn_map_size(size_t argc, toad_value_t *args,
+toad_value_t toad_collection_size(size_t argc, toad_value_t *args,
                                   toad_env_t *env, mem_pool_t *arena) {
     (void)env;
     (void)arena;
@@ -1723,6 +1398,8 @@ static toad_value_t fn_map_size(size_t argc, toad_value_t *args,
     if (toad_value_is_object_like(&args[0])) return toad_val_num((double)toad_map_count(&args[0]));
     if (args[0].type == TOAD_VAL_LIST || args[0].type == TOAD_VAL_SET)
         return toad_val_num((double)args[0].data.list.count);
+    if (args[0].type == TOAD_VAL_TYPED_ARRAY)
+        return toad_val_num((double)args[0].data.typed_array.count);
     if (args[0].type == TOAD_VAL_VECTOR) return toad_val_num((double)args[0].data.vector.size);
     if (args[0].type == TOAD_VAL_STRING) return toad_val_num((double)args[0].data.string.len);
     if (args[0].type == TOAD_VAL_BYTES) return toad_val_num((double)args[0].data.bytes.len);
@@ -1993,6 +1670,14 @@ static toad_value_t fn_table_join(size_t argc, toad_value_t *args,
  * ========================================================================= */
 
 static const toad_func_entry_t core_entries[] = {
+    { "Array.from", fn_array_from },
+    { "Array.isArray", fn_array_is_array },
+    { "Array.of", fn_list },
+    { "Object.entries", fn_object_entries },
+    { "Object.fromEntries", fn_object_from_entries },
+    { "Object.hasOwn", fn_object_has_own },
+    { "Object.keys", fn_object_keys },
+    { "Object.values", fn_object_values },
     { "assert",    fn_assert },
     { "await",     fn_await },
     { "drop",      fn_drop },
@@ -2025,7 +1710,7 @@ static const toad_func_entry_t core_entries[] = {
     { "lag",       fn_lag },
     { "list",      fn_list },
     { "map",       fn_map },
-    { "map.size",  fn_map_size },
+    { "map.size",  toad_collection_size },
     { "money",     fn_money_create },
     { "money.create", fn_money_create },
     { "money.to_string", fn_money_to_string },
@@ -2036,6 +1721,7 @@ static const toad_func_entry_t core_entries[] = {
     { "range",     fn_range },
     { "stream.text", fn_stream_text },
     { "set",       fn_set },
+    { "sort",      fn_sort },
     { "stream.of", fn_stream_of },
     { "table.filter", fn_table_filter },
     { "table.groupby", fn_table_groupby },

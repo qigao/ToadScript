@@ -1,4 +1,6 @@
-# Toad JIT 编译指南
+# Toad MIR-JIT 历史记录
+
+此文记录旧版 MIR 后端。当前基准入口和计时口径见[脚本测试说明](../script/test/README.md#性能基准测试)。
 
 ## 概述
 
@@ -84,7 +86,7 @@ toad_script_run(ctx, "x = 1 + 2;");
 - JIT 编译开销约 300 μs（可忽略）
 - 解释器比 JIT 慢 10-15 倍
 
-### 当前 Toad quick benchmark
+### MIR 后端时期的 Toad quick benchmark
 
 以下数据来自 `bench_script_ast --quick` 的 Release 构建，用于观察 Toad 自身 lowering 与 runtime helper 的实际效果。具体数值会随机器、编译器和脚本变化，结论应以本地 benchmark 为准。
 
@@ -628,7 +630,7 @@ toad_script_ctx_t *shared_ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
 
 - [MIR 项目主页](https://github.com/vnmakarov/mir)
 - [MIR 性能基准](https://github.com/vnmakarov/mir#current-mir-performance-data)
-- [Toad API 参考](api-reference.md)
+- [Toad API 参考](api/api-reference.md)
 - [Toad 语言指南](language-guide.md)
 
 ---

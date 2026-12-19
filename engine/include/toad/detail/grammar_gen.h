@@ -88,8 +88,31 @@
 #define toad_TOKEN_DOTDOT                          84
 /* Appended without renumbering the SDK token IDs above. */
 #define toad_TOKEN_NULLISH                         85
+#define toad_TOKEN_FINALLY                         86
+#define toad_TOKEN_LET                             87
+#define toad_TOKEN_STRICT_EQ                       88
+#define toad_TOKEN_STRICT_NE                       89
+#define toad_TOKEN_INCREMENT                       90
+#define toad_TOKEN_DECREMENT                       91
+#define toad_TOKEN_UNION                           92
+#define toad_TOKEN_ASSIGN_MOD                      93
+#define toad_TOKEN_ASSIGN_POWER                    94
+#define toad_TOKEN_ASSIGN_NULLISH                  95
+#define toad_TOKEN_ASSIGN_AND                      96
+#define toad_TOKEN_ASSIGN_OR                       97
+#define toad_TOKEN_INTERSECTION                    98
 
 /* Internal call name emitted by the parser. It is not a source identifier. */
+#define TOAD_MODULE_IMPORT_NAME "@module.import"
 #define TOAD_ASYNC_SUBMIT_NAME "@async.submit"
+#define TOAD_ASYNC_PROMISE_NAME "@async.promise"
+#define TOAD_ASYNC_SETTLE_NAME "@async.settle"
+#define TOAD_ASYNC_GENERATOR_NAME "@async.generator"
+/* for_in.of_values is zero for keys, one for values and two for awaited values. */
+#define TOAD_FOR_AWAIT 2
+#define TOAD_ASYNC_HANDLE_TYPE "AsyncHandle"
+#define TOAD_ASYNC_THEN_NAME "@async.then"
+#define TOAD_ASYNC_CATCH_NAME "@async.catch"
+#define TOAD_ASYNC_FINALLY_NAME "@async.finally"
 
 #endif /* TOAD_GRAMMAR_TOKENS_H */

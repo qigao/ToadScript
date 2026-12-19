@@ -53,6 +53,11 @@ typedef struct ts_cmeta_lambda_contract {
 bool ts_cmeta_describe_value_type(toad_value_type_t type,
                                   ts_cmeta_value_semantics_t *out);
 
+/* Validate the annotated parameter and result types before a source
+ * expression is executed. Untyped lambdas retain their dynamic semantics. */
+bool ts_cmeta_check_lambda_types(const toad_node_t *lambda, ts_cmeta_lambda_role_t role,
+                                 bool text_input, const char **error);
+
 /*
  * Build an analysis-only CMeta contract for a graphable Toad lambda.
  * The first vertical slice is intentionally numeric:

@@ -24,6 +24,26 @@ suite("Engine Syntax") {
   }
 
   group("lexer precision and fail-fast diagnostics") {
+    it("accepts a prefix chain at the nesting boundary and folds inside out") {
+      char source[513];
+      memset(source, '!', sizeof(source) - 2);
+      source[sizeof(source) - 2] = '1';
+      source[sizeof(source) - 1] = '\0';
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      toad_free(root);
+
+      const char *mixed = "-!0.0;";
+      root = toad_parse(mixed, strlen(mixed));
+      check_not_null(root);
+      if (root) {
+        toad_node_t *expr = root->type == TOAD_NODE_BLOCK ? root->data.block.statements[0] : root;
+        check_equal(expr->type, TOAD_NODE_NUMBER);
+        check_equal(expr->data.number, -1.0);
+      }
+      toad_free(root);
+    }
+
     it("rejects excessive recursive expression nesting") {
       char source[702];
       memset(source, '!', sizeof(source) - 2);
@@ -210,6 +230,217 @@ suite("Engine Syntax") {
       check((condition->type) == (TOAD_NODE_IF));
       check((condition->data.if_stmt.else_branch->type) == (TOAD_NODE_IF));
       toad_free(root);
+    }
+
+    it("copies label distances without retaining source text or the active parser stack") {
+      const char *source = "outer:again:while(x){for(let i=0;i<3;i++){while(y){"
+                           "continue outer;}break again;}break outer;}";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena, 4096), 0);
+      toad_node_t *copy = toad_node_copy(root, &arena);
+      toad_free(root);
+      check_not_null(copy);
+      toad_node_t *loop = copy->data.block.statements[0];
+      check_equal(loop->type, TOAD_NODE_WHILE);
+      toad_node_t *body = loop->data.while_loop.body;
+      check_equal(body->data.block.count, (size_t)2);
+      toad_node_t *inner = body->data.block.statements[0];
+      check_equal(inner->type, TOAD_NODE_FOR);
+      toad_node_t *mid = inner->data.for_loop.body;
+      check_equal(mid->data.block.count, (size_t)2);
+      toad_node_t *nested = mid->data.block.statements[0];
+      check_equal(nested->type, TOAD_NODE_WHILE);
+      toad_node_t *jumps[] = {body->data.block.statements[1], mid->data.block.statements[1],
+                              nested->data.while_loop.body->data.block.statements[0]};
+      for (int i = 0; i < 3; ++i) {
+        check_equal(jumps[i]->type, TOAD_NODE_FLOW);
+        toad_node_t *distance = jumps[i]->data.flow.value;
+        check_not_null(distance);
+        check_equal(distance->type, TOAD_NODE_INTEGER);
+        check_equal(distance->data.integer, (int64_t)i);
+      }
+      mem_destroy(&arena);
+    }
+
+    it("copies the tested parameter and type independently of the parsed predicate") {
+      const char *source = "function word(prefix:string, value:string|number):value is string{"
+                           "return typeof value=='string';}let []='';let {}={};";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena, 4096), 0);
+      toad_node_t *copy = toad_node_copy(root, &arena);
+      toad_free(root);
+      check_not_null(copy);
+      check_equal(copy->data.block.count, (size_t)3);
+      toad_type_t *test = copy->data.block.statements[0]->data.func_def.body->annotation;
+      check_equal(test->name, "boolean");
+      check_equal(test->children->name, "string");
+      check_equal(test->result->key, "value");
+      check_equal(test->result->literal.integer, INT64_C(1));
+      toad_node_t *array = copy->data.block.statements[1]->data.destructuring.targets;
+      toad_node_t *object = copy->data.block.statements[2]->data.destructuring.targets;
+      check_equal(array->type, TOAD_NODE_VECTOR);
+      check_equal(array->data.vector.count, (size_t)0);
+      check_equal(object->type, TOAD_NODE_MAP_LITERAL);
+      check_equal(object->data.map_literal.count, (size_t)0);
+      mem_destroy(&arena);
+    }
+
+    it("preserves async generator bodies and awaited iteration in an independent AST") {
+      const char *source = "async function* rows<T>(v:T):AsyncGenerator<T>{yield v;}"
+                           "for await(const x of rows(42)){answer=x;}";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena,4096),0);
+      toad_node_t *copy = toad_node_copy(root,&arena);
+      toad_free(root);
+      check_not_null(copy);
+      check_equal(copy->data.block.count,(size_t)2);
+      toad_node_t *generator = copy->data.block.statements[0];
+      check_equal(generator->type,TOAD_NODE_GENERATOR_FUNCTION);
+      toad_node_t *body = generator->data.func_def.body;
+      check(body->data.block.is_generator);
+      check(body->data.block.is_async_body);
+      check_equal(body->annotation->name,"AsyncGenerator");
+      check_equal(body->data.block.statements[0]->type,TOAD_NODE_YIELD);
+      toad_node_t *loop = copy->data.block.statements[1];
+      check_equal(loop->type,TOAD_NODE_FOR_IN);
+      check_equal(loop->data.for_in.of_values,TOAD_FOR_AWAIT);
+      check_equal(loop->data.for_in.var_name,"x");
+      mem_destroy(&arena);
+    }
+
+    it("copies checked types and distinguishes postfix assertions from prefix not") {
+      const char *source = "out=(data! as number) satisfies number;";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena,4096),0);
+      toad_node_t *copy = toad_node_copy(root,&arena);
+      toad_free(root);
+      check_not_null(copy);
+      check_equal(toad_node_count(copy),(size_t)6);
+      check_equal(toad_node_depth(copy),(size_t)6);
+      toad_node_t *check_node = copy->data.block.statements[0]->data.assignment.value;
+      check_equal(check_node->type,TOAD_NODE_TYPE_ASSERTION);
+      check_equal(check_node->data.type_assertion.kind,TOAD_ASSERT_SATISFIES);
+      check_equal(check_node->annotation->name,"number");
+      toad_node_t *cast = check_node->data.type_assertion.expression;
+      check_equal(cast->data.type_assertion.kind,TOAD_ASSERT_AS);
+      check_equal(cast->annotation->name,"number");
+      check_equal(cast->data.type_assertion.expression->data.type_assertion.kind,TOAD_ASSERT_NON_NULL);
+      mem_destroy(&arena);
+    }
+
+    it("copies type precedence, mapped binders, defaults and tuple tails into the destination arena") {
+      const char *source =
+          "type Row<T=number>=T&{id:number}|null extends object?T:never;"
+          "type Patch<T>={readonly [K in keyof T as K extends 'tag'?never:K]?:T[K]};"
+          "type Packet=[tag:string,...values:int64[]];"
+          "type Value<T>=T extends {amount:infer V extends number}?V:never;";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena, 4096), 0);
+      toad_node_t *copy = toad_node_copy(root, &arena);
+      toad_free(root);
+      check_not_null(copy);
+      check_equal(copy->data.block.count, (size_t)4);
+      toad_node_t *row = copy->data.block.statements[0];
+      check_equal(row->type, TOAD_NODE_TYPE_ALIAS);
+      check_equal(row->type_args->name, "T");
+      check_equal(row->type_args->result->name, "number");
+      check_equal(row->annotation->name, "@conditional");
+      toad_type_t *subject = row->annotation->children;
+      check_equal(subject->kind, TOAD_TYPE_UNION);
+      check_equal(subject->children->name, "@intersection");
+      check_equal(subject->children->children->next->children->key, "id");
+      check_equal(subject->children->next->name, "null");
+      check_equal(subject->next->name, "object");
+      check_equal(subject->next->next->name, "T");
+      check_equal(subject->next->next->next->name, "never");
+      toad_type_t *patch = copy->data.block.statements[1]->annotation;
+      check_equal(patch->name, "@mapped");
+      check_equal(patch->children->name, "K");
+      check_equal(patch->children->optional, 1);
+      check((patch->children->qualifiers & TOAD_READONLY_FIELD) != 0);
+      check_equal(patch->children->children->name, "@keyof");
+      toad_type_t *keys = patch->children->children->next;
+      check_not_null(keys);
+      check_equal(keys->name, "@conditional");
+      check_equal(keys->children->name, "K");
+      check_equal(keys->children->next->literal.text.data, "tag");
+      check_equal(patch->children->result->name, "@index");
+      check_equal(patch->children->result->result->name, "K");
+      toad_type_t *tuple = copy->data.block.statements[2]->annotation;
+      check_equal(tuple->kind, TOAD_TYPE_TUPLE);
+      check_equal(tuple->children->key, "tag");
+      check_equal(tuple->result->kind, TOAD_TYPE_ARRAY);
+      check_equal(tuple->result->key, "values");
+      check_equal(tuple->result->children->name, "int64");
+      toad_type_t *choice = copy->data.block.statements[3]->annotation;
+      toad_type_t *pattern = choice->children->next->children;
+      check_equal(pattern->key, "amount");
+      check_equal(pattern->name, "@infer");
+      check_equal(pattern->children->name, "V");
+      check_equal(pattern->result->name, "number");
+      check_equal(choice->children->next->next->name, "V");
+      mem_destroy(&arena);
+    }
+
+    it("retains generic declarations on methods without bodies and callable types") {
+      const char *source =
+          "interface Api<T>{read<K extends keyof T>(row:T,key:K):T[K];}"
+          "abstract class A{abstract id<U>(v:U):U;}"
+          "type Fn=<V extends number=42>(x:V)=>V;";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena, 4096), 0);
+      toad_node_t *copy = toad_node_copy(root, &arena);
+      toad_free(root);
+      check_not_null(copy);
+      toad_node_t **items = copy->data.block.statements;
+      toad_node_t *read = items[0]->data.class_def.methods[0];
+      check(read->data.method.body == NULL);
+      check_equal(read->type_args->name, "K");
+      check_equal(read->type_args->children->name, "@keyof");
+      check_equal(read->annotation->name, "@index");
+      check_equal(items[1]->data.class_def.methods[0]->type_args->name, "U");
+      toad_type_t *fn = items[2]->annotation;
+      check_equal(fn->kind, TOAD_TYPE_CALLABLE);
+      check_equal(fn->result->name, "V");
+      check_equal(fn->result->next->name, "V");
+      check_equal(fn->result->next->children->name, "number");
+      check_equal(fn->result->next->result->literal.integer, (int64_t)42);
+      mem_destroy(&arena);
+    }
+
+    it("copies raw spans and adjacent type substitutions after releasing the parse arena") {
+      const char *source = "type Getter<K>=`get${Capitalize<K>}${1|2}!`;";
+      toad_node_t *root = toad_parse(source, strlen(source));
+      check_not_null(root);
+      mem_pool_t arena;
+      check_equal(mem_init(&arena, 4096), 0);
+      toad_node_t *copy = toad_node_copy(root, &arena);
+      toad_free(root);
+      check_not_null(copy);
+      toad_type_t *type = copy->data.block.statements[0]->annotation;
+      check_equal(type->name, "@template");
+      toad_type_t *part = type->children;
+      check_equal(part->literal.text.data, "get");
+      check_equal(part->next->name, "Capitalize");
+      check_equal(part->next->children->name, "K");
+      part = part->next->next;
+      check_equal(part->literal.text.len, (size_t)0);
+      check_equal(part->next->kind, TOAD_TYPE_UNION);
+      check_equal(part->next->next->literal.text.data, "!");
+      check(part->next->next->next == NULL);
+      mem_destroy(&arena);
     }
 
     it("records and copies template interpolation trees in the destination arena") {

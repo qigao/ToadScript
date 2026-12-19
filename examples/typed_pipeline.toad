@@ -1,0 +1,28 @@
+// Run with toad --file examples/typed_pipeline.toad
+type Reading = {kind: "value"; amount: number} | {kind: "missing"; reason: string};
+interface Options { fee?: number }
+
+function* amounts(rows: Reading[]): Generator<number> {
+    for (const row of rows) {
+        if (row.kind === "value") yield row.amount;
+    }
+}
+
+function withFee({fee = 1}: Options) {
+    return (n: number): number => n + fee;
+}
+
+async function total(values: number[]): Promise<number> {
+    return values.reduce((sum, value) => sum + value, 0);
+}
+
+let readings: Reading[] = [
+    {kind: "value", amount: 19},
+    {kind: "missing", reason: "offline"},
+    {kind: "value", amount: 21},
+];
+let values: number[] = [...amounts(readings)];
+let adjusted: number[] = values.map(withFee({}));
+let [raw, billed] = await Promise.all([total(values), total(adjusted)]);
+assert(raw === 40 && billed === 42, "unexpected reading totals");
+print(billed);

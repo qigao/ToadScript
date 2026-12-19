@@ -4,8 +4,7 @@
  *        ends_with/index_of/substr/replace/reverse/assert/
  *        tokenize/split/token_count/to_num/to_str/to_int/to_double/to_bool
  */
-#include <toad/module.h>
-#include <toad/engine.h>
+#include "internal.h"
 #include "core/base64.h"
 #include "mustache.h"
 #include "core/tstr.h"
@@ -121,20 +120,28 @@ static double mod_number_value(toad_value_t value) {
 }
 
 static size_t mod_number_to_index(toad_value_t value) {
-    double n = mod_number_value(value);
-    return n <= 0.0 ? 0 : (size_t)n;
+    if (value.type == TOAD_VAL_INTEGER) {
+        if (value.data.integer <= 0) return 0;
+        return (uint64_t)value.data.integer >= SIZE_MAX ? SIZE_MAX : (size_t)value.data.integer;
+    }
+    double n = value.data.number;
+    if (!(n > 0.0)) return 0;
+    return n >= (double)SIZE_MAX ? SIZE_MAX : (size_t)n;
 }
 
 static long long mod_number_to_signed(toad_value_t value) {
-    return (long long)mod_number_value(value);
+    if (value.type == TOAD_VAL_INTEGER) return value.data.integer;
+    double n = value.data.number;
+    if (isnan(n)) return 0;
+    if (n >= 0x1p63) return INT64_MAX;
+    if (n <= -0x1p63) return INT64_MIN;
+    return (long long)n;
 }
 
 static size_t mod_normalize_byte_index(vstr s, toad_value_t value) {
-    long long index = mod_number_to_signed(value);
-    if (index < 0) index = (long long)s.len + index;
-    if (index < 0) return 0;
-    if ((size_t)index > s.len) return s.len;
-    return (size_t)index;
+    size_t index = 0;
+    eval_sequence_index(value, s.len, 1, &index);
+    return index;
 }
 
 static char *mod_view_to_arena_cstr(vstr s, mem_pool_t *arena) {
@@ -330,7 +337,11 @@ static int mod_utf8_contains_ci(vstr haystack, vstr needle) {
     return 0;
 }
 
-static toad_value_t mod_utf8_map_case(mem_pool_t *arena, vstr s, int to_upper) {
+uint32_t toad_utf8_case_cp(uint32_t cp, int upper) {
+    return upper ? mod_utf8_upper_cp(cp) : mod_utf8_lower_cp(cp);
+}
+
+toad_value_t toad_utf8_map_case(mem_pool_t *arena, vstr s, int to_upper, int first_only) {
     vstr rest = s;
     tstr out = tstr_new();
     uint32_t cp;
@@ -340,7 +351,8 @@ static toad_value_t mod_utf8_map_case(mem_pool_t *arena, vstr s, int to_upper) {
             tstr_free(out);
             return toad_val_num(0);
         }
-        out = tstr_utf8_append_cp(out, to_upper ? mod_utf8_upper_cp(cp) : mod_utf8_lower_cp(cp));
+        if (!first_only || !tstr_len(out)) cp = toad_utf8_case_cp(cp, to_upper);
+        out = tstr_utf8_append_cp(out, cp);
         if (!out) return toad_val_num(0);
     }
     return mod_copy_tstr(arena, out);
@@ -357,6 +369,7 @@ static toad_value_t fn_lower(size_t argc, toad_value_t *args, toad_env_t *env, m
     (void)env;
     if (argc == 1 && args[0].type == TOAD_VAL_STRING) {
         vstr s = args[0].data.string;
+        if (!s.len) return toad_val_str(vstr_from_cstr(""));
         char *buf = mem_alloc(arena, s.len);
         if (buf) {
             for (size_t i = 0; i < s.len; ++i) buf[i] = (char)tolower((unsigned char)s.data[i]);
@@ -370,6 +383,7 @@ static toad_value_t fn_upper(size_t argc, toad_value_t *args, toad_env_t *env, m
     (void)env;
     if (argc == 1 && args[0].type == TOAD_VAL_STRING) {
         vstr s = args[0].data.string;
+        if (!s.len) return toad_val_str(vstr_from_cstr(""));
         char *buf = mem_alloc(arena, s.len);
         if (buf) {
             for (size_t i = 0; i < s.len; ++i) buf[i] = (char)toupper((unsigned char)s.data[i]);
@@ -631,33 +645,55 @@ static toad_value_t fn_find_all_overlapping(size_t argc, toad_value_t *args, toa
     return list;
 }
 
-static toad_value_t fn_substr(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
-    (void)env; (void)arena;
-    if ((argc == 2 || argc == 3) && args[0].type == TOAD_VAL_STRING) {
-        size_t start = (size_t)args[1].data.number;
-        size_t len = (argc == 3) ? (size_t)args[2].data.number : VSTR_NPOS;
-        return toad_val_str(vstr_sub(args[0].data.string, start, len));
+/* String offsets use the same byte units as length, charAt and indexing.
+ * Ranges clamp to the source before subtraction or integer conversion. */
+static toad_value_t string_range(size_t argc, toad_value_t *args, toad_env_t *env,
+                                 const char *method) {
+    size_t start = 0, end = 0;
+    if (!argc || argc > 3 || args[0].type != TOAD_VAL_STRING ||
+        (argc > 1 && (!mod_is_number(args[1]) || !isfinite(mod_number_value(args[1])))) ||
+        (argc > 2 && (!mod_is_number(args[2]) || !isfinite(mod_number_value(args[2])))))
+        return throw_error(env, NULL, "%s expects finite numeric bounds", method);
+    vstr s = args[0].data.string;
+    end = s.len;
+    if (!strcmp(method, "substring")) {
+        if (argc > 1) start = mod_number_to_index(args[1]);
+        if (argc > 2) end = mod_number_to_index(args[2]);
+        if (start > s.len) start = s.len;
+        if (end > s.len) end = s.len;
+        if (end < start) {
+            size_t previous = start;
+            start = end;
+            end = previous;
+        }
+    } else {
+        if (argc > 1) start = mod_normalize_byte_index(s, args[1]);
+        if (argc > 2) {
+            if (!strcmp(method, "substr")) {
+                size_t length = mod_number_to_index(args[2]);
+                if (length < end - start) end = start + length;
+            } else {
+                end = mod_normalize_byte_index(s, args[2]);
+                if (end < start) end = start;
+            }
+        }
     }
-    return toad_val_num(0);
+    return toad_val_str(vstr_from_buf(s.data ? s.data + start : "", end - start));
+}
+
+static toad_value_t fn_substr(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    return string_range(argc, args, env, "substr");
 }
 
 static toad_value_t fn_slice(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
-    (void)env;
-    if ((argc == 2 || argc == 3) && args[0].type == TOAD_VAL_STRING &&
-        mod_is_number(args[1]) && (argc == 2 || mod_is_number(args[2]))) {
-        vstr s = args[0].data.string;
-        double start_num = mod_number_value(args[1]);
-        double end_num = argc == 3 ? mod_number_value(args[2]) : (double)s.len;
-        long long start = start_num < 0.0 ? (long long)s.len + (long long)start_num : (long long)start_num;
-        long long end = end_num < 0.0 ? (long long)s.len + (long long)end_num : (long long)end_num;
-        if (start < 0) start = 0;
-        if (end < 0) end = 0;
-        if ((size_t)start > s.len) start = (long long)s.len;
-        if ((size_t)end > s.len) end = (long long)s.len;
-        if (end < start) end = start;
-        return mod_copy_string(arena, s.data + start, (size_t)(end - start));
-    }
-    return toad_val_num(0);
+    (void)arena;
+    return string_range(argc, args, env, "slice");
+}
+
+static toad_value_t fn_substring(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
+    (void)arena;
+    return string_range(argc, args, env, "substring");
 }
 
 static toad_value_t fn_char_at(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
@@ -677,7 +713,7 @@ static toad_value_t fn_replace(size_t argc, toad_value_t *args, toad_env_t *env,
         vstr s = args[0].data.string;
         vstr old_v = args[1].data.string;
         vstr new_v = args[2].data.string;
-        if (old_v.len == 0) return args[0];
+        if (old_v.len == 0) return toad_value_borrow(args[0]);
         size_t count = 0, curr = 0;
         while (curr <= s.len) {
             size_t p = vstr_find(vstr_sub(s, curr, VSTR_NPOS), old_v);
@@ -686,7 +722,7 @@ static toad_value_t fn_replace(size_t argc, toad_value_t *args, toad_env_t *env,
             curr += p + old_v.len;
             if (old_v.len == 0) break;
         }
-        if (count == 0) return args[0];
+        if (count == 0) return toad_value_borrow(args[0]);
         size_t new_len = s.len + count * (new_v.len - old_v.len);
         char *buf = mem_alloc(arena, new_len);
         if (buf) {
@@ -712,6 +748,7 @@ static toad_value_t fn_reverse(size_t argc, toad_value_t *args, toad_env_t *env,
     (void)env;
     if (argc == 1 && args[0].type == TOAD_VAL_STRING) {
         vstr s = args[0].data.string;
+        if (!s.len) return toad_val_str(vstr_from_cstr(""));
         char *buf = mem_alloc(arena, s.len);
         if (buf) {
             for (size_t i = 0; i < s.len; ++i) buf[i] = s.data[s.len - 1 - i];
@@ -844,7 +881,7 @@ static toad_value_t fn_utf8_lower(size_t argc, toad_value_t *args, toad_env_t *e
     if (argc != 1 || args[0].type != TOAD_VAL_STRING)
         return toad_val_num(0);
     if (!mod_utf8_valid_view(args[0].data.string)) return toad_val_num(0);
-    return mod_utf8_map_case(arena, args[0].data.string, 0);
+    return toad_utf8_map_case(arena, args[0].data.string, 0, 0);
 }
 
 static toad_value_t fn_utf8_upper(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
@@ -852,7 +889,7 @@ static toad_value_t fn_utf8_upper(size_t argc, toad_value_t *args, toad_env_t *e
     if (argc != 1 || args[0].type != TOAD_VAL_STRING)
         return toad_val_num(0);
     if (!mod_utf8_valid_view(args[0].data.string)) return toad_val_num(0);
-    return mod_utf8_map_case(arena, args[0].data.string, 1);
+    return toad_utf8_map_case(arena, args[0].data.string, 1, 0);
 }
 
 /* str_split(str, sep) -> list<string>: Python/JS-style substring separator */
@@ -1946,24 +1983,6 @@ static toad_value_t fn_csv_join_line(size_t argc, toad_value_t *args, toad_env_t
     }
     *out = '\0';
     return toad_val_str(vstr_from_buf(buf, (size_t)(out - buf)));
-}
-
-static toad_value_t fn_assert(size_t argc, toad_value_t *args, toad_env_t *env, mem_pool_t *arena) {
-    (void)arena;
-    if (argc == 1 || argc == 2) {
-        double cond = (args[0].type == TOAD_VAL_NUMBER) ? args[0].data.number : (args[0].data.string.len > 0);
-        if (fabs(cond) <= 1e-9) {
-            if (env) {
-                env->aborted = 1;
-                if (argc == 2 && args[1].type == TOAD_VAL_STRING)
-                    printf("Assertion failed: %.*s\n", (int)args[1].data.string.len, args[1].data.string.data);
-                else
-                    printf("Assertion failed\n");
-            }
-        }
-        return args[0];
-    }
-    return toad_val_num(0);
 }
 
 /* ========================================================================= */
@@ -3270,7 +3289,6 @@ static toad_value_t fn_join(size_t argc, toad_value_t *args, toad_env_t *env, me
 }
 
 static const toad_func_entry_t string_entries[] = {
-    { "assert",        fn_assert },
     { "base64_decode", fn_base64_decode },
     { "base64_encode", fn_base64_encode },
     { "base64url_decode", fn_base64url_decode },
@@ -3337,11 +3355,11 @@ static const toad_func_entry_t string_entries[] = {
     { "line_count",    fn_line_count },
     { "lpad",          fn_pad_left },
     { "length",        fn_size },
-    { "size",          fn_size },
     { "byte_at",       fn_byte_at },
     { "byte_length",   fn_size },
     { "lower",         fn_lower },
     { "toLower",       fn_lower },
+    { "toLowerCase",   fn_lower },
     { "lstrip",        fn_ltrim },
     { "ltrim",         fn_ltrim },
     { "ltrim_chars",   fn_ltrim_chars },
@@ -3412,6 +3430,7 @@ static const toad_func_entry_t string_entries[] = {
     { "parse_num",     fn_to_num },
     { "str_token",     fn_tokenize },
     { "substr",        fn_substr },
+    { "substring",     fn_substring },
     { "count",         fn_str_count_substr },
     { "chomp",         fn_chomp },
     { "to_bool",       fn_to_bool },
@@ -3453,9 +3472,21 @@ static const toad_func_entry_t string_entries[] = {
     { "delete_range",  fn_delete_range },
     { "swapcase",      fn_swapcase },
     { "toUpper",       fn_upper },
+    { "toUpperCase",   fn_upper },
     { "keep_chars",    fn_keep_chars },
     { "pascal_case",   fn_pascal_case },
 };
+
+/* Methods available even when the embedding has no global string module. */
+toad_builtin_fn toad_string_intrinsic(const char *name) {
+    if (!strcmp(name, "toUpperCase") || !strcmp(name, "toUpper")) return fn_upper;
+    if (!strcmp(name, "toLowerCase") || !strcmp(name, "toLower")) return fn_lower;
+    if (!strcmp(name, "substr")) return fn_substr;
+    if (!strcmp(name, "substring")) return fn_substring;
+    if (!strcmp(name, "slice")) return fn_slice;
+    if (!strcmp(name, "indexOf")) return fn_index_of;
+    return NULL;
+}
 
 static const toad_module_t string_module = {
     "string", string_entries, sizeof(string_entries) / sizeof(string_entries[0])

@@ -1,4 +1,5 @@
 #include "cflow_text_kernel.h"
+#include "cmeta_bridge.h"
 
 #include <toad/grammar.h>
 
@@ -45,40 +46,25 @@ static const toad_node_t *ts_cflow_text_lambda_value(
   return body;
 }
 
-static bool ts_cflow_text_lambda_is_length_map(
-    const toad_node_t *lambda) {
-  const toad_node_t *body = ts_cflow_text_lambda_value(lambda);
-  const toad_node_t *param;
+static bool ts_cflow_text_node_is_param_length(const toad_node_t *node, const char *name) {
+  if (!node || !name) return false;
   const toad_node_t *object;
-
-  if (!body || body->type != TOAD_NODE_MEMBER_CALL ||
-      !body->data.member_call.method ||
-      strcmp(body->data.member_call.method, "length") != 0 ||
-      body->data.member_call.arg_count != 0u)
-    return false;
-
-  param = lambda->data.func_def.arg_params[0];
-  object = body->data.member_call.object;
-  return object && object->type == TOAD_NODE_VARIABLE &&
-         object->data.variable.name &&
-         strcmp(object->data.variable.name,
-                param->data.variable.name) == 0;
+  const char *member;
+  if (node->type == TOAD_NODE_MEMBER_CALL && node->data.member_call.arg_count == 0) {
+    object = node->data.member_call.object;
+    member = node->data.member_call.method;
+  } else if (node->type == TOAD_NODE_MEMBER_ACCESS) {
+    object = node->data.member_access.object;
+    member = node->data.member_access.member;
+  } else return false;
+  return member && !strcmp(member, "length") && object && object->type == TOAD_NODE_VARIABLE &&
+         object->data.variable.name && !strcmp(object->data.variable.name, name);
 }
 
-static bool ts_cflow_text_node_is_param_length(
-    const toad_node_t *node,
-    const char *param_name) {
-  const toad_node_t *object;
-  if (!node || !param_name ||
-      node->type != TOAD_NODE_MEMBER_CALL ||
-      !node->data.member_call.method ||
-      strcmp(node->data.member_call.method, "length") != 0 ||
-      node->data.member_call.arg_count != 0u)
-    return false;
-  object = node->data.member_call.object;
-  return object && object->type == TOAD_NODE_VARIABLE &&
-         object->data.variable.name &&
-         strcmp(object->data.variable.name, param_name) == 0;
+static bool ts_cflow_text_lambda_is_length_map(const toad_node_t *lambda) {
+  const toad_node_t *body = ts_cflow_text_lambda_value(lambda);
+  return body && ts_cflow_text_node_is_param_length(body,
+      lambda->data.func_def.arg_params[0]->data.variable.name);
 }
 
 static bool ts_cflow_text_node_is_zero(const toad_node_t *node) {
@@ -168,6 +154,7 @@ bool ts_cflow_text_length_map_bind(
     return false;
   }
 
+  if (!ts_cmeta_check_lambda_types(lambda, TS_CMETA_LAMBDA_MAP, true, error)) return false;
   kernel = (ts_cflow_text_kernel_t *)calloc(1u, sizeof(*kernel));
   if (!kernel) {
     if (error) *error = "out of memory creating typed text AST kernel";
@@ -297,6 +284,7 @@ bool ts_cflow_text_nonempty_filter_bind(
     return false;
   }
 
+  if (!ts_cmeta_check_lambda_types(lambda, TS_CMETA_LAMBDA_FILTER, true, error)) return false;
   kernel = (ts_cflow_text_kernel_t *)calloc(1u, sizeof(*kernel));
   if (!kernel) {
     if (error) *error = "out of memory creating typed text predicate";

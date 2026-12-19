@@ -25,7 +25,8 @@ typedef struct ts_host_call_budget_s ts_host_call_budget_t;
 
 typedef struct imported_module_s {
   char *name;
-  toad_node_t *expr;
+  toad_env_t *scope;
+  int loading;
   toad_value_t exports;
   int has_exports;
   int isolated;
@@ -60,6 +61,15 @@ _Static_assert(sizeof(ts_jit_stats_t) == sizeof(toad_script_jit_stats_t),
                "ts_jit_stats_t and toad_script_jit_stats_t must have the same size");
 #endif
 
+/* Each prepared slot, cache slot and active evaluation owns a reference.
+ * Access is serialized by the context lock, including nested imports. */
+typedef struct {
+  toad_node_t *root;
+  char *source;
+  size_t refs;
+  size_t bytes;
+} ts_ast_program_t;
+
 struct toad_script_ctx_s {
   atomic_uint ref_count;
   atomic_int closing;
@@ -83,12 +93,9 @@ struct toad_script_ctx_s {
   toad_script_interrupt_fn interrupt;
   void *interrupt_user_data;
   toad_env_t env;
-  toad_node_t *expr;
-  char *expr_source;
-  /* 1 when ctx->expr is already tracked in compiled_asts[] (owned by that array).
-   * In that case toad_script_free and ts_prepare_expr must NOT call toad_free(ctx->expr)
-   * directly — compiled_asts[] cleanup handles it. */
-  int expr_in_compiled_asts;
+  ts_ast_program_t *prepared;
+  ts_ast_program_t *active_program;
+  size_t ast_bytes;
   imported_module_t *imports;
   mem_pool_t scratch_arena;
   char *current_script_dir;
@@ -114,15 +121,6 @@ struct toad_script_ctx_s {
   ts_task_scheduler_t *task_scheduler;
   ts_worker_pool_t *worker_pool;
 
-  /* Compiled script ASTs owned by the context; runs retain them so script
-   * functions and closures stay callable across runs. */
-  toad_node_t **compiled_asts;
-  size_t compiled_ast_count;
-  size_t compiled_ast_capacity;
-  /* Most recently compiled script AST, borrowed from ctx->expr or
-   * compiled_asts[]; executed by the native AST backend. */
-  toad_node_t *prepared_ast;
-
   /* Plugin handles */
   toad_script_plugin_authorizer_fn plugin_authorizer;
   void *plugin_authorizer_data;
@@ -135,9 +133,7 @@ struct toad_script_ctx_s {
   struct {
     uint64_t hash;
     uint64_t env_epoch;
-    void *fn_ptr;
-    uint32_t access_count; // LRU 访问计数
-    char *script;          // Copy of script string to prevent hash collisions
+    ts_ast_program_t *program;
   } jit_cache[TS_JIT_CACHE_SIZE];
 
   /* JIT 统计信息 */
@@ -146,15 +142,21 @@ struct toad_script_ctx_s {
 };
 
 struct toad_script_compiled_s {
-  char *source;
+  ts_ast_program_t program;
 };
+
+void ts_ast_reset_env_state(toad_script_ctx_t *ctx);
+int ts_ast_run_compiled_locked(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled);
+int ts_ast_eval_module_locked(toad_script_ctx_t *ctx, toad_node_t *ast, toad_env_t *env);
+toad_env_t *toad_env_module_scope(toad_env_t *root);
 
 /* Private context for a worker OS thread. Its host module API is synchronous. */
 toad_script_ctx_t *ts_script_init_worker(void);
-int ts_script_prepare_expr(toad_script_ctx_t *ctx, const char *script);
+void ts_ast_programs_destroy(toad_script_ctx_t *ctx);
 int ts_ast_run_script_value(toad_script_ctx_t *ctx, const char *script,
                             toad_value_t *out_value);
 double ts_ast_numeric_value(toad_value_t value);
+toad_value_t ts_ast_eval_program(const toad_node_t *root, toad_env_t *env, int host_module);
 void ts_ast_install_fast_expr_hook(toad_env_t *env, toad_script_ctx_t *ctx);
 
 int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
@@ -171,10 +173,6 @@ void toad_script_register_modules(void);
 TOAD_SCRIPT_C_API int toad_script_compile_ast(toad_script_ctx_t *ctx, const char *script);
 TOAD_SCRIPT_C_API int toad_script_compile_ast_node(toad_script_ctx_t *ctx, toad_node_t *ast,
                                                     const char *script);
-TOAD_SCRIPT_C_API int toad_script_exec_ast(toad_script_ctx_t *ctx);
-TOAD_SCRIPT_C_API int toad_script_compile_ast(toad_script_ctx_t *ctx, const char *script);
-TOAD_SCRIPT_C_API int toad_script_compile_ast_node(toad_script_ctx_t *ctx,
-                                                           toad_node_t *ast, const char *script);
 TOAD_SCRIPT_C_API int toad_script_exec_ast(toad_script_ctx_t *ctx);
 TOAD_SCRIPT_C_API int toad_script_exec_ast_result(toad_script_ctx_t *ctx,
                                                            double *result_out);
@@ -205,6 +203,7 @@ size_t ts_task_memory_used(toad_script_ctx_t *ctx);
 size_t ts_task_memory_max_used(toad_script_ctx_t *ctx);
 
 /* Apply scratch reclamation and hard context quota checks after execution. */
+int ts_memory_check_quota(toad_script_ctx_t *ctx);
 int ts_memory_finish_run(toad_script_ctx_t *ctx, int result);
 
 #endif /* TOAD_SCRIPT_INTERNAL_H */

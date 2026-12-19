@@ -100,7 +100,7 @@ typedef enum {
 /**
  * @brief Cooperative interruption callback for script execution.
  *
- * The callback is invoked synchronously from existing interpreter/JIT safe
+ * The callback is invoked synchronously from AST evaluation safe
  * points on the context owner thread. Return non-zero to stop execution.
  */
 typedef int (*toad_script_interrupt_fn)(void *user_data);
@@ -205,7 +205,7 @@ TOAD_SCRIPT_C_API size_t toad_script_task_failed_count(toad_script_ctx_t *ctx);
 TOAD_SCRIPT_C_API void toad_script_free(toad_script_ctx_t *ctx);
 
 /**
- * @brief Run a script from a string using the MIR interpreter backend.
+ * @brief Run a script from a string using the native AST interpreter.
  * @param ctx Context.
  * @param script Script content.
  * @return 0 on success, <0 on failure.
@@ -213,27 +213,14 @@ TOAD_SCRIPT_C_API void toad_script_free(toad_script_ctx_t *ctx);
 TOAD_SCRIPT_C_API int toad_script_run(toad_script_ctx_t *ctx, const char *script);
 
 /**
- * @brief Run a script using the MIR JIT backend for maximum performance.
+ * @brief Run a script through the context's bounded AST cache.
  *
- * Toad uses one MIR lowering pipeline for both execution modes:
- * toad_script_run() executes the generated MIR with MIR's interpreter, while
- * toad_script_run_jit() lowers the same script to MIR and asks MIR to generate native code.
+ * This compatibility entry point shares the evaluator with toad_script_run().
+ * Its historical JIT counters measure AST preparation, cache use and execution.
+ * Cache entries own their source copies and share the context memory quota.
  *
- * Supported coverage includes numeric expressions, control flow, user functions,
- * strings/templates, maps/vectors/lists, destructuring, try/catch/throw,
- * Task-backed async functions and await, parser/data bindings, matrix/statistics helpers, and OOP
- * model through MIR runtime helpers and OOP callsite caches.
- *
- * Unsupported syntax or runtime forms must fail with a compile/runtime error from
- * the MIR pipeline so JIT and MIR interpreter semantics stay visible and testable.
- *
- * Performance tips:
- * - Pre-bind vectors with toad_script_bind_vec() for native pointer access where possible.
- * - Keep hot loops numeric when maximum throughput matters.
- * - Compile once and execute repeatedly when a script is reused.
- *
- * @param ctx Context.
- * @param script Script content.
+ * @param ctx Borrowed script context.
+ * @param script Borrowed NUL-terminated source, valid for the call.
  * @return 0 on success, <0 on failure (check toad_script_get_error_code()).
  */
 TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *script);
@@ -247,7 +234,7 @@ TOAD_SCRIPT_C_API int toad_script_run_jit(toad_script_ctx_t *ctx, const char *sc
 TOAD_SCRIPT_C_API int toad_script_run_and_print(toad_script_ctx_t *ctx, const char *script);
 
 /**
- * @brief Run a script from a file using the MIR interpreter backend.
+ * @brief Run a script from a file using the native AST interpreter.
  * @param ctx Context.
  * @param filename File path.
  * @return 0 on success, <0 on failure.
@@ -255,7 +242,7 @@ TOAD_SCRIPT_C_API int toad_script_run_and_print(toad_script_ctx_t *ctx, const ch
 TOAD_SCRIPT_C_API int toad_script_run_file(toad_script_ctx_t *ctx, const char *filename);
 
 /**
- * Compile the standalone numeric functions in a Toad source file through MIR to C.
+ * Compile the standalone numeric functions from a Toad AST directly to C.
  * Functions are exported under their script names when Clang targets WebAssembly.
  * @param ctx Borrowed script context used for parsing and diagnostics.
  * @param filename NUL-terminated path to a Toad source file.
@@ -270,19 +257,36 @@ TOAD_SCRIPT_C_API int toad_script_emit_c_file(toad_script_ctx_t *ctx, const char
                                             FILE *output);
 
 /**
- * @brief Compile a script into a reusable source-backed object for MIR interpreter execution.
- * @return Compiled object, or NULL on parse error.
+ * @brief Parse and validate a script once. The caller owns the resulting AST.
+ * @param ctx Borrowed context for validation, limits and diagnostics.
+ * @param script NUL-terminated source borrowed only during compilation.
+ * @return A plan independent of ctx, or NULL on parse, validation or allocation failure.
+ * @code
+ * toad_script_compiled_t *plan = toad_script_compile(ctx, "y = x * 2;");
+ * if (plan) {
+ *   toad_script_bind_num(ctx, "x", 21);
+ *   int rc = toad_script_get_error_code(ctx) == TOAD_SCRIPT_ERROR_NONE
+ *                ? toad_script_exec(ctx, plan) : -1;
+ *   toad_script_compiled_free(plan);
+ * }
+ * @endcode
  */
 TOAD_SCRIPT_C_API toad_script_compiled_t *toad_script_compile(toad_script_ctx_t *ctx,
                                                         const char *script);
 
 /**
- * @brief Execute a previously compiled script.
+ * @brief Execute the plan directly against the current bindings of ctx.
+ * @param ctx Borrowed execution context. Its memory budget includes the plan during execution.
+ * @param compiled Borrowed plan. The owner must keep it alive until execution returns.
+ * @return 0 on success or -1 on a context, quota or execution error.
+ * A plan may be reused sequentially in different contexts. It never replaces the
+ * context's prepared program. Functions stored in ctx survive release of the plan.
  */
 TOAD_SCRIPT_C_API int toad_script_exec(toad_script_ctx_t *ctx, toad_script_compiled_t *compiled);
 
 /**
- * @brief Free a compiled script object.
+ * @brief Release a compiled script and its syntax arena.
+ * @param compiled Caller-owned plan after its last execution, or NULL.
  */
 TOAD_SCRIPT_C_API void toad_script_compiled_free(toad_script_compiled_t *compiled);
 
@@ -297,17 +301,26 @@ TOAD_SCRIPT_C_API const char *toad_script_get_error(toad_script_ctx_t *ctx);
 TOAD_SCRIPT_C_API toad_script_error_code_t toad_script_get_error_code(toad_script_ctx_t *ctx);
 
 /**
- * @brief Bind a number variable into the script environment.
+ * @brief Bind a number under a nonempty name in the script environment.
+ * A rejected write leaves the old binding unchanged. Check
+ * toad_script_get_error_code(ctx) after a standalone call for errors such
+ * as a constant binding or an incompatible type (TOAD_SCRIPT_ERROR_ARGUMENT).
+ * Example: toad_script_bind_num(ctx, "price", 2.5);
  */
 TOAD_SCRIPT_C_API void toad_script_bind_num(toad_script_ctx_t *ctx, const char *name, double value);
 
 /**
- * @brief Bind a string variable into the script environment.
+ * @brief Copy a non-NULL, NUL-terminated string under a nonempty name.
+ * Rejection and error reporting follow toad_script_bind_num.
+ * Example: toad_script_bind_str(ctx, "label", "unit");
  */
 TOAD_SCRIPT_C_API void toad_script_bind_str(toad_script_ctx_t *ctx, const char *name, const char *value);
 
 /**
- * @brief Bind a double[] vector into the script environment.
+ * @brief Copy len doubles from data under a nonempty name. len must be positive.
+ * @return 0 on commit, -1 on failure. Rejection and error reporting follow
+ * toad_script_bind_num. The caller retains ownership of the input.
+ * Example: double v[] = {1, 2}; int rc = toad_script_bind_vec(ctx, "v", v, 2);
  */
 TOAD_SCRIPT_C_API int toad_script_bind_vec(toad_script_ctx_t *ctx, const char *name, const double *data,
                           size_t len);
@@ -460,7 +473,7 @@ TOAD_SCRIPT_C_API void toad_script_print_jit_stats(toad_script_ctx_t *ctx, FILE 
  * Initialize export/error info to zero with struct_size set to sizeof the struct.
  * Non-OK status never authorizes use of an output handle or value. Use the result
  * error getter for diagnostics when the operation could validate that result.
- * Interpreter and JIT use the same ABI; selecting JIT does not permit fallback.
+ * Both legacy execution mode values use the native AST interpreter.
  * See docs/ARCHITECTURE.md and docs/PLUGIN_SYSTEM.md.
  */
 #define TOAD_SCRIPT_HOST_ABI_VERSION 1u

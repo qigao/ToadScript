@@ -1,34 +1,30 @@
 # 运行时内存策略
 
-Toad 以一个 `toad_script_ctx_t` 作为状态事实源。内存策略在 context
-级别配置，并同时约束根环境、managed task、网络输入和 scratch pool；没有全局
-共享池，也没有“无限制”或旧式 `ws.recv` 兼容模式。脚本值采用 Native ABI v3
-的显式所有权元数据，不再依赖“裸指针恰好活得足够久”的隐含约定。
+上下文、宿主和回调各自负责自己的存储。`toad_script_get_memory_stats`
+给出采样时的引擎统计值。进程工作集、外部插件分配和两次检查之间的瞬时峰值另行测量。
 
 ## 所有权协议
 
-| 存储类别 | 所有者 | 生命周期 | 典型用途 |
-| --- | --- | --- | --- |
-| definition | 根 `toad_env_t::arena` | context | AST、函数、类和模块元数据 |
-| managed payload | owner env 的 `mem_pool_t` + `mem_buffer_t` | 最后一个 owner 释放 | string、bytes、bigint、enum、vector、typed-array |
-| container | map/list 本身 | replace/delete/destroy | map hash/key pool、list `vec_t`/value pool |
-| task | `ts_task_job_t` | `task.release` 或 shutdown | callback 局部状态与终态结果 |
-| callback frame | script callback local env | callback 返回 | WebSocket 帧、临时解析结果 |
-| builtin scratch | 单次 builtin 调用 | builtin 返回后立即 destroy | 字符串构造、编码和算法临时结果 |
-| context scratch | `toad_script_ctx_t` | run 边界可 reset/trim | 路径、插件装载和宿主临时数据 |
-| external | 网络/宿主 | 明确回调期间 | `CHttp` / 宿主接收缓冲区 |
+| 存储类别 | 所有者与释放时机 |
+| --- | --- |
+| 预备程序、缓存和正在执行的语法树 | 上下文按引用保留。最后一个引用释放源码和 AST arena。嵌套调用期间，外层程序仍有引用。 |
+| `toad_script_compile` 返回的计划 | 宿主持有，执行期间借给上下文。最后一次调用结束后用 `toad_script_compiled_free` 释放。可以在不同上下文中依次运行。 |
+| 函数、类和显式类型 | 存活的定义拥有独立语法副本。调用期间借用参数声明，逃逸的绑定保存独立类型副本。 |
+| 闭包和生成器 | 闭包共享被捕获变量的槽。生成器在挂起期间保留调用帧、迭代器、已求值的操作数、待写入路径和清理状态。运行边界回收不可达的循环引用。 |
+| 字符串、字节、向量等数据 | 拥有者通过 `mem_buffer_t` 保留相应存储，最后一个引用负责归还。 |
+| map 与 list | 容器持有键和值。跨所有者复制，借用的容器在首次写入前分离。 |
+| 任务 | 任务槽持有回调和结果。Promise 的结果类型与回调类型在准入时复制到任务内存池，消费、释放或关闭后按[任务协议](tasks.md#回调类型与所有权)清理。 |
+| 内建函数与上下文临时空间 | 函数临时空间只在调用期间有效。上下文临时空间可在运行边界重置并按阈值收缩。 |
+| 外部输入 | 网络或宿主持有接收缓冲区，借用期限由回调约定。 |
 
-跨边界只允许四种显式语义：borrow、copy、move、retain：
+`toad_env_get`、`toad_map_get`、`toad_list_get` 及迭代器返回借用值。
+替换、删除、容器扩容或销毁所有者均可能使借用失效。执行脚本回调前应保留值或
+复制必要数据。变量表扩容会移动槽位，修改容器时须在参数求值后重新查找并核对绑定版本。
 
-- `toad_env_get()`、`toad_map_get()`、iterator 与 `toad_list_get()` 返回 borrow；
-  replace、delete 或 owner 销毁后立即失效。
-- `toad_value_copy_to_pool()` / `toad_value_copy_to_env()` 建立目标 owner 的副本；
-  container 跨 owner 时递归复制，class/function/instance 保持引用身份。
-- 同一 env pool 内的 owned managed payload 可由 `toad_env_set*()` move/adopt；调用方
-  此后不得再 destroy 原参数。解释器的赋值表达式会重新读取槽位并返回 borrow，避免
-  同一个 owner 被两个按值副本误释放。
-- `toad_value_retain()` 仅用于 `mem_buffer_t` 支撑的 payload。map/list 不做伪引用计数，
-  必须 copy；`toad_value_destroy()` 是 owned 临时值的统一释放入口。
+`toad_value_retain` 会保留生成器、函数捕获环境和受管理的有效载荷，
+包括有存储所有者的类与实例。普通 map 和 list 若需独立持有，应复制。
+`toad_value_destroy` 释放 owned 临时值。跨环境传递时必须按目标 API 的
+借用、复制或转移约定处理，避免对转移后的同一份存储再次释放。
 
 网络缓冲区只在 `ws.consume` callback 期间 borrow。callback 参数绑定会复制到
 callback local env；只有 callback 明确返回的值才会复制到 task 环境并逃逸。
@@ -54,7 +50,9 @@ profile 后收紧阈值，再通过 `toad_script_set_memory_policy()` 应用。
 
 四个限制都是 fail-fast 的边界配额：
 
-- `max_context_bytes`：每次 run 返回时检查根环境和 retained task 的总预算。
+- `max_context_bytes` 约束上下文、任务和临时空间的总预算。根环境的统计还包括
+  活动程序、预备和缓存程序、导入模块的名称与导出值。分离的编译计划只在执行时计入该上下文。
+  `peak_context_bytes` 取三类统计合计的历史采样峰值。
 - `max_task_bytes`：task callback 完成时检查单个 task 环境与终态结果预算。
 - `max_external_value_bytes`：单个网络/宿主输入值预算。
 - `scratch_trim_threshold_bytes`：run 结束时触发 scratch reset + trim 的阈值。
@@ -72,8 +70,11 @@ context 并按业务恢复，运行时不会静默降级。算法实现中不逃
 toad_script_memory_policy_t policy;
 toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
 
-if (!ctx || toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_STREAMING, &policy) != 0)
+if (!ctx) return -1;
+if (toad_script_memory_policy_init(TOAD_SCRIPT_MEMORY_STREAMING, &policy) != 0) {
+  toad_script_free(ctx);
   return -1;
+}
 policy.max_external_value_bytes = 512U * 1024U;
 if (toad_script_set_memory_policy(ctx, &policy) != 0) {
   toad_script_free(ctx);

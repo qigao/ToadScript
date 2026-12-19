@@ -2,7 +2,7 @@
 
 This guide will help you write and run your first Toad program in 5 minutes.
 
-Toad is a TypeScript/JavaScript-like embeddable scripting engine. It lowers scripts to MIR and can execute the same IR through MIR's interpreter or MIR-generated native code. Use parser/data-bind plus math, matrix, time-series, TA, and finance modules for lightweight data analysis inside host applications.
+Toad is a TypeScript/JavaScript-like embeddable scripting engine. It evaluates validated syntax trees directly. Hosts can [compile and reuse a plan](ARCHITECTURE.md#choosing-a-program-lifetime) for changing inputs. Use parser/data-bind plus math, matrix, time-series, TA, and finance modules for lightweight data analysis inside host applications.
 
 ---
 
@@ -239,12 +239,10 @@ print("Latest SMA: " + average[len(average) - 1]);
 ### Common Modules
 
 ```javascript
-import("mapper");       // Class-first JSON/YAML/XML mapping
 import("ta");           // Technical analysis, exposed as ta.*
 import("fin");          // Finance and strategy helpers, exposed as strategy.*
 import("ts");           // Time-series helpers, exposed as ts.*
 import("net");          // HTTP/WebSocket
-import("db");           // TurboDB::Orm; driver/module selected explicitly by user config
 ```
 
 Math, strings, vectors, tables, file I/O and date/time helpers are built in;

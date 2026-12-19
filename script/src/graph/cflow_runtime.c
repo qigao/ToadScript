@@ -1,10 +1,12 @@
 #include "cflow_runtime.h"
 
 #include "../internal.h"
+#include <toad/detail/evaluation.h>
 #include <toad/engine.h>
 #include "cflow_lower.h"
 #include "cflow_text.h"
 #include "cflow_text_kernel.h"
+#include "cmeta_bridge.h"
 #include <toad/grammar.h>
 
 #include <cflow/plan.h>
@@ -47,11 +49,20 @@ typedef struct ts_cflow_text_match_s {
   const toad_node_t *separator_expr;
 } ts_cflow_text_match_t;
 
+static const toad_node_t *ts_cflow_runtime_text_factory_arg(
+    toad_env_t *env, const toad_node_t *call) {
+  if (!call || call->type != TOAD_NODE_MEMBER_CALL ||
+      !call->data.member_call.method ||
+      strcmp(call->data.member_call.method, "text") != 0 ||
+      call->data.member_call.arg_count != 1u ||
+      !ts_cflow_is_stream_namespace(env, call->data.member_call.object))
+    return NULL;
+  return call->data.member_call.args[0];
+}
+
 static bool ts_cflow_runtime_text_terminal_match(
-    const toad_node_t *expr, ts_cflow_text_match_t *out) {
+    toad_env_t *env, const toad_node_t *expr, ts_cflow_text_match_t *out) {
   const toad_node_t *source_call;
-  const toad_node_t *text_call;
-  const toad_node_t *stream_ns;
   ts_cflow_text_match_t match = {0};
 
   if (!expr || !out || expr->type != TOAD_NODE_MEMBER_CALL ||
@@ -84,20 +95,9 @@ static bool ts_cflow_runtime_text_terminal_match(
     return false;
   }
 
-  text_call = source_call->data.member_call.object;
-  if (!text_call || text_call->type != TOAD_NODE_MEMBER_CALL ||
-      !text_call->data.member_call.method ||
-      strcmp(text_call->data.member_call.method, "text") != 0 ||
-      text_call->data.member_call.arg_count != 1u)
-    return false;
-
-  stream_ns = text_call->data.member_call.object;
-  if (!stream_ns || stream_ns->type != TOAD_NODE_VARIABLE ||
-      !stream_ns->data.variable.name ||
-      strcmp(stream_ns->data.variable.name, "stream") != 0)
-    return false;
-
-  match.text_expr = text_call->data.member_call.args[0];
+  match.text_expr = ts_cflow_runtime_text_factory_arg(
+      env, source_call->data.member_call.object);
+  if (!match.text_expr) return false;
   *out = match;
   return true;
 }
@@ -127,7 +127,7 @@ static bool ts_cflow_runtime_text_result_to_list(const cflow_result *result,
 }
 
 static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
-    toad_script_ctx_t *ctx, const toad_node_t *expr, toad_value_t *out,
+    toad_env_t *env, const toad_node_t *expr, toad_value_t *out,
     char *error, size_t error_size) {
   ts_cflow_text_match_t match = {0};
   toad_value_t text_value = {.type = TOAD_VAL_NULL};
@@ -147,20 +147,24 @@ static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
   ts_cflow_runtime_status_t status = TS_CFLOW_RUNTIME_ERROR;
 
   graph.root = CMETA_INVALID_ID;
-  if (!ts_cflow_runtime_text_terminal_match(expr, &match))
+  if (!ts_cflow_runtime_text_terminal_match(env, expr, &match))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
-  text_value = toad_eval(match.text_expr, &ctx->env);
-  if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
+  text_value = toad_eval(match.text_expr, env);
+  if (env->aborted || env->flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,
-        ctx->env.error_msg[0] ? ctx->env.error_msg
+        env->error_msg[0] ? env->error_msg
                               : "Toad text source evaluation failed");
     goto done;
   }
 
-  /* Match stream.text(non-string): the legacy factory substitutes empty text. */
+  /* stream.text substitutes empty text for non-string input. */
   if (text_value.type == TOAD_VAL_STRING) {
+    /* The separator expression can replace the borrowed source binding. */
+    if (match.source_kind == TS_CFLOW_TEXT_SOURCE_SPLIT &&
+        text_value.ownership == TOAD_VALUE_BORROWED)
+      text_value = toad_value_retain(text_value);
     text_data = text_value.data.string.data;
     text_len = text_value.data.string.len;
   } else {
@@ -170,11 +174,11 @@ static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
 
   if (match.source_kind == TS_CFLOW_TEXT_SOURCE_SPLIT) {
     separator_value =
-        toad_eval(match.separator_expr, &ctx->env);
-    if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
+        toad_eval(match.separator_expr, env);
+    if (env->aborted || env->flow == toad_FLOW_THROW) {
       ts_cflow_runtime_error(
           error, error_size,
-          ctx->env.error_msg[0] ? ctx->env.error_msg
+          env->error_msg[0] ? env->error_msg
                                 : "Toad split separator evaluation failed");
       goto done;
     }
@@ -191,7 +195,7 @@ static ts_cflow_runtime_status_t ts_cflow_runtime_try_text_terminal(
         goto done;
       }
     } else {
-      /* Legacy split(non-string) returns an empty list/stream. */
+      /* A non-string separator produces no tokens. */
       memset(&source, 0, sizeof(source));
     }
   } else if (!ts_cflow_text_lines_source_init(&source, text_data, text_len)) {
@@ -246,12 +250,10 @@ typedef struct ts_cflow_text_length_map_match_s {
 } ts_cflow_text_length_map_match_t;
 
 static bool ts_cflow_runtime_text_length_map_match(
-    const toad_node_t *expr,
+    toad_env_t *env, const toad_node_t *expr,
     ts_cflow_text_length_map_match_t *out) {
   const toad_node_t *map_call;
   const toad_node_t *lines_call;
-  const toad_node_t *text_call;
-  const toad_node_t *stream_ns;
   ts_cflow_text_length_map_match_t match = {0};
 
   if (!expr || !out || expr->type != TOAD_NODE_MEMBER_CALL ||
@@ -282,20 +284,9 @@ static bool ts_cflow_runtime_text_length_map_match(
       lines_call->data.member_call.arg_count != 0u)
     return false;
 
-  text_call = lines_call->data.member_call.object;
-  if (!text_call || text_call->type != TOAD_NODE_MEMBER_CALL ||
-      !text_call->data.member_call.method ||
-      strcmp(text_call->data.member_call.method, "text") != 0 ||
-      text_call->data.member_call.arg_count != 1u)
-    return false;
-
-  stream_ns = text_call->data.member_call.object;
-  if (!stream_ns || stream_ns->type != TOAD_NODE_VARIABLE ||
-      !stream_ns->data.variable.name ||
-      strcmp(stream_ns->data.variable.name, "stream") != 0)
-    return false;
-
-  match.text_expr = text_call->data.member_call.args[0];
+  match.text_expr = ts_cflow_runtime_text_factory_arg(
+      env, lines_call->data.member_call.object);
+  if (!match.text_expr) return false;
   match.lambda = map_call->data.member_call.args[0];
   *out = match;
   return true;
@@ -308,12 +299,10 @@ typedef struct ts_cflow_text_nonempty_filter_match_s {
 } ts_cflow_text_nonempty_filter_match_t;
 
 static bool ts_cflow_runtime_text_nonempty_filter_match(
-    const toad_node_t *expr,
+    toad_env_t *env, const toad_node_t *expr,
     ts_cflow_text_nonempty_filter_match_t *out) {
   const toad_node_t *filter_call;
   const toad_node_t *lines_call;
-  const toad_node_t *text_call;
-  const toad_node_t *stream_ns;
   ts_cflow_text_nonempty_filter_match_t match = {0};
 
   if (!expr || !out || expr->type != TOAD_NODE_MEMBER_CALL ||
@@ -346,21 +335,9 @@ static bool ts_cflow_runtime_text_nonempty_filter_match(
       lines_call->data.member_call.arg_count != 0u)
     return false;
 
-  text_call = lines_call->data.member_call.object;
-  if (!text_call ||
-      text_call->type != TOAD_NODE_MEMBER_CALL ||
-      !text_call->data.member_call.method ||
-      strcmp(text_call->data.member_call.method, "text") != 0 ||
-      text_call->data.member_call.arg_count != 1u)
-    return false;
-
-  stream_ns = text_call->data.member_call.object;
-  if (!stream_ns || stream_ns->type != TOAD_NODE_VARIABLE ||
-      !stream_ns->data.variable.name ||
-      strcmp(stream_ns->data.variable.name, "stream") != 0)
-    return false;
-
-  match.text_expr = text_call->data.member_call.args[0];
+  match.text_expr = ts_cflow_runtime_text_factory_arg(
+      env, lines_call->data.member_call.object);
+  if (!match.text_expr) return false;
   match.lambda = filter_call->data.member_call.args[0];
   *out = match;
   return true;
@@ -461,13 +438,13 @@ static int ts_cflow_runtime_result_is_double(const cflow_result *result) {
          (result->count == 0u || result->data != NULL);
 }
 
-static int ts_cflow_runtime_result_to_vector(toad_script_ctx_t *ctx,
+static int ts_cflow_runtime_result_to_vector(toad_env_t *env,
                                              const cflow_result *result,
                                              toad_value_t *out) {
   toad_value_t borrowed;
-  if (!ctx || !out || !ts_cflow_runtime_result_is_double(result)) return 0;
+  if (!env || !out || !ts_cflow_runtime_result_is_double(result)) return 0;
   borrowed = toad_val_vec((double *)result->data, result->count);
-  return toad_value_copy_to_env(borrowed, &ctx->env, out) == 0;
+  return toad_value_copy_to_env(borrowed, env, out) == 0;
 }
 
 static int ts_cflow_runtime_result_to_list(const cflow_result *result,
@@ -489,7 +466,7 @@ static int ts_cflow_runtime_result_to_list(const cflow_result *result,
 
 static ts_cflow_runtime_status_t
 ts_cflow_runtime_try_text_length_map_terminal(
-    toad_script_ctx_t *ctx,
+    toad_env_t *env,
     const toad_node_t *expr,
     toad_value_t *out,
     char *error,
@@ -512,23 +489,28 @@ ts_cflow_runtime_try_text_length_map_terminal(
   ts_cflow_runtime_status_t status = TS_CFLOW_RUNTIME_ERROR;
 
   graph.root = CMETA_INVALID_ID;
-  if (!ts_cflow_runtime_text_length_map_match(expr, &match))
+  if (!ts_cflow_runtime_text_length_map_match(env, expr, &match))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   /*
    * Lambda binding is the admission boundary. Unsupported string MAP shapes
-   * remain on the legacy facade without evaluating the source expression.
+   * are rejected without evaluating the source expression.
    */
+  if (match.lambda && match.lambda->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+      !ts_cmeta_check_lambda_types(match.lambda, TS_CMETA_LAMBDA_MAP, true, &kernel_error)) {
+    ts_cflow_runtime_error(error, error_size, kernel_error);
+    return TS_CFLOW_RUNTIME_ERROR;
+  }
   if (!ts_cflow_text_length_map_bind(
           match.lambda, &binding, &kernel_error))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
   binding_ready = true;
 
-  text_value = toad_eval(match.text_expr, &ctx->env);
-  if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
+  text_value = toad_eval(match.text_expr, env);
+  if (env->aborted || env->flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,
-        ctx->env.error_msg[0] ? ctx->env.error_msg
+        env->error_msg[0] ? env->error_msg
                               : "Toad text MAP source evaluation failed");
     goto done;
   }
@@ -589,7 +571,7 @@ ts_cflow_runtime_try_text_length_map_terminal(
   }
 
   if (match.terminal == TS_CFLOW_TERMINAL_TO_VECTOR) {
-    if (!ts_cflow_runtime_result_to_vector(ctx, &result, out)) {
+    if (!ts_cflow_runtime_result_to_vector(env, &result, out)) {
       ts_cflow_runtime_error(
           error, error_size,
           "CFlow typed text MAP vector materialization failed");
@@ -619,7 +601,7 @@ done:
 
 static ts_cflow_runtime_status_t
 ts_cflow_runtime_try_text_nonempty_filter_terminal(
-    toad_script_ctx_t *ctx,
+    toad_env_t *env,
     const toad_node_t *expr,
     toad_value_t *out,
     char *error,
@@ -642,23 +624,28 @@ ts_cflow_runtime_try_text_nonempty_filter_terminal(
   ts_cflow_runtime_status_t status = TS_CFLOW_RUNTIME_ERROR;
 
   graph.root = CMETA_INVALID_ID;
-  if (!ts_cflow_runtime_text_nonempty_filter_match(expr, &match))
+  if (!ts_cflow_runtime_text_nonempty_filter_match(env, expr, &match))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   /*
    * Predicate binding is the admission boundary. Unsupported string FILTER
-   * shapes stay on the legacy facade without evaluating the source expression.
+   * shapes are rejected without evaluating the source expression.
    */
+  if (match.lambda && match.lambda->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+      !ts_cmeta_check_lambda_types(match.lambda, TS_CMETA_LAMBDA_FILTER, true, &kernel_error)) {
+    ts_cflow_runtime_error(error, error_size, kernel_error);
+    return TS_CFLOW_RUNTIME_ERROR;
+  }
   if (!ts_cflow_text_nonempty_filter_bind(
           match.lambda, &binding, &kernel_error))
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
   binding_ready = true;
 
-  text_value = toad_eval(match.text_expr, &ctx->env);
-  if (ctx->env.aborted || ctx->env.flow == toad_FLOW_THROW) {
+  text_value = toad_eval(match.text_expr, env);
+  if (env->aborted || env->flow == toad_FLOW_THROW) {
     ts_cflow_runtime_error(
         error, error_size,
-        ctx->env.error_msg[0] ? ctx->env.error_msg
+        env->error_msg[0] ? env->error_msg
                               : "Toad text FILTER source evaluation failed");
     goto done;
   }
@@ -755,7 +742,7 @@ static int ts_cflow_runtime_value_to_double(
   return 0;
 }
 
-static int ts_cflow_runtime_source_array(toad_script_ctx_t *ctx,
+static int ts_cflow_runtime_source_array(toad_env_t *env,
                                          const toad_node_t *source,
                                          double **data_out,
                                          size_t *count_out) {
@@ -764,7 +751,7 @@ static int ts_cflow_runtime_source_array(toad_script_ctx_t *ctx,
 
   if (data_out) *data_out = NULL;
   if (count_out) *count_out = 0u;
-  if (!ctx || !source || !data_out || !count_out) return 0;
+  if (!env || !source || !data_out || !count_out) return 0;
 
   if (source->type == TOAD_NODE_VECTOR) {
     count = source->data.vector.count;
@@ -782,7 +769,12 @@ static int ts_cflow_runtime_source_array(toad_script_ctx_t *ctx,
   } else if (source->type == TOAD_NODE_VARIABLE &&
              source->data.variable.name) {
     toad_value_t value =
-        toad_env_get(&ctx->env, source->data.variable.name);
+        toad_env_get(env, source->data.variable.name);
+    /* Materialization reads the binding directly, bypassing toad_eval.
+     * Check the read contract before allocating or invoking any kernels. */
+    if (source->annotation &&
+        !toad_check_value(source->annotation, value, env, source, source->data.variable.name))
+      return 0;
 
     if (toad_value_is_object_like(&value) &&
         toad_map_has(&value, "__ts_stream_kind") &&
@@ -836,12 +828,12 @@ static int ts_cflow_runtime_source_array(toad_script_ctx_t *ctx,
 }
 
 static int ts_cflow_runtime_result_to_stream(
-    toad_script_ctx_t *ctx, const cflow_result *result, toad_value_t *out) {
+    toad_env_t *env, const cflow_result *result, toad_value_t *out) {
   toad_value_t source = {.type = TOAD_VAL_NULL};
   toad_value_t stream;
 
-  if (!ctx || !result || !out) return 0;
-  if (!ts_cflow_runtime_result_to_vector(ctx, result, &source)) return 0;
+  if (!env || !result || !out) return 0;
+  if (!ts_cflow_runtime_result_to_vector(env, result, &source)) return 0;
 
   stream = toad_val_map();
   if (toad_map_set(
@@ -861,7 +853,7 @@ static int ts_cflow_runtime_result_to_stream(
 }
 
 ts_cflow_runtime_status_t ts_cflow_runtime_try_materialized_stream(
-    toad_script_ctx_t *ctx, const toad_node_t *expr, toad_value_t *out,
+    toad_script_ctx_t *ctx, toad_env_t *env, const toad_node_t *expr, toad_value_t *out,
     char *error, size_t error_size) {
   ts_cflow_lowered_pipeline_t analysis = {0};
   ts_cflow_lowered_pipeline_t lowered = {0};
@@ -873,19 +865,21 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_materialized_stream(
   ts_cflow_runtime_status_t status = TS_CFLOW_RUNTIME_ERROR;
 
   if (error && error_size > 0u) error[0] = '\0';
-  if (!ctx || !expr || !out) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+  if (!ctx || !env || !expr || !out) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   if (ts_cflow_runtime_terminal(expr, NULL) != TS_CFLOW_TERMINAL_NONE)
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   /*
-   * Analysis is the admission boundary. Shapes that are not yet graphable
-   * stay on the explicit legacy barrier. Once admitted, all later failures
-   * are CFlow errors and must not fall back.
+   * Analysis admits graphable shapes before source evaluation.
+   * Failures after admission propagate as CFlow errors.
    */
   if (!ts_cflow_lower_pipeline_runtime_analysis(
-          ctx, expr, &analysis, &lower_error))
-    return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+          ctx, env, expr, &analysis, &lower_error)) {
+    if (!analysis.invalid_contract) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+    ts_cflow_runtime_error(error, error_size, lower_error);
+    return TS_CFLOW_RUNTIME_ERROR;
+  }
 
   if (ts_cflow_runtime_graph_has_op(&analysis.graph, CFLOW_OP_REDUCE)) {
     ts_cflow_lowered_pipeline_destroy(&analysis);
@@ -893,7 +887,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_materialized_stream(
   }
   ts_cflow_lowered_pipeline_destroy(&analysis);
 
-  if (!ts_cflow_lower_pipeline_executable(ctx, expr, &lowered, &lower_error)) {
+  if (!ts_cflow_lower_pipeline_executable(ctx, env, expr, &lowered, &lower_error)) {
     ts_cflow_runtime_error(
         error, error_size,
         lower_error ? lower_error
@@ -902,7 +896,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_materialized_stream(
   }
 
   if (!ts_cflow_runtime_source_array(
-          ctx, lowered.source_expr, &input, &input_count)) {
+          env, lowered.source_expr, &input, &input_count)) {
     ts_cflow_runtime_error(
         error, error_size,
         "CFlow intermediate stream source materialization failed");
@@ -923,7 +917,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_materialized_stream(
     goto done;
   }
 
-  if (!ts_cflow_runtime_result_to_stream(ctx, &result, out)) {
+  if (!ts_cflow_runtime_result_to_stream(env, &result, out)) {
     ts_cflow_runtime_error(
         error, error_size,
         "CFlow intermediate stream envelope materialization failed");
@@ -941,7 +935,7 @@ done:
 }
 
 ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
-    toad_script_ctx_t *ctx, const toad_node_t *expr, toad_value_t *out,
+    toad_script_ctx_t *ctx, toad_env_t *env, const toad_node_t *expr, toad_value_t *out,
     char *error, size_t error_size) {
   const toad_node_t *pipeline_expr = NULL;
   ts_cflow_terminal_t terminal;
@@ -956,12 +950,12 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
   ts_cflow_runtime_status_t status = TS_CFLOW_RUNTIME_ERROR;
 
   if (error && error_size > 0u) error[0] = '\0';
-  if (!ctx || !expr || !out) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+  if (!ctx || !env || !expr || !out) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   {
     ts_cflow_runtime_status_t text_filter_status =
         ts_cflow_runtime_try_text_nonempty_filter_terminal(
-            ctx, expr, out, error, error_size);
+            env, expr, out, error, error_size);
     if (text_filter_status != TS_CFLOW_RUNTIME_NOT_APPLICABLE)
       return text_filter_status;
   }
@@ -969,7 +963,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
   {
     ts_cflow_runtime_status_t text_map_status =
         ts_cflow_runtime_try_text_length_map_terminal(
-            ctx, expr, out, error, error_size);
+            env, expr, out, error, error_size);
     if (text_map_status != TS_CFLOW_RUNTIME_NOT_APPLICABLE)
       return text_map_status;
   }
@@ -977,7 +971,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
   {
     ts_cflow_runtime_status_t text_status =
         ts_cflow_runtime_try_text_terminal(
-            ctx, expr, out, error, error_size);
+            env, expr, out, error, error_size);
     if (text_status != TS_CFLOW_RUNTIME_NOT_APPLICABLE)
       return text_status;
   }
@@ -987,13 +981,15 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
     return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
 
   /*
-   * Analysis admission is the migration boundary. Capturing/effectful lambdas
-   * and non-numeric sources stay on the existing facade for now. After this
-   * succeeds, executable failures are real CFlow errors and must not fallback.
+   * Analysis admits supported shapes before source evaluation.
+   * Failures after admission propagate as CFlow errors.
    */
   if (!ts_cflow_lower_pipeline_runtime_analysis(
-          ctx, pipeline_expr, &analysis, &lower_error))
-    return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+          ctx, env, pipeline_expr, &analysis, &lower_error)) {
+    if (!analysis.invalid_contract) return TS_CFLOW_RUNTIME_NOT_APPLICABLE;
+    ts_cflow_runtime_error(error, error_size, lower_error);
+    return TS_CFLOW_RUNTIME_ERROR;
+  }
 
   if (terminal != TS_CFLOW_TERMINAL_REDUCE &&
       ts_cflow_runtime_graph_has_op(&analysis.graph, CFLOW_OP_REDUCE)) {
@@ -1005,7 +1001,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
       ts_cflow_runtime_graph_has_op(&analysis.graph, CFLOW_OP_MAP);
   ts_cflow_lowered_pipeline_destroy(&analysis);
 
-  if (!ts_cflow_lower_pipeline_executable(ctx, pipeline_expr, &lowered,
+  if (!ts_cflow_lower_pipeline_executable(ctx, env, pipeline_expr, &lowered,
                                           &lower_error)) {
     ts_cflow_runtime_error(error, error_size,
                            lower_error ? lower_error
@@ -1014,7 +1010,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
   }
 
   if (!ts_cflow_runtime_source_array(
-          ctx, lowered.source_expr, &input, &input_count)) {
+          env, lowered.source_expr, &input, &input_count)) {
     ts_cflow_runtime_error(error, error_size,
                            "CFlow stream source materialization failed");
     goto done;
@@ -1043,7 +1039,7 @@ ts_cflow_runtime_status_t ts_cflow_runtime_try_scalar_terminal(
     *out = toad_val_num((double)result.count);
   } else if (terminal == TS_CFLOW_TERMINAL_TO_VECTOR ||
              (terminal == TS_CFLOW_TERMINAL_COLLECT && !collect_as_list)) {
-    if (!ts_cflow_runtime_result_to_vector(ctx, &result, out)) {
+    if (!ts_cflow_runtime_result_to_vector(env, &result, out)) {
       ts_cflow_runtime_error(error, error_size,
                              "CFlow vector materialization failed");
       goto done;

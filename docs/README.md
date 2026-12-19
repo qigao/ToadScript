@@ -1,10 +1,14 @@
 # Toad
 
-**A high-performance embeddable scripting engine with TypeScript-like syntax, a unified MIR execution backend, MIR interpreter/JIT modes, and an extensible plugin system.**
+**Toad is an embeddable scripting engine with TypeScript-like syntax and a native AST interpreter.**
 
-Toad is designed for host applications that need fast, flexible scripting without embedding a full JavaScript, Python, or Lua runtime. It provides a TypeScript/JavaScript-like syntax, one MIR lowering pipeline shared by `toad_script_run()` and `toad_script_run_jit()`, and built-in modules for data binding, text processing, math, matrix/linear algebra, time series, technical analysis, and finance.
+Use [checked types](language-guide.md#type-annotations-and-inference), collection methods,
+[generators](language-guide.md#synchronous-generators) and managed async tasks in
+embedded applications. Hosts can reuse a validated program for changing
+inputs. See [program lifetimes](ARCHITECTURE.md#choosing-a-program-lifetime)
+for the available execution paths.
 
-It is not a full TypeScript implementation and does not try to replace Pandas/NumPy. The intended scope is embedded automation, data transformation, lightweight data analysis, quantitative indicators, and host-driven extension.
+The language implements a TypeScript-like subset for embedded automation, data transformation, analysis and host extensions.
 
 ---
 
@@ -21,7 +25,7 @@ It is not a full TypeScript implementation and does not try to replace Pandas/Nu
 - **[Module Documentation](modules/)** - Domain-specific module guides
 - **[Architecture](advanced/architecture.md)** - Internal design and implementation
 - **[Worker parallel execution](advanced/workers.md)** - Worker functions, handles, and Task integration
-- **[DSL Charter](DSL_CHARTER.md)** - Language scope, semantic contracts, and roadmap
+- [Grammar and semantics](grammar.md)
 
 ### Quick Reference
 - **[Math Cheatsheet](api/math_cheatsheet.md)** - Mathematical functions
@@ -34,7 +38,7 @@ It is not a full TypeScript implementation and does not try to replace Pandas/Nu
 
 ### Modern Language Design
 - **TypeScript/JavaScript-like syntax** for familiar embedded scripting
-- **Dynamic typing** with type introspection (`typeof`, `is_number`, etc.)
+- **Gradual typing** with annotations, inference and runtime type checks
 - **Arrow functions** and closures: `(x) => x * 2`
 - **Destructuring assignment**: `let [a, b] = [10, 20]`
 - **Pipe operator**: `data |> filter(x => x > 0) |> sum()`
@@ -52,17 +56,16 @@ It is not a full TypeScript implementation and does not try to replace Pandas/Nu
 ### Built-in Libraries
 - **Math & matrix**: Scalar math, statistics, dense matrix helpers, linear algebra
 - **String**: UTF-8 text operations, parsing, formatting, templates
-- **Parser/Mapper**: configuration text parsing plus class-first JSON/YAML/XML mapping
 - **Time series / TA / finance**: Rolling windows, indicators, risk metrics, portfolio helpers
 - **File I/O**: Read/write files, directory operations
 - **Date/Time**: Parsing, formatting, timestamps
 
 ### Extensible Architecture
 - **Plugin system**: Load C/C++ DLLs dynamically via `import("plugin_name")`
-- **Module-based**: Clean namespace separation (`mapper.*`, `ta.*`, `strategy.*`)
-- **Unified MIR backend**: `toad_script_run()` executes generated MIR with MIR's interpreter; `toad_script_run_jit()` uses the same IR and asks MIR to generate native code
-- **Pure MIR execution contract**: unsupported lowering forms report errors from the MIR pipeline
-- **Optimized hot paths**: direct math calls, monomorphic OOP method lowering, `super.method(...)` inline, and CMeta-validated public numeric instance field access. Vector indexing and map reads resolve the current environment value at each use to avoid stale pointers.
+- **Module-based**: Clean namespace separation (`ts.*`, `ta.*`, `strategy.*`)
+- Compile once and execute with the current context bindings via `toad_script_exec`.
+- `toad_script_run` and the cached `toad_script_run_jit` use the same AST evaluator.
+- The numeric compiler emits standalone C functions for WebAssembly.
 - **Typed host API**: Bind scalars, strings and vectors and register native callbacks
 
 ---
@@ -105,20 +108,15 @@ print("Signal: " + signal);
 
 ## 📚 Module Ecosystem
 
-Toad comes with a rich set of optional modules:
+The [module manifest](../modules/module.json) selects the native extensions built in this repository.
 
 | Module | Description | Documentation |
 |--------|-------------|---------------|
-| `mapper` | Class-first JSON/YAML/XML serialization through Salts DataBind parser APIs | [mapper README](../modules/mapper/README.md) |
 | `ta` | Technical analysis indicators (`ta.*`) | [TA/finance cheatsheet](api/ta_fin_cheatsheet.md) |
 | `fin` | Risk metrics and strategy helpers (`strategy.*`) | [TA/finance cheatsheet](api/ta_fin_cheatsheet.md) |
-| `ts` | Time-series helpers (`ts.*`) | [module source](../modules/ts/) |
+| `ts` | Time-series helpers (`ts.*`) | [module source](../modules/fin/src/mod_timeseries.c) |
 | built-in vectors | Vector operations; no import required | [vector cheatsheet](api/vec_cheatsheet.md) |
 | `net` | HTTP/1, HTTP/2 and WebSocket clients | [task/network guide](advanced/tasks.md) |
-| `db` | TurboDB::Orm connections, CFlow commands and typed queries | [db README](../modules/db/README.md) |
-| `img` | Image handles and pixel/image operations | [image README](../modules/img/README.md) |
-| `crypto`, `hash` | Cryptography and hashing | [API reference](api/api-reference.md) |
-| `os` | Platform information, shell-free child processes, logging, service and power management | [os README](../modules/os/README.md) |
 
 ---
 
@@ -126,13 +124,13 @@ Toad comes with a rich set of optional modules:
 
 ### Project Structure
 ```
-tScript/
+Toad/
 ├── engine/          # Core parser, interpreter, built-in modules
-├── script/    # Host API, MIR JIT, script runtime
-├── modules/         # Built-in and plugin modules
-├── docs/            # Documentation (you are here)
-└── tests/           # Test suite
+├── script/          # Host API, AST plans, tasks and workers
+├── modules/         # Native plugin modules
+├── examples/        # Scripts and native examples
+└── docs/            # Documentation
 ```
 
-This checkout does not currently include repository-level licensing metadata;
-resolve licensing before redistributing source or binaries.
+See [the native tests](../script/test/README.md) for validation and benchmark commands.
+First-party code uses the [Apache License 2.0](../LICENSE). See [third-party notices](../THIRD_PARTY_NOTICES.md) for bundled components.

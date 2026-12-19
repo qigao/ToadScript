@@ -24,7 +24,7 @@
       "test": {
         "name": "toad_script_cli_reports_batch_errors",
         "tool": "python",
-        "args": ["$moduledir/verify_cli_errors.py", "${artifact:toad}", "$moduledir/invalid.toad"],
+        "args": ["$moduledir/verify_cli_errors.py", "${artifact:toad}", "$moduledir/invalid.toad", "$root/examples/typed_pipeline.toad"],
         "labels": ["toad_script", "cli"]
       }
     }

@@ -20,7 +20,12 @@ typedef struct ts_cflow_lowered_pipeline {
   size_t kernel_binding_capacity;
   bool has_reduce_seed;
   bool executable;
+  /* Distinguish incompatible annotations from a shape owned by a provider. */
+  bool invalid_contract;
 } ts_cflow_lowered_pipeline_t;
+
+/* A scoped receiver named "stream" takes precedence over the namespace. */
+bool ts_cflow_is_stream_namespace(toad_env_t *env, const toad_node_t *receiver);
 
 /*
  * Lower the first graphable Toad pipeline slice into a CFlow Surface
@@ -32,7 +37,7 @@ typedef struct ts_cflow_lowered_pipeline {
  *   reduce(previous, seed, fn)
  *
  * The analysis path retains Toad's explicit reduce seed AST for
- * diagnostics. Executable lowering binds MIR callables and materializes a
+ * diagnostics. Executable lowering binds AST callables and materializes a
  * literal numeric reduce seed through CFlow's canonical seeded fold.
  */
 bool ts_cflow_lower_pipeline(const toad_node_t *expr,
@@ -41,23 +46,23 @@ bool ts_cflow_lower_pipeline(const toad_node_t *expr,
 
 /*
  * Runtime graphability analysis uses the current Toad context only to
- * resolve a variable source's concrete collection shape. It does not bind MIR
+ * resolve a variable source's concrete collection shape. It does not bind AST
  * kernels or execute the graph. This keeps runtime type admission explicit
  * without treating toad_node_t.inferred_type as semantic authority.
  */
 bool ts_cflow_lower_pipeline_runtime_analysis(
-    toad_script_ctx_t *runtime_ctx, const toad_node_t *expr,
+    toad_script_ctx_t *runtime_ctx, toad_env_t *env, const toad_node_t *expr,
     ts_cflow_lowered_pipeline_t *out, const char **error);
 
 /*
  * Lower the same graphable slice while binding every supported script lambda
- * to a Toad-owned MIR kernel. MAP/FILTER are unary kernels; REDUCE is a
+ * to a Toad-owned AST kernel. MAP/FILTER are unary kernels; REDUCE is a
  * binary kernel and uses CFlow's owned typed seed. The first executable reduce
  * slice accepts numeric literal seeds (including unary +/-) and rejects dynamic
  * seed expressions explicitly. This API never falls back to analysis-only
  * callables.
  */
-bool ts_cflow_lower_pipeline_executable(toad_script_ctx_t *runtime_ctx,
+bool ts_cflow_lower_pipeline_executable(toad_script_ctx_t *runtime_ctx, toad_env_t *env,
                                         const toad_node_t *expr,
                                         ts_cflow_lowered_pipeline_t *out,
                                         const char **error);

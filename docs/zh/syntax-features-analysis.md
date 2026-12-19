@@ -4,13 +4,13 @@
 
 ## 语言定位
 
-Toad 已经从表达式求值器演进为一门动态类型脚本语言。它的语法风格接近 JavaScript/C/Go 的混合体：
+Toad 是一门支持渐进类型检查的嵌入式脚本语言，语法接近 TypeScript。
 
 - C/JavaScript 风格块结构：`{ ... }`
 - 动态类型变量：`var` / `let` / 隐式赋值
 - 函数声明：`function name(args) { ... }`
 - 现代表达式语法：箭头函数、解构、spread、optional chaining、pipe
-- class/interface OOP：类、接口、继承、`super`、访问控制、重载
+- 类和接口支持泛型、继承、`super`、访问控制、访问器及重载。
 
 主要适用场景是宿主嵌入式脚本、数据处理、量化金融和插件扩展，而不是独立应用运行时。
 
@@ -39,7 +39,8 @@ let y = 2;
 z = 3;
 ```
 
-当前 `var` 与 `let` 等价。`const` 创建只读变量：
+`var` 属于函数或脚本作用域。`let` 和 `const` 属于块作用域。
+读取尚未初始化的块级声明会报错。`const` 需要初始值。
 
 ```javascript
 const PI = 3.14159;
@@ -115,6 +116,10 @@ for (x in [10, 20, 30]) {
     print(x);
 }
 ```
+
+`for`、`while`、`do...while` 和 `switch` 支持一个或多个标签。
+`break name` 可以跳出指定语句，`continue name` 只能指向循环。
+活动标签不能重名，跳转不能跨越函数边界。数值 Wasm 编译会拒绝带标签的跳转。
 
 分支与异常：
 
@@ -227,53 +232,62 @@ var ok = s instanceof Shape;
 
 当前 OOP 约束：
 
-- 不支持属性式 getter/setter；使用普通 `get()` / `set(value)` 方法。
+- [属性访问器](language-guide.md#属性访问器)支持实例、静态成员、接口及 `super`。
+  普通 `get()` 与 `set(value)` 仍可作为方法名。
 - `_name` 私有约定仍保留兼容，但新代码应优先使用显式 `private` / `protected`。
-- JIT/MIR 通过 runtime helper lowering 执行 OOP；不支持形式报错，不静默回退到解释器。
+- 实例、静态方法及 `super` 通过 AST 和共享调用帧执行。整数优先选择精确的 `int64` 重载。
 
-## Mapper 模块
+[泛型类与方法](language-guide.md#泛型类与方法)支持构造参数推断、类型约束、
+继承时的实参替换、访问器和静态泛型方法。类型信息跟随实例、闭包和
+暂停的生成器，在同一个上下文中换一份脚本后仍然可用。
 
-模块通过 `import("name")` 加载，函数以命名空间暴露：
+## 模块与类
 
-```javascript
-import("mapper");
+当前[模块清单](../../modules/module.json)包含金融、时间序列和网络插件。
+脚本通过 `import("name")` 加载插件，按命名空间调用函数。
+宿主可以使用[类的 DataBind 元数据](../../script/src/databind/class_databind.h)
+处理结构化值。计算属性不占用存储字段。
 
-class Order { id: int64; total: number; }
-var row = mapper.read_json(Order, json_text);
-var output = mapper.write_yaml(row);
-```
+## 语法、验证和执行
 
-`mapper` 使用 class 字段声明作为唯一类型来源，支持 JSON/YAML/XML 的读取和写回。
-读取时拒绝 JSON/YAML 未声明字段和类型不匹配值；缺少字段保留 class 默认值。
+解析器生成 AST，作用域和类型检查通过后交给解释器执行。
+`toad_script_run`、有界缓存入口和 `toad_script_exec` 共用求值语义。
+独立编译计划可以依次在不同上下文中执行。浏览器 AOT 只接收独立数值函数。
 
-## MIR 解释器与 JIT 一致性
-
-Toad 当前对外执行模型是“全部 MIR”：同一份 AST 经过验证后 lowering 到 MIR，再选择 MIR 解释器或 MIR JIT 执行。语法分析应区分三层：
-
-- grammar 能解析
-- MIR lowering 能覆盖
-- MIR 解释器与 MIR JIT 能保持同一语义
-
-当前策略是：MIR lowering 对不支持的形式应报错，不能绕开 MIR pipeline。OOP 相关语法通过 MIR lowering 与 runtime helper 执行，已覆盖主线类、实例、继承、`super`、接口 identity 和方法分派。
+- [类型注解与枚举](language-guide.md#类型注解与枚举)涵盖结构化记录、泛型、
+  字面量联合、交叉类型、映射类型、条件类型、可选元组元素和运行时检查。
+- [类型谓词](language-guide.md#类型谓词)支持按实参位置收窄分支和数组筛选结果。
+  [断言函数](language-guide.md#断言函数)在正常返回时验证条件并收窄类型。
+  [解构赋值](language-guide.md#解构赋值)支持只读取同步生成器前缀以及关闭迭代器。
+- [声明宿主输入](language-guide.md#声明宿主输入)使用 `declare const`，
+  支持一条声明列出多个输入。同一份计划执行时会检查当前上下文的值。
+- [声明宿主函数](language-guide.md#声明宿主函数)支持内联 `declare function`，
+  调用前校验展开后的实际参数，调用后检查结果。
+- [泛型回调与条件返回类型](language-guide.md#泛型回调与条件返回类型)支持在调用时
+  计算签名中的条件、记录工具和映射类型，并从数组元素推断回调类型参数。
+- [模板字面量类型与泛型键](language-guide.md#模板字面量类型与泛型键)支持从事件名提取字段名、
+  批量改变键的大小写，并用 `K extends keyof T` 约束 `T[K]`。
+- [迭代与异步任务](language-guide.md#迭代与异步任务)说明同步与异步生成器、
+  `for await...of`、表达式、计算键与解构默认值中的 `yield`、提前关闭和任务所有权。
+- [变量声明](language-guide.md#变量声明)支持同一声明中的多个名字和解构，
+  [传统循环](language-guide.md#for-循环)支持多项初始化、更新及独立的迭代闭包。
+- [集合类型](language-guide.md#集合类型)提供显式输入、映射结果和累加器类型。
+  [链式任务](../advanced/tasks.md#回调类型与所有权)按实际分支检查异步回调完成后的结果。
+- [测试和性能基准](../../script/test/README.md)分别检查解析、执行、
+  生命周期、错误路径与四个执行入口的结果和耗时。
 
 ## 不应宣称完成的语法
 
 以下能力目前不应当作为已完成语法宣传：
 
-- `yield` / generator，grammar 中仍标为暂时禁用
-- 属性式 getter/setter
 - 包管理器、REPL、调试器、profiler 等工具链能力
 
 ## 结论
 
-Toad 当前语法可以概括为：
-
-> 动态类型、JS-like、面向数值和数据处理的脚本语言，具备现代表达式语法、函数式管道、结构化控制流、模块系统，以及较完整的 class/interface OOP。
-
-下一阶段语法层面更适合补齐：
-
-- 错误栈和调试体验
-- grammar、language guide、测试之间的一致性清理
+当前能力覆盖渐进类型检查、词法闭包、结构化控制流、同步与异步生成器、集合操作、
+模块及类。签名中的类型运算支持按调用参数选择条件分支、`infer` 类型提取和 `as` 键重映射。
+递归别名与接口支持通过字段、数组、元组或字典构造有限数据，递归边须保持类型实参。
+独立声明文件仍超出这个子集。
 
 `async function` 已支持 Task 调度。调用返回
 `AsyncHandle`，`await` 消费句柄并取得结果，或在等待方抛出任务异常。
