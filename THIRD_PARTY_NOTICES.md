@@ -7,7 +7,6 @@ upstream license terms continue to apply.
 | Component | Repository path | Upstream license | Notes |
 | --- | --- | --- | --- |
 | CRoaring | `vendor/croar/` | Apache-2.0 OR MIT | Both license notices are embedded in the amalgamated source. |
-| MIR | `qigao/vcpkg-cache` port `mir-jit` (upstream MIR v1.0.0) | MIT | External vcpkg dependency linked through canonical `MIR::MIR`; MIR source is not vendored in Toad. |
 | libecc | `vendor/turbo_crypto/libecc/` | BSD-2-Clause OR GPL-2.0-or-later | Toad selects the BSD license for redistribution. See `vendor/turbo_crypto/libecc/LICENSE`. |
 | Monocypher | `vendor/turbo_crypto/monocypher/` | BSD-2-Clause OR CC0-1.0 | License notice is embedded in the upstream source headers. |
 | sha-2 (SHA-256) | `vendor/turbo_crypto/sha2/` | Unlicense OR 0BSD | Derived from `amosnier/sha-2`; upstream license copied to `vendor/turbo_crypto/sha2/LICENSE.md`. |
