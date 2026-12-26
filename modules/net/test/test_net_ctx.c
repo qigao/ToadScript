@@ -3,6 +3,7 @@
  * @brief Tests for net_ctx — context lifecycle and helpers.
  */
 #include "net_ctx.h"
+#include <toad/script.h>
 #include <toad/module.h>
 #include "tinytest.h"
 #include <string.h>
@@ -197,6 +198,10 @@ spec("net_ctx") {
             check_equal(result.data.number, 1.0);
             check_equal(ctx->error_msg, "");
             toad_value_destroy(&result);
+        }
+
+        it("returns NULL task token outside managed tasks") {
+            check_null(toad_script_current_task_token());
         }
     }
 }

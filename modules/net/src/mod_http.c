@@ -801,7 +801,7 @@ static toad_value_t fn_http_post(size_t argc, toad_value_t *args, toad_env_t *en
 /* == Script functions: WebSocket ========================================= */
 
 static const void *net_ws_owner(void) {
-  return NULL;
+  return toad_script_current_task_token();
 }
 
 static toad_value_t fn_ws_connect(size_t argc, toad_value_t *args, toad_env_t *env,
