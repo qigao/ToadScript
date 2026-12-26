@@ -1,5 +1,50 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-26 彻底去有栈化：无栈 VM 协程 + 轻量事件循环（S1–S3，零 ABI 变更）
+
+- **架构与设计文档**：新增 [docs/architecture/stackless-vm-runtime.md](docs/architecture/stackless-vm-runtime.md)，
+  同步更新 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)、[docs/advanced/tasks.md](docs/advanced/tasks.md)、
+  [docs/advanced/timers.md](docs/advanced/timers.md)、[docs/architecture/toad-executor-runtime.md](docs/architecture/toad-executor-runtime.md)
+  及 [docs/grammar.md](docs/grammar.md)。
+- **S1（VM 栈帧瘦身 + 引擎无栈异步协程状态机，提交 `9d7ca14`）**：
+  - `engine/src/vm/vm_exec.c` + `engine/src/runtime.c`：将 `vm_run_engine_inner` ~20 KiB 局部栈缓冲移至
+    根环境堆复用 `vm_exec_scratch_t`（带 `in_use` 重入回退）；`llvm-objdump` 实测栈帧由 `0x4db8`（19,896 B + `___chkstk_ms`）
+    降至 **`0x368`（872 B，0 次 `___chkstk_ms`）**。
+  - `engine/src/generator.c` + `engine/include/toad/detail/evaluation.h` + `engine/src/iterator.c`：新增
+    `toad_async_coro_create`、`toad_generator_set_stackless_await`、`toad_coro_step`（返回
+    `TOAD_STEP_ERROR`/`DONE`/`YIELDED`/`AWAITING`），支持 `async function` 与 `async function*`
+    在表达式内 `await`、`for await`、`yield`/`yield*` 与 `return <AsyncHandle>` 处无栈挂起。
+- **S2（轻量懒启动事件循环 + 彻底移除 `coro_executor` / `minicoro`，提交 `287f277`）**：
+  - 新增 `script/src/event_loop.{h,c}`（按需懒启动单线程事件循环、侵入式 FIFO 就绪队列 + $O(\log N)$
+    二进制最小堆定时器）；纯同步脚本上下文零后台线程。
+  - 重写 `script/src/task.c`、`script/src/timer.c`、`script/src/worker_pool.{h,c}`、`script/src/worker_mod.{h,c}`、
+    `script/src/script.c`、`script/src/internal.h`、`script/module.json`：代码库 `script/`、`engine/`、`modules/`
+    对 `coro_executor` / `minicoro` 引用归零；`task.sleep(ms)`、`task.yield()`、`task.join(id)` 改为返回
+    `Promise`（`AsyncHandle`）并须配合 `await`（在顶层、`async` 函数和 `task.spawn` 中均可使用），
+    使用独立等待槽 `[capacity .. 2*capacity-1]` 避免挤占用户任务容量配额；迁移全部测试与 4 个 `.toad` 示例。
+  - 踩坑记录：
+    1. `async function*` 在 `TOAD_STEP_AWAITING` 恢复时，`generator_step` 需用 `state->awaiting_resume`
+       区分内部 `await` 恢复与外部 `next(arg)` 传参，避免对 `return Promise.resolve('done')` 误用 `TNext` 类型检查；
+    2. `try_suspend_on_awaitable` 与 `on_job_ready` 必须在入 `TS_TASK_WAITING` 前（及获取 `env_mutex` 后）
+       复检 `j->cancelled` 并及时取消/自动释放内部等待原语，防止取消竞态导致定时器残留或槽位滞留。
+- **S3（Micro-VM 无栈协程 `toad_vm_coro_state_t` + `VM_OP_YIELD`）**：
+  - `engine/src/vm/{vm_internal.h,vm_compile.c,vm_exec.c}` + `engine/src/generator.c` + `engine/src/internal.h`：
+    为标量 `function*` / `async function*`（`TOAD_NODE_GENERATOR_FUNCTION` / `TOAD_NODE_FUNCTION_EXPRESSION`）
+    编译 `VM_OP_YIELD` 字节码块（`chunk->is_generator = 1, chunk->is_func = 0`），运行时以紧凑
+    `toad_vm_coro_state_t`（16B 头 + `num_regs * 16B`，典型 80–256 B，零 AST 帧分配、零 `vm_scratch`）
+    直接分派，不支持特性透明回退 AST 并保留 `TOAD_VM_ENABLED` / `toad_vm_set_enabled(0)` 开关等价性。
+  - 踩坑记录：生成器函数 AST 节点类型为 `TOAD_NODE_GENERATOR_FUNCTION`（非 `TOAD_NODE_FUNCTION_DEFINITION`），
+    且必须保持 `chunk->is_func = 0` 避免 `toad_vm_exec_func` 误将生成器调用当作普通函数直接求值。
+- **验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）**：
+  - `slate test --preset tests`：**63/63 通过**；`slate build --preset release`：通过（0 告警）；
+  - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+  - `bench_script_ast`（S2 -> S3 对比，`exec_ast` / `exec (compiled)`）：
+    - `Generator Iteration (1k yields)`：`227.7 -> 101.6 us` p50（**2.24×**，均值 `0.267 -> 0.104 ms` **2.58×**）
+    - `Generator Expressions (1k resumes)`：`958.4 -> 460.2 us` p50（**2.08×**，均值 `1.048 -> 0.461 ms` **2.27×**，较 M4 提速 **5.33×**）
+    - `Async Generator (64 yields)`：均值 `0.825 -> 0.513 ms`（**1.61×**，零 `minicoro` 栈）
+    - `Typed Session Reuse`：`221.9 -> 197.1 ms`（10k 次，`20.07 -> 19.42 us` p50，**1.13×**）
+  - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
+
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径
 
 - **轻量 16B 标量寄存器 Micro-VM（M1–M4，零 ABI 变更）**：

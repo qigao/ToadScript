@@ -153,6 +153,7 @@ toad_func_t *toad_class_resolve_vm_method(toad_class_t *start_class,
                                           size_t argc, toad_class_t *caller_class,
                                           const toad_node_t *receiver_node);
 
+struct toad_vm_coro_state_s;
 void toad_vm_compile_tree(toad_node_t *root);
 int toad_vm_exec_loop(const struct toad_bc_chunk_s *chunk, toad_env_t *env,
                       toad_value_t *out);
@@ -160,6 +161,12 @@ int toad_vm_exec_func(const struct toad_bc_chunk_s *chunk, toad_func_t *func,
                       toad_instance_t *receiver,
                       size_t argc, const toad_value_t *args,
                       toad_env_t *caller_env, toad_value_t *out);
+struct toad_vm_coro_state_s *toad_vm_coro_create(const struct toad_bc_chunk_s *chunk,
+                                                 toad_env_t *frame);
+int toad_vm_coro_step(struct toad_vm_coro_state_s *coro, toad_value_t input,
+                      const toad_type_t *contract, toad_env_t *caller, toad_value_t *out);
+void toad_vm_coro_destroy(struct toad_vm_coro_state_s *coro);
+size_t toad_vm_coro_bytes(const struct toad_vm_coro_state_s *coro);
 void toad_vm_set_enabled(int enabled);
 int toad_vm_is_enabled(void);
 

@@ -3468,5 +3468,70 @@ suite("toad_grammar") {
             toad_free(root);
             toad_env_free(&env);
         }
+
+        it("matches AST interpreter for stackless Micro-VM generators across yield, send, return, and throw") {
+            const char *src =
+                "function* items(n: number): Generator<number> {\n"
+                "  for (let i = 0; i < n; i++) { if (i % 2 == 0) yield i; }\n"
+                "}\n"
+                "function* collect(n: number): Generator<number, number, number> {\n"
+                "  let total = 0;\n"
+                "  for (let i = 0; i < n; i++) { total += (yield i * 2); }\n"
+                "  return total;\n"
+                "}\n"
+                "let s1 = 0;\n"
+                "for (let x of items(20)) s1 += x;\n"
+                "let it = collect(10);\n"
+                "let step = it.next();\n"
+                "for (let j = 0; j < 10; j++) step = it.next(step.value + 1);\n"
+                "let s2 = step.value;\n"
+                "let it2 = items(10);\n"
+                "let first = it2.next().value;\n"
+                "let closed = it2.return(99);\n"
+                "let after_close = it2.next().done ? 1 : 0;\n"
+                "let it3 = items(10);\n"
+                "it3.next();\n"
+                "let caught = 0;\n"
+                "try { it3.throw(7); } catch (e) { caught = e; }\n"
+                "s1 * 10000 + s2 * 100 + first + (closed.done ? closed.value : 0) + after_close + caught;\n";
+
+            double ref = 0.0, vm_res = 0.0;
+            for (int mode = 0; mode < 2; ++mode) {
+                toad_vm_set_enabled(mode);
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(env.aborted, 0);
+                double val = value_to_double(r);
+                toad_value_destroy(&r);
+                if (mode == 0) ref = val; else vm_res = val;
+                toad_free(root);
+                toad_env_free(&env);
+            }
+            toad_vm_set_enabled(1);
+            check_true(fabs(vm_res - ref) < 1e-9);
+
+            /* Yielded type mismatch must still throw identically in VM mode */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                const char *bad =
+                    "function* bad(): Generator<int64> { let x: any = 1.5; yield x; }\n"
+                    "bad().next();\n";
+                toad_node_t *root = toad_parse(bad, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+        }
     }
 }

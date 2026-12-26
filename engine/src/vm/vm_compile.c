@@ -64,6 +64,8 @@ typedef struct {
     uint8_t call_count;
     uint8_t is_func;
     uint8_t is_method;
+    uint8_t is_generator;
+    uint8_t send_prim;
     uint8_t allow_upvals;
     const char *func_name;
 
@@ -983,6 +985,24 @@ static void vm_compile_expr(vm_compiler_t *c, const toad_node_t *node, uint8_t d
         case TOAD_NODE_NULL:
             vm_emit_load_const(c, dst, vm_reg_null());
             return;
+        case TOAD_NODE_YIELD: {
+            if (!c->is_generator || node->data.yield_expr.delegate || c->send_prim == VM_PRIM_ANY) {
+                c->failed = 1;
+                return;
+            }
+            uint8_t saved_top = c->reg_top;
+            uint8_t vreg;
+            if (node->data.yield_expr.value) {
+                int vt = 0;
+                vreg = vm_compile_operand(c, node->data.yield_expr.value, &vt);
+            } else {
+                vreg = vm_alloc_reg(c);
+                vm_emit_load_const(c, vreg, vm_reg_null());
+            }
+            vm_emit(c, VM_INS_ABC(VM_OP_YIELD, dst, vreg, 0), node);
+            c->reg_top = saved_top;
+            return;
+        }
         case TOAD_NODE_VARIABLE: {
             if (toad_ambient_read(node)) { c->failed = 1; return; }
             const char *name = node->data.variable.name;
@@ -1703,6 +1723,28 @@ static void vm_compile_stmt(vm_compiler_t *c, const toad_node_t *node,
         case TOAD_NODE_MEMBER_SET:
             vm_compile_member_set(c, node, want_val, dst);
             return;
+        case TOAD_NODE_YIELD: {
+            if (!c->is_generator || node->data.yield_expr.delegate) {
+                c->failed = 1;
+                return;
+            }
+            if (want_val && c->send_prim == VM_PRIM_ANY) {
+                c->failed = 1;
+                return;
+            }
+            uint8_t saved_top = c->reg_top;
+            uint8_t vreg;
+            if (node->data.yield_expr.value) {
+                int vt = 0;
+                vreg = vm_compile_operand(c, node->data.yield_expr.value, &vt);
+            } else {
+                vreg = vm_alloc_reg(c);
+                vm_emit_load_const(c, vreg, vm_reg_null());
+            }
+            vm_emit(c, VM_INS_ABC(VM_OP_YIELD, want_val ? dst : 255u, vreg, 0), node);
+            c->reg_top = saved_top;
+            return;
+        }
         case TOAD_NODE_FLOW: {
             int ftype = node->data.flow.type;
             if (ftype == toad_TOKEN_RETURN) {
@@ -1713,7 +1755,7 @@ static void vm_compile_stmt(vm_compiler_t *c, const toad_node_t *node,
                     rreg = vm_compile_operand(c, node->data.flow.value, &rt);
                 } else {
                     rreg = vm_alloc_reg(c);
-                    vm_emit_load_const(c, rreg, vm_reg_num(0.0));
+                    vm_emit_load_const(c, rreg, c->is_generator ? vm_reg_null() : vm_reg_num(0.0));
                 }
                 vm_emit(c, VM_INS_ABC(VM_OP_RETURN, rreg, 0, 0), node);
                 c->reg_top = saved_top;
@@ -1781,6 +1823,8 @@ static inline void vm_compiler_init(vm_compiler_t *c, mem_pool_t *arena,
     c->call_count = 0;
     c->is_func = is_func;
     c->is_method = is_method;
+    c->is_generator = 0;
+    c->send_prim = VM_PRIM_ANY;
     c->allow_upvals = allow_upvals;
     c->func_name = func_name;
     c->local_count = 0;
@@ -2156,6 +2200,135 @@ static toad_bc_chunk_t *vm_compile_func(toad_node_t *fn_node) {
                                fn_node->data.func_def.arg_count, 0);
 }
 
+static toad_bc_chunk_t *vm_compile_generator(toad_node_t *fn_node) {
+    if (!fn_node || (fn_node->type != TOAD_NODE_FUNCTION_DEFINITION &&
+                     fn_node->type != TOAD_NODE_GENERATOR_FUNCTION &&
+                     fn_node->type != TOAD_NODE_FUNCTION_EXPRESSION))
+        return NULL;
+    toad_node_t *body = fn_node->data.func_def.body;
+    if (!body || body->type != TOAD_NODE_BLOCK || !body->arena ||
+        !body->data.block.is_generator || body->data.block.has_var ||
+        body->data.block.has_named_functions || body->type_args != NULL)
+        return NULL;
+
+    size_t argc = fn_node->data.func_def.arg_count;
+    toad_node_t **params = fn_node->data.func_def.arg_params;
+    if (argc > TOAD_VM_MAX_PARAMS) return NULL;
+
+    uint8_t yield_prim = VM_PRIM_ANY;
+    uint8_t ret_prim = VM_PRIM_ANY;
+    uint8_t send_prim = VM_PRIM_ANY;
+    const toad_type_t *ann = body->annotation;
+    if (ann) {
+        if (toad_is_guard(ann)) return NULL;
+        const toad_type_t *y_type = ann->children;
+        const toad_type_t *r_type = y_type ? y_type->next : NULL;
+        const toad_type_t *n_type = r_type ? r_type->next : NULL;
+        if (y_type && !vm_classify_prim_contract(y_type, &yield_prim)) return NULL;
+        if (r_type) {
+            if (r_type->kind == TOAD_TYPE_NAME && !r_type->children && !r_type->result &&
+                r_type->name && strcmp(r_type->name, "void") == 0) {
+                ret_prim = VM_PRIM_VOID;
+            } else if (!vm_classify_prim_contract(r_type, &ret_prim)) {
+                return NULL;
+            }
+        }
+        if (n_type && !vm_classify_prim_contract(n_type, &send_prim)) return NULL;
+    }
+
+    vm_compiler_t c;
+    vm_compiler_init(&c, body->arena, 1, 0, 0, fn_node->data.func_def.name);
+    c.is_generator = 1;
+    c.send_prim = send_prim;
+
+    const char *param_names[TOAD_VM_MAX_PARAMS] = {0};
+    for (size_t i = 0; i < argc; ++i) {
+        toad_node_t *p = params ? params[i] : NULL;
+        if (!p || p->type != TOAD_NODE_VARIABLE || !p->data.variable.name ||
+            p->optional_parameter)
+            return NULL;
+        uint8_t pprim = VM_PRIM_ANY;
+        if (!vm_classify_prim_contract(p->annotation, &pprim)) return NULL;
+        int lidx = vm_reserve_local(&c, p->data.variable.name, 0, p->annotation);
+        if (lidx < 0 || c.failed) return NULL;
+        c.locals[lidx].is_uninitialized = 0;
+        param_names[i] = p->data.variable.name;
+    }
+
+    c.last_reg = vm_alloc_reg(&c);
+    if (c.failed) return NULL;
+
+    int saved_locals = c.local_count;
+    uint8_t saved_top = c.reg_top;
+    int pushed = body->data.block.has_lexical_declarations;
+    if (pushed) {
+        c.scope_depth++;
+        vm_prescan_block_lexicals(&c, body);
+    }
+    for (size_t i = 0; i < body->data.block.count && !c.failed; ++i)
+        vm_compile_stmt(&c, body->data.block.statements[i], 0, c.last_reg);
+    if (pushed) c.scope_depth--;
+    c.local_count = saved_locals;
+    c.reg_top = saved_top;
+
+    if (c.failed) return NULL;
+    if (c.code_count == 0 || VM_OP(c.code[c.code_count - 1]) != VM_OP_RETURN) {
+        vm_emit_load_const(&c, c.last_reg, vm_reg_null());
+        vm_emit(&c, VM_INS_ABC(VM_OP_RETURN, c.last_reg, 0, 0), body);
+    }
+    if (c.failed || c.code_count == 0 || c.ext_count > 0 || c.vec_count > 0 ||
+        c.obj_count > 0 || c.field_count > 0 || c.call_count > 0)
+        return NULL;
+
+    mem_pool_t *arena = body->arena;
+    toad_bc_chunk_t *chunk = (toad_bc_chunk_t *)mem_alloc(arena, sizeof(toad_bc_chunk_t));
+    if (!chunk) return NULL;
+    memset(chunk, 0, sizeof(*chunk));
+
+    chunk->code = (uint32_t *)mem_alloc(arena, c.code_count * sizeof(uint32_t));
+    if (!chunk->code) return NULL;
+    memcpy(chunk->code, c.code, c.code_count * sizeof(uint32_t));
+    chunk->code_count = c.code_count;
+
+    if (c.const_count > 0) {
+        chunk->consts = (toad_reg_t *)mem_alloc(arena, c.const_count * sizeof(toad_reg_t));
+        if (!chunk->consts) return NULL;
+        memcpy(chunk->consts, c.consts, c.const_count * sizeof(toad_reg_t));
+        chunk->const_count = c.const_count;
+    }
+    if (c.for_meta_count > 0) {
+        chunk->for_meta = (toad_vm_for_meta_t *)mem_alloc(arena, c.for_meta_count * sizeof(toad_vm_for_meta_t));
+        if (!chunk->for_meta) return NULL;
+        memcpy(chunk->for_meta, c.for_meta, c.for_meta_count * sizeof(toad_vm_for_meta_t));
+        chunk->num_for_meta = c.for_meta_count;
+    }
+    if (c.site_count > 0) {
+        chunk->sites = (toad_vm_site_t *)mem_alloc(arena, c.site_count * sizeof(toad_vm_site_t));
+        if (!chunk->sites) return NULL;
+        memcpy(chunk->sites, c.sites, c.site_count * sizeof(toad_vm_site_t));
+        chunk->site_count = c.site_count;
+    }
+
+    uint32_t entry_nodes = vm_count_ast_nodes(body);
+    if (entry_nodes == 0) entry_nodes = 1;
+    if (entry_nodes > UINT16_MAX) entry_nodes = UINT16_MAX;
+
+    chunk->root_node = body;
+    chunk->ret_contract = body->annotation;
+    for (size_t i = 0; i < argc; ++i) chunk->param_names[i] = param_names[i];
+    chunk->math_mask = c.math_mask;
+    chunk->entry_nodes = (uint16_t)entry_nodes;
+    chunk->num_regs = c.max_regs;
+    chunk->last_reg = c.last_reg;
+    chunk->is_func = 0;
+    chunk->is_generator = 1;
+    chunk->param_count = (uint8_t)argc;
+    chunk->yield_prim = yield_prim;
+    chunk->ret_prim = ret_prim;
+    chunk->send_prim = send_prim;
+    return chunk;
+}
+
 static toad_bc_chunk_t *vm_compile_method(toad_node_t *method_node) {
     if (!method_node || method_node->type != TOAD_NODE_METHOD) return NULL;
     if (method_node->data.method.is_static || method_node->data.method.is_abstract) return NULL;
@@ -2213,24 +2386,32 @@ static void vm_compile_walk(toad_node_t *node) {
             vm_compile_walk(node->data.try_catch.catch_body);
             vm_compile_walk(node->data.try_catch.finally_body);
             return;
+        case TOAD_NODE_GENERATOR_FUNCTION:
         case TOAD_NODE_FUNCTION_DEFINITION:
             if (node->data.func_def.body &&
-                node->data.func_def.body->type == TOAD_NODE_BLOCK &&
-                !node->data.func_def.body->data.block.is_generator &&
-                !node->data.func_def.body->data.block.is_async_body) {
-                toad_bc_chunk_t *fchunk = vm_compile_func(node);
-                if (fchunk)
-                    node->data.func_def.body->data.block.bytecode = fchunk;
-                /* Also compile inner loops for AST fallback (e.g. non-scalar callers) */
-                vm_compile_walk(node->data.func_def.body);
+                node->data.func_def.body->type == TOAD_NODE_BLOCK) {
+                if (node->data.func_def.body->data.block.is_generator) {
+                    toad_bc_chunk_t *gchunk = vm_compile_generator(node);
+                    if (gchunk) node->data.func_def.body->data.block.bytecode = gchunk;
+                } else if (!node->data.func_def.body->data.block.is_async_body) {
+                    toad_bc_chunk_t *fchunk = vm_compile_func(node);
+                    if (fchunk)
+                        node->data.func_def.body->data.block.bytecode = fchunk;
+                    /* Also compile inner loops for AST fallback (e.g. non-scalar callers) */
+                    vm_compile_walk(node->data.func_def.body);
+                }
             }
             return;
         case TOAD_NODE_FUNCTION_EXPRESSION:
             if (node->data.func_def.body &&
-                node->data.func_def.body->type == TOAD_NODE_BLOCK &&
-                !node->data.func_def.body->data.block.is_generator &&
-                !node->data.func_def.body->data.block.is_async_body)
-                vm_compile_walk(node->data.func_def.body);
+                node->data.func_def.body->type == TOAD_NODE_BLOCK) {
+                if (node->data.func_def.body->data.block.is_generator) {
+                    toad_bc_chunk_t *gchunk = vm_compile_generator(node);
+                    if (gchunk) node->data.func_def.body->data.block.bytecode = gchunk;
+                } else if (!node->data.func_def.body->data.block.is_async_body) {
+                    vm_compile_walk(node->data.func_def.body);
+                }
+            }
             return;
         case TOAD_NODE_CLASS_DEF:
             vm_compile_walk(node->data.class_def.constructor);

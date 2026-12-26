@@ -66,11 +66,15 @@ The frontend is implemented by `engine`:
   release), `src/class.c` (class/instance metadata with epoch-validated method, field-sync, and
   slot-entry caches), `src/oop.c` (access checks, class definition/instantiation, accessors,
   Promises), and `src/methods.c` (built-in type member/method dispatchers).
-- Async/Promise scheduling in `script/src/task.c` uses deferred combinator activation
-  (`deferred_wait`/`deferred_ready`) for non-generator Promise combinators (`.then`/`.catch`/`.finally`,
-  `Promise.all`/`allSettled`/`race`/`any`), avoiding parked coroutines while waiting on upstream
-  handles, draining ready host continuations inline in FIFO order on `await`, and flushing any
-  un-awaited ready continuations to `ctx->executor` when releasing or suspending the context lock.
+- Async/Promise scheduling in `script/src/task.c`, `script/src/timer.c`, and `script/src/event_loop.c`
+  runs on a lazy-started single-threaded stackless event loop (FIFO ready queue + $O(\log N)$ binary
+  min-heap, with zero `coro_executor` / `minicoro` native stack switching). `async function`,
+  `async function*`, `task.spawn`, and `Promise` combinators step stacklessly via `toad_coro_step`
+  (`engine/src/generator.c`) and scalar Micro-VM coroutines (`toad_vm_coro_state_t` + `VM_OP_YIELD`
+  in `engine/src/vm/{vm_compile.c,vm_exec.c}`). `task.sleep(ms)`, `task.yield()`, and `task.join(id)`
+  return `Promise` (`AsyncHandle`) values requiring `await`. Deferred combinator activation
+  (`deferred_wait`/`deferred_ready`) drains ready host continuations inline in FIFO order on `await`,
+  and flushes un-awaited ready continuations to `ctx->event_loop` when releasing or suspending `env_mutex`.
 
 The parser builds and folds syntax. The script layer manages prepared programs
 and the engine evaluates nodes.

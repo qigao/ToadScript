@@ -170,10 +170,11 @@ typedef enum {
     /* Flat CallInfo VM->VM function/method/super call */
     VM_OP_CALL_VM,       /* A=dst, B=call_site_idx, C=arg_base */
 
-    /* Type & update validation, exit */
+    /* Type & update validation, yield, exit */
     VM_OP_CHECK_NUM,     /* A=reg : verify INT or NUM (for ++/-- update) */
     VM_OP_CHECK_EXT_TYPE,/* A=val_reg, B=ext_idx : verify outer binding contract */
     VM_OP_CHECK_PRIM,    /* A=val_reg, B=prim_kind : verify local primitive contract */
+    VM_OP_YIELD,         /* A=dst_reg (255=discard), B=val_reg : suspend coroutine */
     VM_OP_RETURN,        /* A=val_reg : writeback + env->flow = RETURN */
     VM_OP_HALT,          /* A=last_reg : writeback + return R[A] */
 
@@ -270,6 +271,7 @@ typedef struct toad_bc_chunk_s {
     const toad_type_t *ret_contract;
     const toad_type_t *param_contracts[TOAD_VM_MAX_PARAMS];
     const toad_node_t *param_sites[TOAD_VM_MAX_PARAMS];
+    const char *param_names[TOAD_VM_MAX_PARAMS];
     uint32_t code_count;
     uint32_t init_nodes;
     uint32_t math_mask;     /* Bitmask of toad_fast_math_id_t used by chunk */
@@ -286,12 +288,25 @@ typedef struct toad_bc_chunk_s {
     uint8_t last_reg;
     uint8_t is_func;
     uint8_t is_method;
+    uint8_t is_generator;
     uint8_t is_generic;
     uint8_t param_count;
     uint8_t has_param_contracts;
     uint8_t ret_prim;
+    uint8_t yield_prim;
+    uint8_t send_prim;
     uint8_t param_prims[TOAD_VM_MAX_PARAMS];
 } toad_bc_chunk_t;
+
+typedef struct toad_vm_coro_state_s {
+    const toad_bc_chunk_t *chunk;
+    uint32_t pc;
+    uint8_t resume_dst; /* 255 when yielded result is discarded */
+    uint8_t started;
+    uint8_t num_regs;
+    uint8_t pad;
+    toad_reg_t regs[];
+} toad_vm_coro_state_t;
 
 static inline toad_reg_t vm_reg_null(void) {
     toad_reg_t r = { .tag = TOAD_REG_NULL };
