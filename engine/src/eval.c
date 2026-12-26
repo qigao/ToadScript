@@ -814,6 +814,11 @@ toad_value_t toad_eval(const toad_node_t *node, toad_env_t *env) {
             return zero;
         }
         case TOAD_NODE_WHILE: {
+            if (node->data.while_loop.bytecode && env) {
+                toad_value_t vm_out;
+                if (toad_vm_exec_loop(node->data.while_loop.bytecode, env, &vm_out))
+                    return vm_out;
+            }
             toad_gc_window_t window = toad_gc_begin(env);
             toad_value_t last_val = zero;
             const toad_node_t *body = node->data.while_loop.body;
@@ -1511,6 +1516,7 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_dispatch_node(const toad_node_t *nod
             toad_node_t *definition = toad_node_copy(node, &scope->arena);
             if (!definition || !definition->data.func_def.body)
                 return throw_error(env, node, "failed to copy function definition");
+            toad_vm_compile_tree(definition);
             if (!curr) {
                 curr = (toad_func_t*)calloc(1, sizeof(toad_func_t));
                 if (!curr || !(curr->name = strdup(name))) {
@@ -1985,6 +1991,11 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_block(const toad_node_t *node, toad_
 }
 
 static TOAD_EVAL_NOINLINE toad_value_t eval_for(const toad_node_t *node, toad_env_t *env) {
+    if (node->data.for_loop.bytecode && env) {
+        toad_value_t vm_out;
+        if (toad_vm_exec_loop(node->data.for_loop.bytecode, env, &vm_out))
+            return vm_out;
+    }
     const toad_node_t *init_node = node->data.for_loop.init;
     int lexical = env && eval_for_lexical(init_node);
     toad_env_t *child = NULL, *parent = env;

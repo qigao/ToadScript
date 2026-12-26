@@ -14,6 +14,7 @@
 
 const toad_module_t *toad_module_string(void);
 const toad_module_t *toad_module_math(void);
+extern void toad_vm_set_enabled(int enabled);
 
 /* Helper to convert toad_value_t to double (handles INTEGER, NUMBER and BOOL) */
 static double value_to_double(toad_value_t val) {
@@ -2579,6 +2580,729 @@ suite("toad_grammar") {
                         7124.0);
             toad_free(root);
             toad_env_free(&env);
+        }
+
+        it("compiles hot loops into arena-owned bytecode and clears pointers on AST copy") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_env_add_module(&env, toad_module_math());
+            char err[256] = {0};
+
+            const char *src =
+                "let sum: number = 0;\n"
+                "for (let i = 0; i < 10; i += 1) { sum += i; }\n"
+                "sum;\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_node_t *for_node = root->data.block.statements[1];
+            check_equal(for_node->type, TOAD_NODE_FOR);
+            check_not_null(for_node->data.for_loop.bytecode);
+
+            mem_pool_t copy_arena;
+            check_equal(mem_init(&copy_arena, 4096), 0);
+            toad_node_t *copied = toad_node_copy(root, &copy_arena);
+            check_not_null(copied);
+            check(copied->data.block.statements[1]->data.for_loop.bytecode == NULL);
+
+            toad_value_t res = toad_eval(root, &env);
+            check_equal(res.type, TOAD_VAL_INTEGER);
+            check_equal(res.data.integer, (int64_t)45);
+
+            mem_destroy(&copy_arena);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+
+        it("matches AST semantics on overflow, div-by-zero, bounds, limits, COW vectors, and math shadowing") {
+            char err[256] = {0};
+
+            /* 1. int64 overflow fail-fast with exact intermediate outer writeback */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "let x = 9223372036854775806;\n"
+                    "let steps = 0;\n"
+                    "for (let i = 0; i < 5; i += 1) { x = x + 1; steps += 1; }\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                check_not_null(strstr(env.error_msg, "overflow"));
+                toad_value_t steps = toad_env_get(&env, "steps");
+                check_equal(steps.type, TOAD_VAL_INTEGER);
+                check_equal(steps.data.integer, (int64_t)1);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 2. 0-iteration loop must NOT create unwritten inner outer variables */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "for (i = 0; i < 0; i += 1) { never_created = 42; }\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type, TOAD_VAL_NUMBER);
+                check_equal(r.data.number, 0.0);
+                check_equal(toad_env_has(&env, "i"), 1);
+                check_equal(toad_env_has(&env, "never_created"), 0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 3. Fast math shadowing must fall back instead of calling C sin() */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                toad_env_add_module(&env, toad_module_math());
+                const char *src =
+                    "function sin(x) { return 100 + x; }\n"
+                    "let total = 0;\n"
+                    "for (let i = 0; i < 4; i += 1) { total += sin(i); }\n"
+                    "total;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number,
+                            406.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 4. Shared vector copy-on-write must NOT mutate aliased original */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "let a = [1, 2, 3, 4];\n"
+                    "let b = a;\n"
+                    "for (let i = 0; i < 4; i += 1) { b[i] += 10; }\n"
+                    "a[0] * 100 + b[0];\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number,
+                            111.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 5. Exact max_loop_iterations boundary and VM toggle parity */
+            {
+                const char *src =
+                    "let sum = 0;\n"
+                    "for (let i = 0, j = 9; i < 10; i++, j--) {\n"
+                    "  if (i % 3 == 0) continue;\n"
+                    "  sum += i * 2 + j;\n"
+                    "}\n"
+                    "sum;\n";
+                double vm_val = 0.0, ast_val = 0.0;
+                for (int mode = 0; mode < 2; ++mode) {
+                    toad_vm_set_enabled(mode == 0 ? 1 : 0);
+                    toad_env_t env;
+                    toad_env_init(&env);
+                    env.max_loop_iterations = 10;
+                    toad_node_t *root = toad_parse(src, 0);
+                    check_not_null(root);
+                    check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                    toad_value_t r = toad_eval(root, &env);
+                    check_equal(env.aborted, 0);
+                    check_equal(env.flow, toad_FLOW_NORMAL);
+                    double v = r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number;
+                    if (mode == 0) vm_val = v; else ast_val = v;
+                    toad_free(root);
+                    toad_env_free(&env);
+                }
+                toad_vm_set_enabled(1);
+                check_equal(vm_val, ast_val);
+
+                /* Exceeding max_loop_iterations by 1 must abort cleanly */
+                toad_env_t env;
+                toad_env_init(&env);
+                env.max_loop_iterations = 9;
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.aborted, 1);
+                check_not_null(strstr(env.error_msg, "Loop iteration limit"));
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 6. Hash-map rehash during outer writeback preserves all existing bindings */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "v1=1; v2=2; v3=3; v4=4; v5=5; v6=6;\n"
+                    "for (k = 0; k < 5; k += 1) {\n"
+                    "  v1 += k; v2 += k; v3 += k; v4 += k; v5 += k; v6 += k;\n"
+                    "  n1 = k; n2 = k + 1; n3 = k + 2; n4 = k + 3;\n"
+                    "}\n"
+                    "v1 + v2 + v3 + v4 + v5 + v6 + k + n1 + n2 + n3 + n4;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* (1..6)=21 + 6*10=60 -> 81; k=5; n1..n4=4+5+6+7=22 => 108 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number,
+                            108.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+        }
+
+        it("accelerates VM->VM function calls, recursion, deep stack delegation, contracts, and rebinding") {
+            char err[256] = {0};
+
+            /* 1. Multi-level calls + recursion + mutual recursion + block.bytecode copy clear */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "function dbl(x) { return x * 2; }\n"
+                    "function quad(x) { return dbl(dbl(x)); }\n"
+                    "function fib(n) { if (n <= 1) return n; return fib(n - 1) + fib(n - 2); }\n"
+                    "function is_even(n) { if (n == 0) return true; return is_odd(n - 1); }\n"
+                    "function is_odd(n) { if (n == 0) return false; return is_even(n - 1); }\n"
+                    "let total = 0;\n"
+                    "for (let i = 0; i < 10; i += 1) { total += quad(i); }\n"
+                    "total + fib(12) + (is_even(10) ? 1 : 0) + (is_odd(9) ? 1 : 0);\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                check_not_null(root->data.block.statements[0]->data.func_def.body->data.block.bytecode);
+
+                mem_pool_t copy_arena;
+                check_equal(mem_init(&copy_arena, 4096), 0);
+                toad_node_t *copied = toad_node_copy(root, &copy_arena);
+                check_not_null(copied);
+                check(copied->data.block.statements[0]->data.func_def.body->data.block.bytecode == NULL);
+                mem_destroy(&copy_arena);
+
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* quad(0..9)=4*45=180; fib(12)=144; 1+1=2 => 326 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number,
+                            326.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 2. Deep recursion beyond inline VM stack (128) delegates cleanly, and max_recursion aborts */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                env.max_recursion = 200;
+                const char *src =
+                    "function countdown(n) { if (n <= 0) return 0; return countdown(n - 1) + 1; }\n"
+                    "let acc = 0;\n"
+                    "for (let i = 0; i < 2; i += 1) { acc += countdown(150); }\n"
+                    "acc;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.aborted, 0);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number,
+                            300.0);
+                toad_free(root);
+                toad_env_free(&env);
+
+                /* Exceeding max_recursion aborts cleanly */
+                toad_env_init(&env);
+                env.max_recursion = 20;
+                root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.aborted, 1);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 3. Typed param & return contracts enforced at runtime inside CALL_VM */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *bad_param =
+                    "function need_num(x: number): number { return x + 1; }\n"
+                    "let s = 0;\n"
+                    "let flag: any = true;\n"
+                    "for (let i = 0; i < 3; i += 1) { s += need_num(flag); }\n";
+                toad_node_t *root = toad_parse(bad_param, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *bad_ret =
+                    "function bad_ret(x: any): number { return x; }\n"
+                    "let s = 0;\n"
+                    "let flag: any = true;\n"
+                    "for (let i = 0; i < 3; i += 1) { s += bad_ret(flag); }\n";
+                root = toad_parse(bad_ret, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 4. Rebinding a function between runs observes the new definition */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src1 =
+                    "function f(x) { return x + 1; }\n"
+                    "let sum = 0;\n"
+                    "for (let i = 0; i < 5; i += 1) { sum += f(i); }\n"
+                    "sum;\n";
+                const char *src2 =
+                    "function f(x) { return x * 10; }\n"
+                    "let sum2 = 0;\n"
+                    "for (let i = 0; i < 5; i += 1) { sum2 += f(i); }\n"
+                    "sum2;\n";
+                toad_node_t *r1 = toad_parse(src1, 0);
+                toad_node_t *r2 = toad_parse(src2, 0);
+                check_not_null(r1);
+                check_not_null(r2);
+                check_equal(toad_validate(r1, &env, err, sizeof(err)), 0);
+                check_equal(toad_validate(r2, &env, err, sizeof(err)), 0);
+                toad_value_t v1 = toad_eval(r1, &env);
+                toad_value_t v2 = toad_eval(r2, &env);
+                check_equal(v1.type == TOAD_VAL_INTEGER ? (double)v1.data.integer : v1.data.number, 15.0);
+                check_equal(v2.type == TOAD_VAL_INTEGER ? (double)v2.data.integer : v2.data.number, 100.0);
+                toad_free(r2);
+                toad_free(r1);
+                toad_env_free(&env);
+            }
+        }
+
+        it("accelerates OOP field IC, instance methods, super calls, and preserves OOP contracts") {
+            char err[256] = {0};
+
+            /* 1. Direct field R/W, method field mutation, multi-instance dispatch, super calls,
+             *    plus verifying method bytecode is populated and cleared on toad_node_copy. */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "class Counter {\n"
+                    "  value: number;\n"
+                    "  constructor(v) { this.value = v; }\n"
+                    "  bump(d) { this.value = this.value + d; return this.value; }\n"
+                    "}\n"
+                    "class Base {\n"
+                    "  base: number;\n"
+                    "  constructor(b) { this.base = b; }\n"
+                    "  calc(x) { return this.base + x; }\n"
+                    "}\n"
+                    "class Child extends Base {\n"
+                    "  constructor(b) { super(b); }\n"
+                    "  calc(x) { return super.calc(x) + 1; }\n"
+                    "}\n"
+                    "let c = new Counter(0.0);\n"
+                    "let a = new Child(2.0);\n"
+                    "let b = new Child(10.0);\n"
+                    "let sum = 0;\n"
+                    "for (let i = 0; i < 10; i += 1) {\n"
+                    "  c.value = c.value + 1;\n"
+                    "  sum += c.value + c.bump(1) + a.calc(i) + b.calc(i);\n"
+                    "}\n"
+                    "sum;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+
+                /* Verify Counter.bump method bytecode was compiled and cleared on copy */
+                toad_node_t *cls_counter = root->data.block.statements[0];
+                check_equal(cls_counter->type, TOAD_NODE_CLASS_DEF);
+                toad_node_t *bump_node = NULL;
+                for (size_t m = 0; m < cls_counter->data.class_def.method_count; ++m) {
+                    toad_node_t *mn = cls_counter->data.class_def.methods[m];
+                    if (mn && mn->type == TOAD_NODE_METHOD && mn->data.method.name &&
+                        strcmp(mn->data.method.name, "bump") == 0) {
+                        bump_node = mn;
+                        break;
+                    }
+                }
+                check_not_null(bump_node);
+                check_not_null(bump_node->data.method.body->data.block.bytecode);
+
+                mem_pool_t copy_arena;
+                check_equal(mem_init(&copy_arena, 8192), 0);
+                toad_node_t *copied = toad_node_copy(root, &copy_arena);
+                check_not_null(copied);
+                toad_node_t *c_cls = copied->data.block.statements[0];
+                for (size_t m = 0; m < c_cls->data.class_def.method_count; ++m) {
+                    toad_node_t *mn = c_cls->data.class_def.methods[m];
+                    if (mn && mn->type == TOAD_NODE_METHOD && mn->data.method.body &&
+                        mn->data.method.body->type == TOAD_NODE_BLOCK) {
+                        check(mn->data.method.body->data.block.bytecode == NULL);
+                    }
+                }
+                mem_destroy(&copy_arena);
+
+                /* Compare VM vs AST oracle */
+                toad_value_t r_vm = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+
+                toad_env_t env_ast;
+                toad_env_init(&env_ast);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+
+                double d_vm = r_vm.type == TOAD_VAL_INTEGER ? (double)r_vm.data.integer : r_vm.data.number;
+                double d_ast = r_ast.type == TOAD_VAL_INTEGER ? (double)r_ast.data.integer : r_ast.data.number;
+                check_equal(d_vm, d_ast);
+                /* i=0..9: c.value steps (1,2),(3,4),...,(19,20) => sum(1..20)=210;
+                 * a.calc(i)=i+3 => 75; b.calc(i)=i+11 => 155; total = 440 */
+                check_equal(d_vm, 440.0);
+
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env);
+            }
+
+            /* 2. Field type mismatch on SETFIELD_IC throws exact Toad field error; null allowed */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *bad_write =
+                    "class Box { value: number = 0; }\n"
+                    "let b = new Box();\n"
+                    "let flag: any = true;\n"
+                    "for (let i = 0; i < 3; i += 1) { b.value = flag; }\n";
+                toad_node_t *root = toad_parse(bad_write, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *null_write =
+                    "class Box { value: number = 5; }\n"
+                    "let b = new Box();\n"
+                    "for (let i = 0; i < 2; i += 1) { b.value = null; }\n"
+                    "b.value == null ? 1 : 0;\n";
+                root = toad_parse(null_write, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 1.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 3. Private field/method access denial & readonly field write denial */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *priv_field =
+                    "class Secret { private x: number = 7; }\n"
+                    "let s = new Secret();\n"
+                    "let sum = 0;\n"
+                    "for (let i = 0; i < 3; i += 1) { sum += s.x; }\n";
+                toad_node_t *root = toad_parse(priv_field, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *priv_method =
+                    "class Secret { private step(v) { return v + 1; } }\n"
+                    "let s = new Secret();\n"
+                    "let sum = 0;\n"
+                    "for (let i = 0; i < 3; i += 1) { sum += s.step(i); }\n";
+                root = toad_parse(priv_method, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *ro_write =
+                    "class Fixed { readonly v: number = 3; }\n"
+                    "let f = new Fixed();\n"
+                    "for (let i = 0; i < 2; i += 1) { f.v = i; }\n";
+                root = toad_parse(ro_write, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *ro_read =
+                    "class Fixed { readonly v: number = 3; }\n"
+                    "let f = new Fixed();\n"
+                    "let sum = 0;\n"
+                    "for (let i = 0; i < 5; i += 1) { sum += f.v; }\n"
+                    "sum;\n";
+                root = toad_parse(ro_read, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 15.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 4. Getter/setter property fallback & deep method recursion overflow delegation */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                env.max_recursion = 200;
+                const char *src =
+                    "class PropBox {\n"
+                    "  _v: number = 0;\n"
+                    "  get value() { return this._v * 2; }\n"
+                    "  set value(x) { this._v = x; }\n"
+                    "  countdown(n) { if (n <= 0) return this._v; return this.countdown(n - 1) + 1; }\n"
+                    "}\n"
+                    "let p = new PropBox();\n"
+                    "let sum = 0;\n"
+                    "for (let i = 1; i <= 4; i += 1) { p.value = i; sum += p.value; }\n"
+                    "sum + p.countdown(140);\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* sum = 2*(1+2+3+4) = 20; countdown(140) with _v=4 => 144; total = 164 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 164.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+        }
+
+        it("accelerates vector callbacks, closure upvalues, getters/setters, and scalar generics") {
+            char err[256] = {0};
+
+            /* 1. Vector sequence batch VM: filter/map/reduce/every/some/find/findIndex + upvalue + non-numeric map promotion */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "let data = [1, 2, 3, 4, 5, 6];\n"
+                    "let fee = 10;\n"
+                    "let s = data.filter((x: number) => x % 2 === 0)\n"
+                    "            .map((x: number) => x + fee)\n"
+                    "            .reduce((acc: number, x: number) => acc + x, 0);\n"
+                    "let allPos = data.every((x: number) => x > 0) ? 1 : 0;\n"
+                    "let hasFive = data.some((x: number) => x === 5) ? 1 : 0;\n"
+                    "let fVal = data.find((x: number) => x > 3);\n"
+                    "let fIdx = data.findIndex((x: number) => x > 3);\n"
+                    "let flags = data.map((x: number) => x > 3);\n"
+                    "s + allPos + hasFive + (fVal ?? 0) + fIdx + (flags[5] ? 1 : 0);\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* s=(2+10)+(4+10)+(6+10)=42; +1+1+4+3+1 = 52 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 52.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 2. Closure upvalues: counter, shared upvalue between closures, and loop-ext alias fallback */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "function makePair() {\n"
+                    "  let n = 0;\n"
+                    "  return [() => ++n, () => --n];\n"
+                    "}\n"
+                    "let pair = makePair();\n"
+                    "let inc = pair[0];\n"
+                    "let dec = pair[1];\n"
+                    "let total = 0;\n"
+                    "for (let i = 0; i < 10; i++) { total += inc(); }\n"
+                    "for (let i = 0; i < 4; i++) { total += dec(); }\n"
+                    "let shared = 0;\n"
+                    "let bump = () => ++shared;\n"
+                    "for (let i = 0; i < 5; i++) { shared += 1; bump(); }\n"
+                    "total + shared;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* inc 1..10 = 55; dec 9,8,7,6 = 30; shared = 10 => 95 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 95.0);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 3. Compiled getter/setter ++/-- + read-only property rejection + setter type error */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "class Counter {\n"
+                    "  private n = 0;\n"
+                    "  get value(): number { return this.n; }\n"
+                    "  set value(next: number) { this.n = next; }\n"
+                    "}\n"
+                    "let box = new Counter();\n"
+                    "let postSum = 0;\n"
+                    "for (let i = 0; i < 5; i++) { postSum += box.value++; }\n"
+                    "let preSum = 0;\n"
+                    "for (let i = 0; i < 3; i++) { preSum += ++box.value; }\n"
+                    "postSum + preSum + box.value;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* postSum=0+1+2+3+4=10; preSum=6+7+8=21; box.value=8 => 39 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 39.0);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *ro_prop =
+                    "class ReadOnlyProp { get v(): number { return 7; } }\n"
+                    "let p = new ReadOnlyProp();\n"
+                    "for (let i = 0; i < 2; i++) { p.v = i; }\n";
+                root = toad_parse(ro_prop, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 4. Monomorphized scalar generics: identity, conditional return, generic method,
+             *    multiple instantiations, and runtime contract error */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                const char *src =
+                    "function id<T>(v: T): T { return v; }\n"
+                    "function cond<T>(v: T): T extends number ? number : string { return v; }\n"
+                    "class Holder<T> {\n"
+                    "  constructor(public value: T) {}\n"
+                    "  read<U>(x: U): U { return x; }\n"
+                    "}\n"
+                    "let h = new Holder<number>(1);\n"
+                    "let sum: number = 0;\n"
+                    "for (let i = 0; i < 10; i++) {\n"
+                    "  let ok = id<boolean>(i % 2 === 0);\n"
+                    "  sum += id(i) + cond(i) + h.read<number>(i) + (ok ? 1 : 0);\n"
+                    "}\n"
+                    "sum;\n";
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                /* 3 * sum(0..9) + 5 = 3 * 45 + 5 = 140 */
+                check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 140.0);
+                toad_free(root);
+                toad_env_free(&env);
+
+                toad_env_init(&env);
+                const char *bad_gen =
+                    "function id<T>(v: T): T { return v; }\n"
+                    "let flag: any = true;\n"
+                    "let s = 0;\n"
+                    "for (let i = 0; i < 2; i++) { s += id<number>(flag); }\n";
+                root = toad_parse(bad_gen, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+        }
+
+        it("handles small-object inline storage, deletion, long keys, and hash upgrade") {
+            toad_value_t obj = toad_val_object();
+            check_equal(toad_map_count(&obj), (size_t)0);
+
+            /* 1. Inline short keys + overwrite + delete in small mode */
+            check_equal(toad_map_set(&obj, "a", toad_val_int(1)), 0);
+            check_equal(toad_map_set(&obj, "b", toad_val_num(2.5)), 0);
+            check_equal(toad_map_set(&obj, "very_long_property_key_exceeding_24_bytes",
+                                     toad_val_str(vstr_from_cstr("hello"))), 0);
+            check_equal(toad_map_set(&obj, "d", toad_val_bool(1)), 0);
+            check_equal(toad_map_count(&obj), (size_t)4);
+            check_equal(toad_map_has(&obj, "b"), 1);
+            check_equal(toad_map_get(&obj, "a").data.integer, (int64_t)1);
+
+            /* Overwrite existing inline key and delete middle slot (shifts long key + inline key) */
+            check_equal(toad_map_set(&obj, "a", toad_val_int(10)), 0);
+            check_equal(toad_map_get(&obj, "a").data.integer, (int64_t)10);
+            check_equal(toad_map_delete(&obj, "b"), 1);
+            check_equal(toad_map_delete(&obj, "missing"), 0);
+            check_equal(toad_map_count(&obj), (size_t)3);
+            check_equal(toad_map_has(&obj, "b"), 0);
+            check_equal(toad_map_has(&obj, "very_long_property_key_exceeding_24_bytes"), 1);
+            check_equal(toad_map_get(&obj, "d").data.boolean, 1);
+
+            /* Iterate in small mode */
+            size_t iter_count = 0;
+            toad_map_iter_t it = toad_map_iter_begin(&obj);
+            const char *k = NULL;
+            toad_value_t v;
+            while (toad_map_iter_next(&it, &k, &v)) {
+                check_not_null(k);
+                ++iter_count;
+            }
+            check_equal(iter_count, (size_t)3);
+
+            /* 2. Upgrade from small mode (4 keys) to hash mode (5+ keys) */
+            check_equal(toad_map_set(&obj, "e", toad_val_int(5)), 0);
+            check_equal(toad_map_count(&obj), (size_t)4);
+            check_equal(toad_map_set(&obj, "f", toad_val_int(6)), 0);
+            check_equal(toad_map_count(&obj), (size_t)5);
+            check_equal(toad_map_get(&obj, "a").data.integer, (int64_t)10);
+            check_equal(toad_map_get(&obj, "d").data.boolean, 1);
+            check_equal(toad_map_get(&obj, "e").data.integer, (int64_t)5);
+            check_equal(toad_map_get(&obj, "f").data.integer, (int64_t)6);
+            toad_value_t long_val = toad_map_get(&obj, "very_long_property_key_exceeding_24_bytes");
+            check_equal(long_val.type, TOAD_VAL_STRING);
+            check_equal(vstr_eq(long_val.data.string, vstr_from_cstr("hello")), true);
+            check_equal(toad_map_delete(&obj, "e"), 1);
+            check_equal(toad_map_count(&obj), (size_t)4);
+
+            toad_value_destroy(&obj);
         }
     }
 }

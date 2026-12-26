@@ -1,5 +1,56 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径
+
+- **轻量 16B 标量寄存器 Micro-VM（M1–M4，零 ABI 变更）**：
+  - 新增 `engine/src/vm/{vm_internal.h, vm_compile.c, vm_exec.c}` 并注册于 `engine/module.json`；
+    编译产物为不可变 32 位三地址指令块，归属 `ast->arena`（`toad_node_copy` 清空 `bytecode` 保证
+    `test_script_worker_pool` 并发安全）；提供 `TOAD_VM_ENABLED` / `toad_vm_set_enabled()` 开关。
+  - **M1（标量循环 + 向量 + 数学）**：16B 拆箱 `toad_reg_t`、融合 `FORPREP_I`/`FORLOOP_I`、
+    `VEC_GET_F`/`VEC_SET_F`/`VEC_ADD_F`（COW 校验）与 `MATH1`/`MATH_MIN`/`MATH_MAX`。
+  - **M2（扁平调用栈）**：512 寄存器栈（8 KB）+ 128 层 `CallInfo` 栈、`CALL_VM`、顶层直入
+    `toad_vm_exec_func`、超深递归回退 `eval_call_frame` 并同步配额与安全点。
+  - **M3（OOP 内联缓存）**：`GETFIELD_IC`/`SETFIELD_IC`（含 `cmeta_bool` 同步、只读与类型契约校验）、
+    实例方法 `CALL_METHOD` 与 `super.method` `CALL_SUPER`。
+  - **M4（序列/闭包/访问器/标量泛型）**：`toad_vm_exec_vector_seq` + 栈上瞬态块批量执行向量回调；
+    `GETUPVAL`/`SETUPVAL`/`CALL_FREE` 闭包上值读写与变量闭包调用（`closure_pool` 懒堆分配避免栈帧
+    `_chkstk` 开销）；编译 OOP `get`/`set` 属性访问器与 `++`/`--`（新增 `VM_PRIM_VOID`）；调用点单态化
+    标量泛型函数与方法（`is_generic`、`vm_bind_resolved_contracts`）。
+  - 踩坑记录：
+    - `body->data.block.is_readonly_body` 为只读纯函数标记（非禁止编译），`bind_receiver` 对所有普通
+      `function` 均为 1，均不得误拦截；
+    - `toad_bind_contract` 对裸 `TOAD_TYPE_PARAMETER` 不触发投影，需在绑定后显式 `vm_resolve_type_param`；
+    - 带泛型形参的方法以 `"name:U"` 形式注册，需用 `toad_class_lookup_method` + `arg_count` 匹配（排除跨继承重载）。
+- **非标量运行期快路径（小对象/序列/生成器）**：
+  - `engine/src/map.c`：`toad_map_storage_t` 内联 4 槽短键（`< 24` 字节）与懒初始化 `mem_pool_t`/`hash_map_t`，
+    第 5 键原子升级至 CSTL 哈希表；纯标量键值零 pool 分配；`engine/test/test_engine.c` 补充小对象增删/长键/
+    迭代/升级回归，`script/test/test_script_basics.c` OOM 压测循环上限由 200 调至 400 以匹配减半后的小对象内存占用。
+  - `engine/src/sequence.c` + `engine/src/runtime.c` + `engine/src/var_inline.h`：`sequence_sorted` 与 `Array.from`
+    接入 `toad_seq_fast_begin/call/end`，支持只读函数借用对象/字符串实参，并在空 arena 时零拷贝移动返回自有对象。
+  - `engine/src/generator.c`：每生成器 16 槽直映 `contains_yield` 缓存（消除递归复制 128B `toad_node_t`）、
+    帧/表达式复用池去除整块 `memset`（~450–650B/次）与标量值直返快路径。
+- **验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）**：
+  - `slate test --preset tests`：**63/63 通过**；`slate build --preset release`：通过（0 告警）；
+  - `slate test --preset asan-tests`（12 个核心/OOP/AST/limits/task/worker 目标，`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`）：
+    **12/12 通过，0 ASan 错误**；`codegraph sync .` 已同步。
+  - `bench_script_ast`（48 项完整套跑总时长 `1m44s (Base) -> 52s (Ph7) -> 11s`，`exec (compiled)` p50）：
+    - `Pure Loop (100k)`：`26,395.9 -> 9,298.2 (Ph7) -> 326.1 us`（**28.5× vs Ph7 / 80.9× vs Base**）
+    - `Math sqrt (10k)`：`5,113.2 -> 1,911.9 -> 55.2 us`（**34.6× / 92.6×**）
+    - `Vector Access (10k)`：`3,352.7 -> 1,780.9 -> 67.9 us`（**26.2× / 49.4×**）
+    - `Function Calls (10k)`：`5,597.2 -> 2,768.0 -> 171.1 us`（**16.2× / 32.7×**）
+    - `OOP Method Calls (10k)`：`7,810.4 -> 3,782.6 -> 264.8 us`（**14.3× / 29.5×**）
+    - `OOP Inherited Method Calls (100k)`：`101,014.4 -> 47,873.8 -> 2,840.2 us`（**16.9× / 35.6×**）
+    - `Generic Identity / Conditional / Method (1k)`：`403–458 (Ph7) -> 25.0 / 25.5 / 31.2 us`（**14.7–16.8×**）
+    - `Getter and Setter Updates (1k)`：`1,210.8 -> 617.5 -> 43.9 us`（**14.1× / 27.6×**）
+    - `Closure Updates (1k)`：`593.3 -> 229.4 -> 37.4 us`（**6.1× / 15.9×**）
+    - `Typed Array Callbacks (1k)`：`731.9 -> 220.5 -> 44.8 us`（**4.9× / 16.3×**）
+    - `Stable Callback Sort (64 records)`：`1,359.4 -> 829.7 (M4) -> 183.8 us`（**4.5× vs M4 / 7.4× vs Base**，内存 `239 KB -> 86 KB`）
+    - `Generator Expressions (1k resumes)`：`2,453.5 (M4) -> 888.6 us`（**2.76×**）
+    - `Recursive Records (128 walks)`：`1,008.7 (M4) -> 422.3 us`（**2.39×**）
+    - `Generic Callback Pipeline (128 inputs)`：`717.7 (M4) -> 312.3 us`（**2.30×**）
+    - `Batched Async Generator (8 x 8)`：`957.5 (M4) -> 434.1 us`（**2.21×**）
+  - 未验证范围：本机无 `cl.exe` 与 `emcc`，MSVC（`switch` 分派路径）、Linux/macOS/Android 与 `wasm-tests` 待 CI 覆盖。
+
 ## 2026-12-25 Native ABI v4 与 AST 运行时重构
 
 - **瘦身 `toad_value_t`（ABI v4）**：64 位下 `sizeof(toad_value_t)` 由 88 字节压缩至

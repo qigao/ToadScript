@@ -318,7 +318,7 @@ spec("toad_script_basics") {
       /* Exceed max_context_bytes via list/map container storage. */
       check((toad_script_run(
                  ctx,
-                 "for (i = 10; i < 200; i = i + 1) { bag.push(map { payload: repeat(\"b\", 256) }); }")) ==
+                 "for (i = 10; i < 400; i = i + 1) { bag.push(map { payload: repeat(\"b\", 256) }); }")) ==
             (-1));
       check((toad_script_get_error_code(ctx)) == (TOAD_SCRIPT_ERROR_OOM));
       /* Exhausted context must also reject toad_script_run_and_print. */

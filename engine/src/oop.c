@@ -510,6 +510,7 @@ toad_value_t eval_class_def_node(const toad_node_t *node, toad_env_t *env) {
     toad_class_set_interface(klass, node->data.class_def.is_interface);
     toad_node_t *definition = toad_node_copy(node, &class_closure->arena);
     if (!definition) return throw_error(env, node, "Cannot copy class definition");
+    toad_vm_compile_tree(definition);
     toad_class_link_definition(klass, definition);
     node = definition;
     toad_type_t *shape = toad_class_interfaces(node);

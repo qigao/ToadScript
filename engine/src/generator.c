@@ -10,7 +10,13 @@ static const toad_value_t empty = {.type = TOAD_VAL_NULL};
 /* A loop body, assignment, binary operation and yield can share the
  * same four allocations on the next iteration. Keep only cleared storage
  * and never retain variable-size argument arrays or suspended writes. */
-enum { SPARE_FRAMES = 4, SPARE_OPERANDS = 2 };
+enum { SPARE_FRAMES = 4, SPARE_OPERANDS = 2, YIELD_CACHE_SIZE = 16 };
+typedef struct {
+    const toad_node_t *node;
+    uint8_t value_mode;
+    uint8_t result;
+} yield_cache_entry_t;
+
 typedef struct {
     toad_coroutine_t header;
     int is_async;
@@ -18,7 +24,22 @@ typedef struct {
     size_t count;
     toad_generator_frame_t *frames[SPARE_FRAMES];
     toad_generator_expression_t *expressions[SPARE_OPERANDS];
+    yield_cache_entry_t yield_cache[YIELD_CACHE_SIZE];
 } generator_t;
+
+static inline int gen_is_inline_scalar(toad_value_type_t type) {
+    return type == TOAD_VAL_NUMBER || type == TOAD_VAL_INTEGER ||
+           type == TOAD_VAL_BOOL || type == TOAD_VAL_NULL;
+}
+
+static inline toad_value_t gen_clone_value(toad_value_t value, toad_env_t *env) {
+    if (gen_is_inline_scalar(value.type)) {
+        value.storage = NULL;
+        value.ownership = TOAD_VALUE_OWNED;
+        return value;
+    }
+    return toad_value_clone_to_env(value, env);
+}
 
 int eval_generator_is_async(const toad_coroutine_t *g) {
     return g && ((const generator_t *)g)->is_async;
@@ -65,7 +86,7 @@ static int push_frame(toad_coroutine_t *g, const toad_node_t *node, toad_env_t *
     if (!node || env->aborted || env->flow != toad_FLOW_NORMAL) return 0;
     generator_t *state = (generator_t *)g;
     toad_generator_frame_t *frame = state->count ? state->frames[--state->count]
-                                                : calloc(1, sizeof(*frame));
+                                                : malloc(sizeof(*frame));
     if (!frame) {
         env->aborted = 1;
         snprintf(env->error_msg, sizeof(env->error_msg), "Cannot allocate generator frame");
@@ -73,8 +94,21 @@ static int push_frame(toad_coroutine_t *g, const toad_node_t *node, toad_env_t *
     }
     frame->base.node = (toad_node_t *)node;
     frame->base.next = g->frames;
+    frame->base.block_index = 0;
     frame->active = env;
+    frame->scope = NULL;
+    frame->iterator.collection = empty;
+    frame->iterator.exhausted = 1;
+    frame->iterator.values = 0;
+    frame->expression = NULL;
+    frame->pattern = NULL;
+    frame->destination = NULL;
+    frame->pending_flow = toad_FLOW_NORMAL;
     frame->pending = empty;
+    frame->phase = 0;
+    frame->loop_inputs = 0;
+    frame->error_line = 0;
+    frame->error_column = 0;
     g->frames = &frame->base;
     return 1;
 }
@@ -210,11 +244,33 @@ static int contains_yield(const toad_node_t *node, const toad_node_t *site, int 
     if (node->type == TOAD_NODE_INDEX_SET &&
         (contains_yield(node->data.index_access.array, site, 1) ||
          contains_yield(node->data.index_access.index, site, 1))) return 1;
-    toad_node_t view = *node;
-    generator_inputs_t in = inputs_of(&view, value);
+    generator_inputs_t in = inputs_of((toad_node_t *)node, value);
     for (size_t i = 0; i < in.count + in.item_count; ++i)
         if (contains_yield(*input_at(&in, i), site, 1)) return 1;
     return 0;
+}
+
+static int contains_yield_cached(generator_t *state, const toad_node_t *node, int value) {
+    if (!node) return 0;
+    switch (node->type) {
+        case TOAD_NODE_NUMBER:
+        case TOAD_NODE_INTEGER:
+        case TOAD_NODE_VARIABLE:
+        case TOAD_NODE_STRING:
+        case TOAD_NODE_NULL:
+        case TOAD_NODE_THIS: return 0;
+        case TOAD_NODE_YIELD: return 1;
+        default: break;
+    }
+    size_t slot = (((uintptr_t)node >> 4) ^ ((uintptr_t)value * 7u)) & (YIELD_CACHE_SIZE - 1);
+    yield_cache_entry_t *entry = &state->yield_cache[slot];
+    if (entry->node == node && entry->value_mode == (uint8_t)value)
+        return entry->result;
+    int result = contains_yield(node, NULL, value);
+    entry->node = node;
+    entry->value_mode = (uint8_t)value;
+    entry->result = (uint8_t)result;
+    return result;
 }
 
 int eval_generator_supports_yield(const toad_node_t *statement, const toad_node_t *site) {
@@ -234,7 +290,10 @@ int eval_generator_supports_yield(const toad_node_t *statement, const toad_node_
 static void release_expression(generator_t *state, toad_generator_frame_t *frame) {
     toad_generator_expression_t *expr = frame->expression;
     if (!expr) return;
-    for (size_t i = 0; i < expr->ready; ++i) toad_value_destroy(&expr->slots[i].value);
+    for (size_t i = 0; i < expr->ready; ++i) {
+        if (!gen_is_inline_scalar(expr->slots[i].value.type))
+            toad_value_destroy(&expr->slots[i].value);
+    }
     if (expr->write) {
         eval_release_write(expr->write);
         free(expr->write);
@@ -242,7 +301,6 @@ static void release_expression(generator_t *state, toad_generator_frame_t *frame
     free(expr->items);
     size_t count = expr->count;
     if (state && count && count <= SPARE_OPERANDS && !state->expressions[count - 1]) {
-        memset(expr, 0, expression_bytes(count));
         state->expressions[count - 1] = expr;
     } else free(expr);
     frame->expression = NULL;
@@ -252,15 +310,16 @@ static void release_expression(generator_t *state, toad_generator_frame_t *frame
  * after the last suspending operand. The evaluator handles the suffix. */
 static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) {
     if (!frame->destination && frame->base.node->type == TOAD_NODE_BLOCK) return 1;
+    generator_t *state = (generator_t *)g;
     toad_node_t view = *frame->base.node;
     int value = frame->destination != NULL;
     generator_inputs_t in = inputs_of(&view, value);
     if (in.item_count > SIZE_MAX - in.count) goto failed;
     size_t count = in.count + in.item_count;
-    while (count && !contains_yield(*input_at(&in, count - 1), NULL, 1)) --count;
+    while (count && !contains_yield_cached(state, *input_at(&in, count - 1), 1)) --count;
     if (!count && (view.type != TOAD_NODE_INDEX_SET ||
-                   (!contains_yield(view.data.index_access.array, NULL, 1) &&
-                    !contains_yield(view.data.index_access.index, NULL, 1)))) return 1;
+                   (!contains_yield_cached(state, view.data.index_access.array, 1) &&
+                    !contains_yield_cached(state, view.data.index_access.index, 1)))) return 1;
     /* A named variable can be rebound while its arguments are suspended.
      * Select callable values at the same point as the ordinary evaluator. */
     toad_value_t callee = empty;
@@ -288,14 +347,22 @@ static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) 
     }
     if (count > (SIZE_MAX - sizeof(toad_generator_expression_t)) / sizeof(toad_saved_operand_t) ||
         in.item_count > SIZE_MAX / sizeof(toad_node_t *) / in.stride) goto failed;
-    generator_t *state = (generator_t *)g;
     toad_generator_expression_t *expr = NULL;
     if (count && count <= SPARE_OPERANDS) {
         expr = state->expressions[count - 1];
         state->expressions[count - 1] = NULL;
     }
-    if (!expr) expr = calloc(1, expression_bytes(count));
+    if (!expr) expr = malloc(expression_bytes(count));
     if (!expr) goto failed;
+    expr->write = NULL;
+    expr->key_index = 0;
+    expr->receiver_name = NULL;
+    expr->receiver_revision = 0;
+    expr->items = NULL;
+    expr->item_count = 0;
+    expr->count = count;
+    expr->ready = 0;
+    expr->read = 0;
     frame->expression = expr;
     if (in.item_count) {
         expr->item_count = in.item_count * in.stride;
@@ -305,7 +372,6 @@ static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) 
         *in.items = expr->items;
     }
     expr->view = view;
-    expr->count = count;
     const toad_node_t *receiver = view.type == TOAD_NODE_MEMBER_SET ? view.data.member_set.object : NULL;
     if (receiver && (receiver->type == TOAD_NODE_VARIABLE || receiver->type == TOAD_NODE_THIS)) {
         expr->receiver_name = receiver->type == TOAD_NODE_THIS ? "this" : receiver->data.variable.name;
@@ -323,7 +389,7 @@ static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) 
             return 0;
         }
     }
-    expr->spread_value.type = TOAD_NODE_YIELD;
+    expr->spread_value = (toad_node_t){.type = TOAD_NODE_YIELD};
     if (capture) {
         expr->view.type = TOAD_NODE_INVOKE;
         if (view.type == TOAD_NODE_NEW) {
@@ -331,7 +397,7 @@ static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) 
             expr->view.data.function.args = view.data.new_expr.args;
             expr->view.data.function.arg_count = view.data.new_expr.arg_count;
         }
-        expr->slots[0].marker.type = TOAD_NODE_YIELD;
+        expr->slots[0].marker = (toad_node_t){.type = TOAD_NODE_YIELD};
         expr->slots[0].value = toad_value_retain(callee);
         expr->view.data.function.callee = &expr->slots[0].marker;
         expr->ready = 1;
@@ -426,7 +492,7 @@ static int prepare_write(toad_coroutine_t *g, toad_generator_frame_t *frame) {
     while (expr->key_index < path->count) {
         const toad_node_t *step = path->steps[expr->key_index].node;
         if (step->type != TOAD_NODE_MEMBER_ACCESS &&
-            contains_yield(step->data.index_access.index, NULL, 1)) {
+            contains_yield_cached((generator_t *)g, step->data.index_access.index, 1)) {
             eval_select_receiver(&path->steps[expr->key_index], current);
             path->container = path->field_owner = empty;
             if (!push_frame(g, step->data.index_access.index, env)) return -1;
@@ -472,10 +538,16 @@ static int prepare_inputs(toad_coroutine_t *g, toad_generator_frame_t *frame) {
         toad_node_t *child = *link;
         toad_saved_operand_t *slot = &expr->slots[expr->ready++];
         slot->value = empty;
-        if (!child || skip_input(expr, i)) continue;
+        if (!child || skip_input(expr, i)) {
+            slot->marker.type = TOAD_NODE_NULL;
+            continue;
+        }
         if (!i && expr->view.type == TOAD_NODE_MEMBER_CALL) {
             char name[256];
-            if (eval_qualified_call(&expr->view, env, name, sizeof(name))) continue;
+            if (eval_qualified_call(&expr->view, env, name, sizeof(name))) {
+                slot->marker.type = TOAD_NODE_NULL;
+                continue;
+            }
         }
         slot->marker = (toad_node_t){.type = TOAD_NODE_YIELD, .line = child->line,
                                     .column = child->column, .arena = child->arena};
@@ -485,14 +557,15 @@ static int prepare_inputs(toad_coroutine_t *g, toad_generator_frame_t *frame) {
             child = child->data.spread.child;
         } else slot->marker.data.yield_expr.value = child;
         *link = &slot->marker;
-        if (contains_yield(child, NULL, 1)) {
+        if (contains_yield_cached((generator_t *)g, child, 1)) {
             if (!push_frame(g, child, env)) return -1;
             top(g)->destination = &slot->value;
             return 0;
         }
         slot->value = toad_eval(child, env);
         if (env->aborted || env->flow != toad_FLOW_NORMAL ||
-            !eval_preserve_borrowed(&slot->value, env)) return -1;
+            (!gen_is_inline_scalar(slot->value.type) && !eval_preserve_borrowed(&slot->value, env)))
+            return -1;
     }
     return 1;
 }
@@ -534,15 +607,16 @@ static void pop_frame(toad_coroutine_t *g, int discard) {
         frame->pattern = NULL;
         eval_release_pattern(pattern, discard ? NULL : frame->active);
     }
-    eval_iterator_close(&frame->iterator, discard ? NULL : frame->active);
+    if (frame->iterator.collection.type != TOAD_VAL_NULL)
+        eval_iterator_close(&frame->iterator, discard ? NULL : frame->active);
     if (discard && frame->scope) {
         toad_env_free(frame->scope);
         free(frame->scope);
     } else leave_scope(frame);
-    toad_value_destroy(&frame->pending);
+    if (!gen_is_inline_scalar(frame->pending.type))
+        toad_value_destroy(&frame->pending);
     g->frames = frame->base.next;
     if (state && state->count < SPARE_FRAMES) {
-        memset(frame, 0, sizeof(*frame));
         state->frames[state->count++] = frame;
     } else free(frame);
 }
@@ -795,13 +869,13 @@ static void complete_yield(toad_generator_frame_t *frame, toad_value_t value,
                            toad_generator_action_t action, toad_env_t *env) {
     const toad_node_t *node = frame->base.node;
     if (frame->destination && action == TOAD_GEN_NEXT) {
-        *frame->destination = toad_value_clone_to_env(value, env);
+        *frame->destination = gen_clone_value(value, env);
     } else if (action == TOAD_GEN_RETURN || (action == TOAD_GEN_NEXT && node->type == TOAD_NODE_FLOW)) {
         env->flow = toad_FLOW_RETURN;
-        env->return_value = toad_value_clone_to_env(value, env);
+        env->return_value = gen_clone_value(value, env);
     } else if (action == TOAD_GEN_THROW || node->type == TOAD_NODE_THROW) {
         env->flow = toad_FLOW_THROW;
-        env->error_value = toad_value_clone_to_env(value, env);
+        env->error_value = gen_clone_value(value, env);
         env->error_line = node->line;
         env->error_column = node->column;
     } else if (node->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT) {
@@ -864,10 +938,11 @@ suspend:
     const toad_type_t *type = ((generator_t *)g)->contract;
     if (type && type->children &&
         !toad_check_value(type->children, value, env, site, "Yield value")) goto done;
-    *out = toad_value_clone_to_env(value, caller);
-    if (!caller->aborted && type && !toad_materialize_elements(type->children, out, caller))
+    *out = gen_clone_value(value, caller);
+    if (!caller->aborted && type && !gen_is_inline_scalar(out->type) &&
+        !toad_materialize_elements(type->children, out, caller))
         toad_value_destroy(out);
-    toad_value_destroy(&value);
+    if (!gen_is_inline_scalar(value.type)) toad_value_destroy(&value);
     if (caller->aborted) {
         env->aborted = 1;
         return 0;
@@ -913,7 +988,7 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
             continue;
         }
         if (node->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT &&
-            (frame->phase || contains_yield(node->data.destructuring.targets, NULL, 1))) {
+            (frame->phase || contains_yield_cached((generator_t *)g, node->data.destructuring.targets, 1))) {
             step_pattern(g, frame);
             continue;
         }
@@ -921,7 +996,7 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
                                     ? NULL : eval_yield_site(node);
         if (!frame->phase && !frame->expression) {
             if (!tick(env, node)) continue;
-            int direct = site && !contains_yield(site->data.yield_expr.value, NULL, 1);
+            int direct = site && !contains_yield_cached((generator_t *)g, site->data.yield_expr.value, 1);
             if (!direct && !begin_expression(g, frame)) {
                 pop_frame(g, 0);
                 continue;
@@ -969,7 +1044,8 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
         }
         if (frame->destination) {
             *frame->destination = toad_eval(node, env);
-            if (!env->aborted && env->flow == toad_FLOW_NORMAL)
+            if (!env->aborted && env->flow == toad_FLOW_NORMAL &&
+                !gen_is_inline_scalar(frame->destination->type))
                 eval_preserve_borrowed(frame->destination, env);
             pop_frame(g, 0);
             continue;

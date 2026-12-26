@@ -354,6 +354,15 @@ toad_builtin_fn toad_registry_find(const char *name) {
     return registry_find_copy(name, &hit) ? hit.fn : NULL;
 }
 
+toad_builtin_fn toad_resolve_unshadowed_builtin(toad_env_t *env, const char *name) {
+    if (!env || !name) return NULL;
+    if (toad_registered_function(env, name, 0)) return NULL;
+    if (toad_env_find_binding(env, name, NULL)) return NULL;
+    toad_builtin_fn fn = mod_cache_find(env, name);
+    if (!fn) fn = toad_registry_find(name);
+    return fn;
+}
+
 static int toad_find_builtin_entry(const char *name, toad_env_t *env,
                                    toad_func_entry_t *out) {
     const toad_func_entry_t *hit;

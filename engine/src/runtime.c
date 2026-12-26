@@ -993,6 +993,8 @@ int toad_seq_fast_begin(toad_seq_fast_frame_t *sf, toad_value_t callback, size_t
     sf->body = body;
     sf->returns = body->annotation;
     sf->param_count = param_count;
+    sf->can_borrow_params =
+        (body->type == TOAD_NODE_BLOCK && body->data.block.is_readonly_body == 1);
     seq_fast_init_frame(sf);
     if (sf->frame.env.aborted) {
         toad_env_free(&sf->frame.env);
@@ -1008,10 +1010,16 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
     if (!sf->active) return 0;
     toad_env_t *caller = sf->caller;
     for (size_t i = 0; i < sf->param_count; ++i) {
-        if (!inline_scalar(args[i].type)) return 0;
-        if (sf->param_types[i] &&
-            !scalar_matches_primitive_contract(sf->param_types[i], args[i]))
+        if (inline_scalar(args[i].type)) {
+            if (sf->param_types[i] &&
+                !scalar_matches_primitive_contract(sf->param_types[i], args[i]))
+                return 0;
+        } else if (sf->can_borrow_params && !sf->param_types[i] &&
+                   (args[i].type == TOAD_VAL_STRING || toad_value_is_object_like(&args[i]))) {
+            /* Safe readonly borrow: body cannot mutate parameters. */
+        } else {
             return 0;
+        }
     }
     caller->curr_recursion++;
     if (caller->curr_recursion > caller->max_recursion) {
@@ -1022,8 +1030,13 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
     }
     toad_env_t *local = &sf->frame.env;
     for (size_t i = 0; i < sf->param_count; ++i) {
-        sf->frame.slots[i].entry.value = args[i];
-        sf->frame.slots[i].entry.is_borrowed = 0;
+        if (inline_scalar(args[i].type)) {
+            sf->frame.slots[i].entry.value = args[i];
+            sf->frame.slots[i].entry.is_borrowed = 0;
+        } else {
+            sf->frame.slots[i].entry.value = toad_value_borrow(args[i]);
+            sf->frame.slots[i].entry.is_borrowed = 1;
+        }
         sf->frame.slots[i].entry.uninitialized = 0;
         sf->frame.slots[i].entry.revision++;
     }
@@ -1056,6 +1069,8 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
     caller->curr_loop_iterations = local->curr_loop_iterations;
     caller->curr_nodes = local->curr_nodes;
 
+    int arena_empty = !local->arena.total_allocated && !local->arena.oversize_head &&
+                      !local->arena.recycle_head;
     if (local->aborted || local->flow == toad_FLOW_THROW) {
         caller->aborted |= local->aborted;
         if (local->flow == toad_FLOW_THROW) {
@@ -1074,6 +1089,10 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
         *out = toad_val_num(0);
     } else if (inline_scalar(res.type)) {
         *out = res;
+    } else if (arena_empty && res.ownership == TOAD_VALUE_OWNED && !res.storage &&
+               toad_value_is_object_like(&res)) {
+        /* Self-contained owned map/object with no references into local->arena. */
+        *out = res;
     } else {
         *out = toad_value_clone_to_env(res, caller);
         toad_value_destroy(&res);
@@ -1084,19 +1103,25 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
         vars->writes || vars->generator || vars->object || vars->free_frames ||
         vars->map_cache || vars->call_cache || local->funcs || local->modules ||
         local->mod_cache || local->regex_ctx || local->next_closure ||
-        local->arena.total_allocated || local->arena.oversize_head ||
-        local->arena.recycle_head ||
+        !arena_empty ||
         (sf->param_count >= 1 && (sf->frame.slots[0].entry.cell ||
                                   sf->frame.slots[0].entry.contract_pool ||
-                                  !inline_scalar(sf->frame.slots[0].entry.value.type))) ||
+                                  (!sf->frame.slots[0].entry.is_borrowed &&
+                                   !inline_scalar(sf->frame.slots[0].entry.value.type)))) ||
         (sf->param_count >= 2 && (sf->frame.slots[1].entry.cell ||
                                   sf->frame.slots[1].entry.contract_pool ||
-                                  !inline_scalar(sf->frame.slots[1].entry.value.type)))) {
+                                  (!sf->frame.slots[1].entry.is_borrowed &&
+                                   !inline_scalar(sf->frame.slots[1].entry.value.type))))) {
         toad_env_free(local);
         seq_fast_init_frame(sf);
         if (sf->frame.env.aborted) {
             toad_env_free(&sf->frame.env);
             sf->active = 0;
+        }
+    } else {
+        for (size_t i = 0; i < sf->param_count; ++i) {
+            sf->frame.slots[i].entry.value = toad_val_num(0);
+            sf->frame.slots[i].entry.is_borrowed = 0;
         }
     }
     return 1;
@@ -1485,6 +1510,7 @@ int toad_bind_local_functions(toad_env_t *env, const toad_node_t *block) {
         const char *name = stmt->data.func_def.name;
         toad_node_t *fn = toad_node_copy(stmt, &scope->arena);
         if (!fn || !fn->data.func_def.body) goto fail;
+        toad_vm_compile_tree(fn);
         toad_value_t value = {.type = TOAD_VAL_FUNCTION, .ownership = TOAD_VALUE_BORROWED};
         value.data.function.arg_params = fn->data.func_def.arg_params;
         value.data.function.body = fn->data.func_def.body;
@@ -2157,6 +2183,18 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
     size_t frame_bytes;
     int frame_entered = 0;
     if (!func || !func->is_script || !parent_env || !caller_env) return zero;
+
+    if (!map_receiver && !caller_env->exec_script_body &&
+        (!site || !site->type_args) &&
+        func->data.script.body && func->data.script.body->type == TOAD_NODE_BLOCK &&
+        func->data.script.body->data.block.bytecode &&
+        ((!receiver && !func->owner_class) ||
+         (receiver && func->owner_class && !func->is_static_method))) {
+        toad_value_t vm_out;
+        if (toad_vm_exec_func(func->data.script.body->data.block.bytecode, func,
+                              receiver, argc, args, caller_env, &vm_out))
+            return vm_out;
+    }
 
     if (argc > (SIZE_MAX - sizeof(toad_call_frame_t)) / sizeof(toad_value_t)) {
         caller_env->aborted = 1;

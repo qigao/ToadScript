@@ -1,0 +1,391 @@
+/**
+ * @file vm_internal.h
+ * @brief Lightweight register bytecode micro-VM internal definitions
+ *
+ * Compact 16-byte unboxed scalar register slots and 32-bit fixed-width
+ * 3-address instructions (Lua 5.4 / Luau style) for hot loop subsets.
+ * Bytecode chunks are allocated inside ast->arena and are immutable once built.
+ */
+
+#ifndef TOAD_VM_INTERNAL_H
+#define TOAD_VM_INTERNAL_H
+
+#include "../internal.h"
+#include "../var_inline.h"
+#include <toad/detail/grammar_gen.h>
+#include <stdint.h>
+#include <stddef.h>
+
+#ifndef TOAD_VM_ENABLED
+#define TOAD_VM_ENABLED 1
+#endif
+
+enum {
+    TOAD_VM_MAX_REGS       = 128,
+    TOAD_VM_MAX_EXT_VARS   = 32,
+    TOAD_VM_MAX_VECS       = 16,
+    TOAD_VM_MAX_OBJS       = 16,
+    TOAD_VM_MAX_FIELDS     = 32,
+    TOAD_VM_MAX_CONSTS     = 256,
+    TOAD_VM_MAX_FOR_META   = 16,
+    TOAD_VM_MAX_CODE       = 4096,
+    TOAD_VM_MAX_PARAMS     = 8,
+    TOAD_VM_MAX_CALLS      = 16,
+    TOAD_VM_STACK_REGS     = 512,
+    TOAD_VM_MAX_CALL_DEPTH = 128,
+    TOAD_VM_OBJ_THIS       = 255
+};
+
+/* 16-byte unboxed scalar register slot (internal to VM; public ABI remains 48B toad_value_t). */
+typedef enum {
+    TOAD_REG_NULL  = 0,
+    TOAD_REG_BOOL  = 1,
+    TOAD_REG_INT   = 2,
+    TOAD_REG_NUM   = 3,
+    TOAD_REG_UNSET = 255  /* Sentinel for not-yet-assigned outer variable */
+} toad_reg_tag_t;
+
+typedef struct {
+    uint8_t tag;
+    uint8_t pad1;
+    uint16_t pad2;
+    uint32_t pad3;
+    union {
+        int64_t i;
+        double n;
+        int64_t b;
+    } u;
+} toad_reg_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(toad_reg_t) == 16, "toad_reg_t must stay 16 bytes");
+#else
+_Static_assert(sizeof(toad_reg_t) == 16, "toad_reg_t must stay 16 bytes");
+#endif
+
+/* 32-bit fixed-width instruction encoding:
+ *   iABC  : [ op:8 | A:8 | B:8 | C:8 ]
+ *   iABx  : [ op:8 | A:8 | Bx:16 ]
+ *   iAsBx : [ op:8 | A:8 | sBx:16 ]
+ */
+#define VM_OP(ins)   ((uint8_t)((ins) & 0xFFu))
+#define VM_A(ins)    ((uint8_t)(((ins) >> 8) & 0xFFu))
+#define VM_B(ins)    ((uint8_t)(((ins) >> 16) & 0xFFu))
+#define VM_C(ins)    ((uint8_t)(((ins) >> 24) & 0xFFu))
+#define VM_C_S8(ins) ((int8_t)((uint8_t)(((ins) >> 24) & 0xFFu)))
+#define VM_BX(ins)   ((uint16_t)((ins) >> 16))
+#define VM_SBX(ins)  ((int16_t)((uint16_t)((ins) >> 16)))
+
+#define VM_INS_ABC(op, a, b, c) \
+    ((uint32_t)(uint8_t)(op) | ((uint32_t)(uint8_t)(a) << 8) | \
+     ((uint32_t)(uint8_t)(b) << 16) | ((uint32_t)(uint8_t)(c) << 24))
+#define VM_INS_ABX(op, a, bx) \
+    ((uint32_t)(uint8_t)(op) | ((uint32_t)(uint8_t)(a) << 8) | \
+     ((uint32_t)(uint16_t)(bx) << 16))
+#define VM_INS_ASBX(op, a, sbx) \
+    ((uint32_t)(uint8_t)(op) | ((uint32_t)(uint8_t)(a) << 8) | \
+     ((uint32_t)(uint16_t)(int16_t)(sbx) << 16))
+
+typedef enum {
+    /* Loads & moves */
+    VM_OP_LOADK = 0,     /* A, Bx  : R[A] = K[Bx] */
+    VM_OP_LOADI,         /* A, sBx : R[A] = INT((int64_t)sBx) */
+    VM_OP_LOADNULL,      /* A      : R[A] = NULL */
+    VM_OP_LOADBOOL,      /* A, B   : R[A] = BOOL(B != 0) */
+    VM_OP_MOVE,          /* A, B   : R[A] = R[B] */
+
+    /* Register-register arithmetic */
+    VM_OP_ADD,           /* A, B, C : R[A] = R[B] + R[C] */
+    VM_OP_SUB,           /* A, B, C : R[A] = R[B] - R[C] */
+    VM_OP_MUL,           /* A, B, C : R[A] = R[B] * R[C] */
+    VM_OP_DIV,           /* A, B, C : R[A] = R[B] / R[C] */
+    VM_OP_MOD,           /* A, B, C : R[A] = R[B] % R[C] */
+    VM_OP_POW,           /* A, B, C : R[A] = pow(R[B], R[C]) */
+
+    /* Immediate / constant-RHS arithmetic */
+    VM_OP_ADDI,          /* A, B, s8(C) : R[A] = R[B] + (int8_t)C */
+    VM_OP_MULI,          /* A, B, s8(C) : R[A] = R[B] * (int8_t)C */
+    VM_OP_ADDK,          /* A, B, C : R[A] = R[B] + K[C] */
+    VM_OP_SUBK,          /* A, B, C : R[A] = R[B] - K[C] */
+    VM_OP_MULK,          /* A, B, C : R[A] = R[B] * K[C] */
+    VM_OP_DIVK,          /* A, B, C : R[A] = R[B] / K[C] */
+    VM_OP_MODK,          /* A, B, C : R[A] = R[B] % K[C] */
+
+    /* Unary */
+    VM_OP_NEG,           /* A, B : R[A] = -R[B] */
+    VM_OP_POS,           /* A, B : R[A] = +R[B] */
+    VM_OP_NOT,           /* A, B : R[A] = !truthy(R[B]) */
+    VM_OP_TOBOOL,        /* A, B : R[A] = BOOL(truthy(R[B])) */
+
+    /* Value-producing comparisons */
+    VM_OP_LT,            /* A, B, C : R[A] = BOOL(R[B] < R[C]) */
+    VM_OP_LE,            /* A, B, C : R[A] = BOOL(R[B] <= R[C]) */
+    VM_OP_EQ,            /* A, B, C : R[A] = BOOL(R[B] == R[C]) */
+    VM_OP_NE,            /* A, B, C : R[A] = BOOL(R[B] != R[C]) */
+    VM_OP_STRICT_EQ,     /* A, B, C : R[A] = BOOL(R[B] === R[C]) */
+    VM_OP_STRICT_NE,     /* A, B, C : R[A] = BOOL(R[B] !== R[C]) */
+
+    /* Control flow & fused compare-and-jump */
+    VM_OP_JMP,           /* sBx       : pc += sBx */
+    VM_OP_JUMPIF,        /* A, sBx    : if (truthy(R[A])) pc += sBx */
+    VM_OP_JUMPIFNOT,     /* A, sBx    : if (!truthy(R[A])) pc += sBx */
+    VM_OP_JMPNOTNULL,    /* A, sBx    : if (R[A].tag != NULL) pc += sBx */
+    VM_OP_JGE_S,         /* A, B, s8(C) : if (!(R[A] < R[B])) pc += s8(C) */
+    VM_OP_JGT_S,         /* A, B, s8(C) : if (!(R[A] <= R[B])) pc += s8(C) */
+    VM_OP_JNE_S,         /* A, B, s8(C) : if (!(R[A] == R[B])) pc += s8(C) */
+    VM_OP_JEQ_S,         /* A, B, s8(C) : if (R[A] == R[B]) pc += s8(C) */
+    VM_OP_JNZ_S,         /* A, sBx    : if (!(R[A] == 0)) pc += sBx */
+    VM_OP_JZ_S,          /* A, sBx    : if (R[A] == 0) pc += sBx */
+
+    /* Loop budget & Lua-style super-loop */
+    VM_OP_LOOP_TICK,     /* A=0, Bx=nodes : check loop limit + node cost */
+    VM_OP_FORPREP_I,     /* A=meta, sBx=exit_off : init check + first tick */
+    VM_OP_FORLOOP_I,     /* A=meta, sBx=back_off : step + bound + tick + jump */
+
+    /* Vector fast indexing */
+    VM_OP_VEC_GET_F,     /* A=dst, B=vec_idx, C=idx_reg */
+    VM_OP_VEC_SET_F,     /* A=vec_idx, B=idx_reg, C=val_reg */
+    VM_OP_VEC_ADD_F,     /* A=vec_idx, B=idx_reg, C=val_reg (vec[idx] += val, R[last] updated if needed) */
+
+    /* Fast math builtins (pre-validated at VM entry prologue) */
+    VM_OP_MATH1,         /* A=dst, B=arg, C=toad_fast_math_id_t */
+    VM_OP_MATH_MIN,      /* A=dst, B=lhs, C=rhs */
+    VM_OP_MATH_MAX,      /* A=dst, B=lhs, C=rhs */
+
+    /* OOP inline-cached scalar field access */
+    VM_OP_GETFIELD_IC,   /* A=dst, B=field_site_idx */
+    VM_OP_SETFIELD_IC,   /* A=field_site_idx, B=val_reg */
+
+    /* Closure scalar upvalue access */
+    VM_OP_GETUPVAL,      /* A=dst, B=upval_idx */
+    VM_OP_SETUPVAL,      /* A=upval_idx, B=val_reg */
+
+    /* Flat CallInfo VM->VM function/method/super call */
+    VM_OP_CALL_VM,       /* A=dst, B=call_site_idx, C=arg_base */
+
+    /* Type & update validation, exit */
+    VM_OP_CHECK_NUM,     /* A=reg : verify INT or NUM (for ++/-- update) */
+    VM_OP_CHECK_EXT_TYPE,/* A=val_reg, B=ext_idx : verify outer binding contract */
+    VM_OP_CHECK_PRIM,    /* A=val_reg, B=prim_kind : verify local primitive contract */
+    VM_OP_RETURN,        /* A=val_reg : writeback + env->flow = RETURN */
+    VM_OP_HALT,          /* A=last_reg : writeback + return R[A] */
+
+    VM_OP_COUNT
+} toad_vm_op_t;
+
+typedef enum {
+    VM_PRIM_ANY    = 0,
+    VM_PRIM_NUMBER = 1,
+    VM_PRIM_INT    = 2,
+    VM_PRIM_FLOAT  = 3,
+    VM_PRIM_BOOL   = 4,
+    VM_PRIM_VOID   = 5
+} toad_vm_prim_t;
+
+typedef struct {
+    const char *name;
+    uint16_t slot_depth;
+    uint16_t slot_index;
+    uint8_t reg;
+    uint8_t is_read;
+    uint8_t is_written;
+    uint8_t pad;
+} toad_vm_ext_var_t;
+
+typedef struct {
+    const char *name;
+    uint16_t slot_depth;
+    uint16_t slot_index;
+    uint8_t is_written;
+    uint8_t pad[3];
+} toad_vm_vec_var_t;
+
+typedef struct {
+    int32_t step;
+    uint16_t tick_nodes;
+    uint8_t var_reg;
+    uint8_t limit_reg;
+    uint8_t op;         /* 0: <, 1: <=, 2: >, 3: >= */
+    uint8_t pad[3];
+} toad_vm_for_meta_t;
+
+typedef struct {
+    uint16_t pc;
+    uint16_t pad;
+    const toad_node_t *node;
+} toad_vm_site_t;
+
+typedef enum {
+    VM_CALL_FREE   = 0,
+    VM_CALL_METHOD = 1,
+    VM_CALL_SUPER  = 2
+} toad_vm_call_kind_t;
+
+typedef struct {
+    const char *name;
+    uint16_t slot_depth;
+    uint16_t slot_index;
+    uint8_t is_written;
+    uint8_t pad[3];
+} toad_vm_obj_var_t;
+
+typedef struct {
+    const char *member;
+    const toad_node_t *receiver_node;
+    const toad_node_t *site;
+    uint8_t obj_idx;      /* 0..num_objs-1 or TOAD_VM_OBJ_THIS */
+    uint8_t is_read;
+    uint8_t is_written;
+    uint8_t pad;
+} toad_vm_field_site_t;
+
+typedef struct {
+    const char *name;
+    const toad_node_t *receiver_node;
+    const toad_node_t *site;
+    uint8_t argc;
+    uint8_t is_self;
+    uint8_t kind;         /* toad_vm_call_kind_t */
+    uint8_t obj_idx;      /* for VM_CALL_METHOD: 0..num_objs-1 or TOAD_VM_OBJ_THIS */
+} toad_vm_call_site_t;
+
+typedef struct toad_bc_chunk_s {
+    uint32_t *code;
+    toad_reg_t *consts;
+    toad_vm_ext_var_t *ext_vars;
+    toad_vm_vec_var_t *vec_vars;
+    toad_vm_obj_var_t *obj_vars;
+    toad_vm_field_site_t *field_sites;
+    toad_vm_for_meta_t *for_meta;
+    toad_vm_site_t *sites;
+    toad_vm_call_site_t *call_sites;
+    const toad_node_t *root_node;
+    const toad_type_t *ret_contract;
+    const toad_type_t *param_contracts[TOAD_VM_MAX_PARAMS];
+    const toad_node_t *param_sites[TOAD_VM_MAX_PARAMS];
+    uint32_t code_count;
+    uint32_t init_nodes;
+    uint32_t math_mask;     /* Bitmask of toad_fast_math_id_t used by chunk */
+    uint16_t const_count;
+    uint16_t site_count;
+    uint16_t entry_nodes;   /* Static AST node cost on function entry */
+    uint8_t num_regs;
+    uint8_t num_ext;
+    uint8_t num_vecs;
+    uint8_t num_objs;
+    uint8_t num_fields;
+    uint8_t num_for_meta;
+    uint8_t num_calls;
+    uint8_t last_reg;
+    uint8_t is_func;
+    uint8_t is_method;
+    uint8_t is_generic;
+    uint8_t param_count;
+    uint8_t has_param_contracts;
+    uint8_t ret_prim;
+    uint8_t param_prims[TOAD_VM_MAX_PARAMS];
+} toad_bc_chunk_t;
+
+static inline toad_reg_t vm_reg_null(void) {
+    toad_reg_t r = { .tag = TOAD_REG_NULL };
+    return r;
+}
+
+static inline toad_reg_t vm_reg_bool(int b) {
+    toad_reg_t r = { .tag = TOAD_REG_BOOL, .u.b = b != 0 };
+    return r;
+}
+
+static inline toad_reg_t vm_reg_int(int64_t i) {
+    toad_reg_t r = { .tag = TOAD_REG_INT, .u.i = i };
+    return r;
+}
+
+static inline toad_reg_t vm_reg_num(double n) {
+    toad_reg_t r = { .tag = TOAD_REG_NUM, .u.n = n };
+    return r;
+}
+
+static inline toad_value_t vm_reg_to_value(toad_reg_t r) {
+    switch (r.tag) {
+        case TOAD_REG_INT:  return toad_val_int(r.u.i);
+        case TOAD_REG_NUM:  return toad_val_num(r.u.n);
+        case TOAD_REG_BOOL: return toad_val_bool(r.u.b != 0);
+        case TOAD_REG_NULL:
+        default: {
+            toad_value_t v = { .type = TOAD_VAL_NULL };
+            return v;
+        }
+    }
+}
+
+static inline int vm_reg_from_value(toad_value_t v, toad_reg_t *out) {
+    switch (v.type) {
+        case TOAD_VAL_INTEGER: *out = vm_reg_int(v.data.integer); return 1;
+        case TOAD_VAL_NUMBER:  *out = vm_reg_num(v.data.number);  return 1;
+        case TOAD_VAL_BOOL:    *out = vm_reg_bool(v.data.boolean); return 1;
+        case TOAD_VAL_NULL:    *out = vm_reg_null(); return 1;
+        default: return 0;
+    }
+}
+
+static inline int vm_classify_prim_contract(const toad_type_t *contract, uint8_t *out_prim) {
+    if (!contract) {
+        *out_prim = VM_PRIM_ANY;
+        return 1;
+    }
+    if (contract->kind != TOAD_TYPE_NAME || contract->children || contract->result || !contract->name)
+        return 0;
+    const char *n = contract->name;
+    if (n[0] == 'n' && strcmp(n, "number") == 0) { *out_prim = VM_PRIM_NUMBER; return 1; }
+    if (n[0] == 'i' && (strcmp(n, "int64") == 0 || strcmp(n, "int") == 0 || strcmp(n, "integer") == 0)) {
+        *out_prim = VM_PRIM_INT; return 1;
+    }
+    if (n[0] == 'f' && strcmp(n, "float") == 0) { *out_prim = VM_PRIM_FLOAT; return 1; }
+    if (n[0] == 'b' && (strcmp(n, "boolean") == 0 || strcmp(n, "bool") == 0)) {
+        *out_prim = VM_PRIM_BOOL; return 1;
+    }
+    if ((n[0] == 'a' && strcmp(n, "any") == 0) || (n[0] == 'u' && strcmp(n, "unknown") == 0)) {
+        *out_prim = VM_PRIM_ANY; return 1;
+    }
+    return 0;
+}
+
+static inline int vm_reg_matches_prim(uint8_t prim, toad_reg_t r) {
+    switch (prim) {
+        case VM_PRIM_ANY:    return 1;
+        case VM_PRIM_NUMBER: return r.tag == TOAD_REG_INT || r.tag == TOAD_REG_NUM;
+        case VM_PRIM_INT:    return r.tag == TOAD_REG_INT;
+        case VM_PRIM_FLOAT:  return r.tag == TOAD_REG_NUM;
+        case VM_PRIM_BOOL:   return r.tag == TOAD_REG_BOOL;
+        default:             return 0;
+    }
+}
+
+enum {
+    TOAD_VM_EPH_MAX_CODE   = 256,
+    TOAD_VM_EPH_MAX_CONSTS = 32,
+    TOAD_VM_EPH_MAX_EXT    = 8,
+    TOAD_VM_EPH_MAX_META   = 4,
+    TOAD_VM_EPH_MAX_SITES  = 64,
+    TOAD_VM_EPH_MAX_CALLS  = 4
+};
+
+typedef struct {
+    toad_bc_chunk_t chunk;
+    uint32_t code[TOAD_VM_EPH_MAX_CODE];
+    toad_reg_t consts[TOAD_VM_EPH_MAX_CONSTS];
+    toad_vm_ext_var_t ext_vars[TOAD_VM_EPH_MAX_EXT];
+    toad_vm_for_meta_t for_meta[TOAD_VM_EPH_MAX_META];
+    toad_vm_site_t sites[TOAD_VM_EPH_MAX_SITES];
+    toad_vm_call_site_t call_sites[TOAD_VM_EPH_MAX_CALLS];
+} toad_vm_ephemeral_chunk_t;
+
+int toad_vm_compile_ephemeral_func(toad_vm_ephemeral_chunk_t *out,
+                                   const toad_node_t *body,
+                                   toad_node_t **params, size_t argc,
+                                   int allow_upvals);
+
+const char *toad_math_fast_name(int id);
+
+#endif /* TOAD_VM_INTERNAL_H */

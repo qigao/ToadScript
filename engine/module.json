@@ -33,7 +33,9 @@
           "src/typecheck/tc_check.c",
           "src/typecheck/tc_runtime.c",
           "src/validate.c",
-          "src/value.c"
+          "src/value.c",
+          "src/vm/vm_compile.c",
+          "src/vm/vm_exec.c"
         ]
       },
       "public": {

@@ -3792,3 +3792,39 @@ static const toad_module_t math_module = {"math", math_entries,
                                             sizeof(math_entries) / sizeof(math_entries[0])};
 
 const toad_module_t *toad_module_math(void) { return &math_module; }
+
+toad_builtin_fn toad_math_fast_fn(int id) {
+    switch (id) {
+        case TOAD_FAST_MATH_SIN:   return fn_sin;
+        case TOAD_FAST_MATH_COS:   return fn_cos;
+        case TOAD_FAST_MATH_TAN:   return fn_tan;
+        case TOAD_FAST_MATH_SQRT:  return fn_sqrt;
+        case TOAD_FAST_MATH_ABS:   return fn_abs;
+        case TOAD_FAST_MATH_EXP:   return fn_exp;
+        case TOAD_FAST_MATH_LOG:   return fn_log;
+        case TOAD_FAST_MATH_CEIL:  return fn_ceil;
+        case TOAD_FAST_MATH_FLOOR: return fn_floor;
+        case TOAD_FAST_MATH_ROUND: return fn_round;
+        case TOAD_FAST_MATH_MIN:   return fn_min;
+        case TOAD_FAST_MATH_MAX:   return fn_max;
+        default:                   return NULL;
+    }
+}
+
+const char *toad_math_fast_name(int id) {
+    switch (id) {
+        case TOAD_FAST_MATH_SIN:   return "sin";
+        case TOAD_FAST_MATH_COS:   return "cos";
+        case TOAD_FAST_MATH_TAN:   return "tan";
+        case TOAD_FAST_MATH_SQRT:  return "sqrt";
+        case TOAD_FAST_MATH_ABS:   return "abs";
+        case TOAD_FAST_MATH_EXP:   return "exp";
+        case TOAD_FAST_MATH_LOG:   return "log";
+        case TOAD_FAST_MATH_CEIL:  return "ceil";
+        case TOAD_FAST_MATH_FLOOR: return "floor";
+        case TOAD_FAST_MATH_ROUND: return "round";
+        case TOAD_FAST_MATH_MIN:   return "min";
+        case TOAD_FAST_MATH_MAX:   return "max";
+        default:                   return NULL;
+    }
+}

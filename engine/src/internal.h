@@ -109,6 +109,61 @@ enum { TOAD_FRAME_SLOTS = 6, TOAD_FRAME_NAME_BYTES = 24 };
 
 void toad_resolve_slots(toad_node_t *root);
 
+/* Micro-VM fast math IDs and internal entry points */
+typedef enum {
+    TOAD_FAST_MATH_SIN = 0,
+    TOAD_FAST_MATH_COS,
+    TOAD_FAST_MATH_TAN,
+    TOAD_FAST_MATH_SQRT,
+    TOAD_FAST_MATH_ABS,
+    TOAD_FAST_MATH_EXP,
+    TOAD_FAST_MATH_LOG,
+    TOAD_FAST_MATH_CEIL,
+    TOAD_FAST_MATH_FLOOR,
+    TOAD_FAST_MATH_ROUND,
+    TOAD_FAST_MATH_MIN,
+    TOAD_FAST_MATH_MAX,
+    TOAD_FAST_MATH_COUNT
+} toad_fast_math_id_t;
+
+toad_builtin_fn toad_math_fast_fn(int id);
+toad_builtin_fn toad_resolve_unshadowed_builtin(toad_env_t *env, const char *name);
+
+typedef struct {
+    toad_value_t *slot_val;
+    toad_value_t *entry_val;
+    uint64_t *entry_rev;
+    bool *cmeta_bool_slot;
+    const char *declared_type;
+    uint8_t is_cmeta_bool;
+    uint8_t prim;
+} toad_vm_field_binding_t;
+
+int toad_instance_bind_vm_scalar_field(toad_instance_t *instance, const char *name,
+                                       toad_class_t *current_class,
+                                       const toad_node_t *receiver_node, int for_write,
+                                       toad_vm_field_binding_t *out);
+int toad_instance_bind_vm_property(toad_instance_t *instance, const char *name,
+                                   toad_class_t *current_class,
+                                   const toad_node_t *receiver_node,
+                                   int for_read, int for_write,
+                                   toad_func_t **out_getter,
+                                   toad_func_t **out_setter);
+toad_func_t *toad_class_resolve_vm_method(toad_class_t *start_class,
+                                          toad_instance_t *instance, const char *name,
+                                          size_t argc, toad_class_t *caller_class,
+                                          const toad_node_t *receiver_node);
+
+void toad_vm_compile_tree(toad_node_t *root);
+int toad_vm_exec_loop(const struct toad_bc_chunk_s *chunk, toad_env_t *env,
+                      toad_value_t *out);
+int toad_vm_exec_func(const struct toad_bc_chunk_s *chunk, toad_func_t *func,
+                      toad_instance_t *receiver,
+                      size_t argc, const toad_value_t *args,
+                      toad_env_t *caller_env, toad_value_t *out);
+void toad_vm_set_enabled(int enabled);
+int toad_vm_is_enabled(void);
+
 /* Internal registry */
 void toad_registry_init(void);
 toad_builtin_fn toad_registry_find(const char *name);
@@ -298,6 +353,11 @@ toad_sequence_op_t toad_sequence_op(const char *method);
 int eval_sequence_index(toad_value_t value, size_t length, int clamp, size_t *out);
 toad_builtin_fn toad_string_intrinsic(const char *name);
 toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op);
+int toad_vm_exec_vector_seq(toad_sequence_op_t op, toad_value_t source,
+                            toad_value_t callback, size_t arity,
+                            int has_init, toad_value_t init_val, int pack,
+                            const toad_type_t *contract, const toad_node_t *site,
+                            toad_env_t *env, toad_value_t *out);
 toad_value_t toad_enumerate_own(toad_value_t source, toad_sequence_op_t op, toad_env_t *env);
 toad_value_t toad_object_has_own(toad_value_t source, toad_value_t key, toad_env_t *env);
 toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapper, int entries,

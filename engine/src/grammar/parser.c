@@ -108,11 +108,13 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             break;
 
         case TOAD_NODE_WHILE:
+            dst->data.while_loop.bytecode = NULL;
             dst->data.while_loop.condition = toad_node_copy(src->data.while_loop.condition, dest_arena);
             dst->data.while_loop.body = toad_node_copy(src->data.while_loop.body, dest_arena);
             break;
 
         case TOAD_NODE_FOR:
+            dst->data.for_loop.bytecode = NULL;
             if (src->data.for_loop.init) dst->data.for_loop.init = toad_node_copy(src->data.for_loop.init, dest_arena);
             if (src->data.for_loop.condition) dst->data.for_loop.condition = toad_node_copy(src->data.for_loop.condition, dest_arena);
             if (src->data.for_loop.post) dst->data.for_loop.post = toad_node_copy(src->data.for_loop.post, dest_arena);
@@ -120,6 +122,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             break;
 
         case TOAD_NODE_BLOCK:
+            dst->data.block.bytecode = NULL;
             if (src->data.block.count > 0) {
                 dst->data.block.statements = (toad_node_t**)mem_alloc(dest_arena, src->data.block.count * sizeof(toad_node_t*));
                 if (!dst->data.block.statements) return NULL;

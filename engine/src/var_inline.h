@@ -348,6 +348,7 @@ typedef struct {
     const char *param_names[2];
     size_t param_lens[2];
     size_t param_count;
+    int can_borrow_params;
     int active;
 } toad_seq_fast_frame_t;
 

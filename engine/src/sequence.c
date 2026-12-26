@@ -412,6 +412,8 @@ toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapp
     const toad_type_t *contract = toad_sequence_contract(site);
     toad_iterator_t it;
     int ok = eval_iterator_init(&it, toad_value_borrow(source), 1, NULL, env);
+    toad_seq_fast_frame_t fast_frame;
+    int fast_ready = (ok && mapper) ? toad_seq_fast_begin(&fast_frame, fn, arity, env, site) : 0;
     toad_gc_window_t window = toad_gc_begin(env);
     while (ok && !env->aborted && env->flow == toad_FLOW_NORMAL) {
         toad_gc_iteration(&window);
@@ -430,7 +432,9 @@ toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapp
         }
         if (ok && mapper) {
             toad_value_t args[] = {toad_value_borrow(item), toad_val_int((int64_t)out.data.list.count)};
-            toad_value_t mapped = sequence_call(fn, arity, args, env, site);
+            toad_value_t mapped;
+            if (!fast_ready || !toad_seq_fast_call(&fast_frame, args, &mapped))
+                mapped = sequence_call(fn, arity, args, env, site);
             toad_value_destroy(&item);
             item = mapped;
             ok = !env->aborted && env->flow == toad_FLOW_NORMAL;
@@ -442,6 +446,7 @@ toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapp
         if (!ok && !env->aborted && env->flow == toad_FLOW_NORMAL)
             throw_error(env, NULL, "Failed to collect iterable element");
     }
+    if (fast_ready) toad_seq_fast_end(&fast_frame);
     eval_iterator_close(&it, env);
     toad_value_destroy(&fn);
     if (!ok || env->aborted || env->flow != toad_FLOW_NORMAL) toad_value_destroy(&out);
@@ -487,6 +492,8 @@ typedef struct {
     toad_value_t fn;
     size_t arity;
     toad_gc_window_t window;
+    toad_seq_fast_frame_t fast_frame;
+    int fast_ready;
 } sort_state_t;
 
 static int compare_indices(sort_state_t *sort, size_t left, size_t right, int *order) {
@@ -499,7 +506,9 @@ static int compare_indices(sort_state_t *sort, size_t left, size_t right, int *o
         return 0;
     }
     toad_gc_iteration(&sort->window);
-    toad_value_t result = sequence_call(sort->fn, sort->arity, pair, env, sort->call->site);
+    toad_value_t result;
+    if (!sort->fast_ready || !toad_seq_fast_call(&sort->fast_frame, pair, &result))
+        result = sequence_call(sort->fn, sort->arity, pair, env, sort->call->site);
     int ok = !env->aborted && env->flow == toad_FLOW_NORMAL;
     if (ok && result.type != TOAD_VAL_INTEGER &&
         (result.type != TOAD_VAL_NUMBER || !isfinite(result.data.number))) {
@@ -533,6 +542,7 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
         if (env->aborted) goto done;
         state.fn = toad_value_retain(mc->args[0]);
         state.arity = callback_arity(state.fn, 2);
+        state.fast_ready = toad_seq_fast_begin(&state.fast_frame, state.fn, state.arity, env, mc->site);
     }
     size_t *indices = buffer, *next = buffer + count;
     for (size_t i = 0; i < count; ++i) indices[i] = i;
@@ -564,6 +574,7 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
         }
     }
 done:
+    if (state.fast_ready) toad_seq_fast_end(&state.fast_frame);
     free(buffer);
     toad_value_destroy(&state.fn);
     toad_value_destroy(&state.source);
@@ -596,6 +607,21 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
         if (mc->argc != 2) return throw_error(env, mc->site, "Typed %s requires an initial value", mc->method);
         if (!toad_check_value(contract->children, mc->args[1], env, mc->site, "Initial value"))
             return toad_val_num(0);
+    }
+
+    if (mc->obj.type == TOAD_VAL_VECTOR && count > 0 &&
+        mc->args[0].type == TOAD_VAL_FUNCTION) {
+        const toad_node_t *cb_body = mc->args[0].data.function.body;
+        int vm_pack = op == TOAD_SEQ_MAP &&
+                      !(cb_body && toad_type_wants_integer(cb_body->annotation)) &&
+                      !(contract && toad_type_wants_integer(contract->result));
+        toad_value_t vm_out = {.type = TOAD_VAL_NULL};
+        if (toad_vm_exec_vector_seq(op, mc->obj, mc->args[0],
+                                    callback_arity(mc->args[0], reduce ? 4 : 3),
+                                    reduce && mc->argc == 2,
+                                    (reduce && mc->argc == 2) ? mc->args[1] : (toad_value_t){.type = TOAD_VAL_NULL},
+                                    vm_pack, contract, mc->site, env, &vm_out))
+            return vm_out;
     }
 
     /* Callbacks may append, replace or clear the source binding. Pin a

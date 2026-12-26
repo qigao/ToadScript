@@ -515,3 +515,43 @@ Candidates evaluated:
 Rebuild all native plugins and C/C++ hosts together against the ABI v4 headers and updated
 `toad_script` export table. Roll back as one coherent revision across `engine/`, `script/`,
 and `modules/net/` without mixing ABI v3 and ABI v4 binaries.
+
+## Lightweight Scalar Register Micro-VM and Small-Object Fast Paths (2026-12-26)
+
+### Design & Ownership
+
+Following Lua 5.4 / Luau register-VM principles, hot scalar loops, functions, OOP methods,
+getters/setters, closures, scalar generics, and vector sequence callbacks compile lazily into
+immutable 32-bit 3-address register bytecode (`engine/src/vm/vm_internal.h`, `vm_compile.c`,
+`vm_exec.c`) stored directly in `ast->arena` (zero public ABI v4 change; `toad_node_copy`
+clears `bytecode` to `NULL` so concurrent worker clones stay independent).
+
+- **Register & call-frame representation**: 16-byte unboxed scalar `toad_reg_t`
+  (`number`/`int64`/`bool`/`null`/`unset`), a flat 512-register stack (8 KB), and a flat
+  128-frame `CallInfo` stack. Deep recursion delegates back to `eval_call_frame` with exact
+  quota/safe-point synchronization.
+- **Covered constructs**:
+  - Hot `for`/`while` scalar loops with fused `FORPREP_I`/`FORLOOP_I`, math intrinsics
+    (`MATH1`/`MATH_MIN`/`MATH_MAX`), and COW-checked vector indexing (`VEC_GET_F`/`VEC_SET_F`/`VEC_ADD_F`).
+  - Scalar functions (`CALL_VM`), closure upvalue cells (`GETUPVAL`/`SETUPVAL`/`CALL_FREE`),
+    call-site monomorphized scalar generic functions and methods, OOP inline-cached scalar
+    fields (`GETFIELD_IC`/`SETFIELD_IC`), instance/super methods (`CALL_METHOD`/`CALL_SUPER`),
+    and compiled `get`/`set` property accessors (`++`/`--` included).
+  - Batch vector sequence callbacks (`toad_vm_exec_vector_seq`) using stack-allocated ephemeral
+    bytecode chunks without heap allocation.
+- **Semantics & kill switch**: preserves Toad float equality (`1e-9`), division-by-zero
+  (`1e-15`), `int64` overflow fail-fast, `null -> 0`, quotas/safe points, COW vectors, and
+  OOP visibility/readonly/contract rules. Unsupported or non-scalar constructs fall back
+  transparently to the AST evaluator. `TOAD_VM_ENABLED=0` or `toad_vm_set_enabled(0)` disables
+  bytecode execution at runtime.
+- **Small-object, sequence, and generator runtime fast paths**:
+  - `engine/src/map.c` keeps up to 4 short-key entries (`< 24` bytes) inline inside
+    `toad_map_storage_t` with lazy `mem_pool_t` and `hash_map_t` allocation, atomically
+    upgrading to the CSTL hash map on the 5th key.
+  - `engine/src/sequence.c` and `engine/src/runtime.c` extend `toad_seq_fast_begin/call/end`
+    to `toSorted` and `Array.from`, supporting readonly borrowed object/string parameters and
+    move-returning self-contained owned objects when the callback arena is empty.
+  - `engine/src/generator.c` adds a 16-slot direct-mapped `contains_yield` cache per generator,
+    avoids full-struct `memset` on recycled frames/expressions, and short-circuits inline
+    scalar clones.
+

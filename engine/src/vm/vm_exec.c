@@ -1,0 +1,2498 @@
+/**
+ * @file vm_exec.c
+ * @brief Lightweight 16-byte register bytecode micro-VM executor with flat CallInfo stack
+ *
+ * Uses computed-goto dispatch on Clang/GCC and standard switch dispatch on MSVC.
+ * Preserves exact Toad semantics (int64 overflow fail-fast, 1e-15 div-by-zero,
+ * 1e-9 float equality, null->0 arithmetic coercion, max_nodes/max_loop_iterations/
+ * max_recursion, safe_point hooks, parameter/return primitive contracts, and
+ * two-pass outer variable writeback on normal exit, return, or error).
+ */
+
+#include "vm_internal.h"
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+
+#if defined(__GNUC__) || defined(__clang__)
+#define VM_LIKELY(x)   __builtin_expect(!!(x), 1)
+#define VM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define VM_USE_COMPUTED_GOTO 1
+#else
+#define VM_LIKELY(x)   (x)
+#define VM_UNLIKELY(x) (x)
+#define VM_USE_COMPUTED_GOTO 0
+#endif
+
+static int g_toad_vm_enabled = TOAD_VM_ENABLED;
+
+void toad_vm_set_enabled(int enabled) {
+    g_toad_vm_enabled = enabled != 0;
+}
+
+int toad_vm_is_enabled(void) {
+    return g_toad_vm_enabled;
+}
+
+typedef struct {
+    double *data;
+    size_t len;
+} vm_vec_view_t;
+
+enum {
+    TOAD_VM_FIELD_POOL_CAP   = 64,
+    TOAD_VM_UPVAL_POOL_CAP   = 32,
+    TOAD_VM_CLOSURE_POOL_CAP = 4
+};
+
+typedef struct {
+    toad_var_entry_t *slot;
+    const char *name;
+    uint8_t prim;
+} vm_upval_binding_t;
+
+typedef struct {
+    const toad_bc_chunk_t *chunk;
+    toad_func_t *func;
+    toad_env_t *lookup_env;
+    toad_instance_t *bound_instance;
+    const toad_type_t *site_type_args;
+    const toad_vm_field_binding_t *fields;
+    toad_instance_t *const *field_instances;
+    const uint8_t *prop_getters;
+    const uint8_t *prop_setters;
+    const vm_upval_binding_t *upvals;
+    uint8_t call_map[TOAD_VM_MAX_CALLS];
+    uint8_t param_prims[TOAD_VM_MAX_PARAMS];
+    uint8_t has_param_contracts;
+    uint8_t ret_prim;
+} vm_resolved_fn_t;
+
+typedef struct {
+    const uint32_t *pc;
+    size_t frame_bytes;
+    uint16_t base;
+    uint8_t fn_id;
+    uint8_t ret_dst;
+} vm_call_info_t;
+
+static inline int vm_reg_truthy(toad_reg_t r) {
+    switch (r.tag) {
+        case TOAD_REG_INT:  return r.u.i != 0;
+        case TOAD_REG_NUM:  return r.u.n != 0.0 && !isnan(r.u.n);
+        case TOAD_REG_BOOL: return r.u.b != 0;
+        default:            return 0;
+    }
+}
+
+static inline double vm_reg_to_double(toad_reg_t r) {
+    switch (r.tag) {
+        case TOAD_REG_NUM:  return r.u.n;
+        case TOAD_REG_INT:  return (double)r.u.i;
+        case TOAD_REG_BOOL: return r.u.b ? 1.0 : 0.0;
+        default:            return 0.0;
+    }
+}
+
+static inline int vm_reg_eq(toad_reg_t l, toad_reg_t r) {
+    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
+        return l.u.i == r.u.i;
+    if (l.tag == TOAD_REG_NULL || r.tag == TOAD_REG_NULL)
+        return l.tag == TOAD_REG_NULL && r.tag == TOAD_REG_NULL;
+    double dl = vm_reg_to_double(l);
+    double dr = vm_reg_to_double(r);
+    return fabs(dl - dr) < 1e-9;
+}
+
+static inline int vm_reg_strict_eq(toad_reg_t l, toad_reg_t r) {
+    if (l.tag == r.tag) {
+        switch (l.tag) {
+            case TOAD_REG_INT:  return l.u.i == r.u.i;
+            case TOAD_REG_NUM:  return l.u.n == r.u.n;
+            case TOAD_REG_BOOL: return (l.u.b != 0) == (r.u.b != 0);
+            case TOAD_REG_NULL: return 1;
+            default:            return 0;
+        }
+    }
+    if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_NUM) {
+        double n = r.u.n;
+        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == l.u.i;
+    }
+    if (l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_INT) {
+        double n = l.u.n;
+        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == r.u.i;
+    }
+    return 0;
+}
+
+static inline int vm_reg_lt(toad_reg_t l, toad_reg_t r) {
+    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
+        return l.u.i < r.u.i;
+    return vm_reg_to_double(l) < vm_reg_to_double(r);
+}
+
+static inline int vm_reg_le(toad_reg_t l, toad_reg_t r) {
+    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
+        return l.u.i <= r.u.i;
+    return vm_reg_to_double(l) <= vm_reg_to_double(r);
+}
+
+static inline int vm_i64_add(int64_t l, int64_t r, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_add_overflow(l, r, out);
+#else
+    if ((r > 0 && l > INT64_MAX - r) || (r < 0 && l < INT64_MIN - r)) return 0;
+    *out = l + r;
+    return 1;
+#endif
+}
+
+static inline int vm_i64_sub(int64_t l, int64_t r, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_sub_overflow(l, r, out);
+#else
+    if ((r > 0 && l < INT64_MIN + r) || (r < 0 && l > INT64_MAX + r)) return 0;
+    *out = l - r;
+    return 1;
+#endif
+}
+
+static inline int vm_i64_mul(int64_t l, int64_t r, int64_t *out) {
+#if defined(__GNUC__) || defined(__clang__)
+    return !__builtin_mul_overflow(l, r, out);
+#else
+    if (l > 0 ? (r > INT64_MAX / l || r < INT64_MIN / l)
+              : l < 0 && ((r > 0 && l < INT64_MIN / r) ||
+                          (r < 0 && l < INT64_MAX / r)))
+        return 0;
+    *out = l * r;
+    return 1;
+#endif
+}
+
+static const toad_node_t *vm_find_site(const toad_bc_chunk_t *chunk, uint32_t pc) {
+    if (!chunk) return NULL;
+    size_t lo = 0, hi = chunk->site_count;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        uint32_t mpc = chunk->sites[mid].pc;
+        if (mpc == pc) return chunk->sites[mid].node;
+        if (mpc < pc) lo = mid + 1;
+        else hi = mid;
+    }
+    return chunk->root_node;
+}
+
+static int vm_slow_loop_tick(toad_env_t *env, uint32_t tick_nodes) {
+    if (!env) return 1;
+    if (env->safe_point) {
+        if (env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_LOOP, 1) != 0) {
+            env->aborted = 1;
+            return 0;
+        }
+        if (tick_nodes > 0 &&
+            env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_STEP, tick_nodes) != 0) {
+            env->aborted = 1;
+            return 0;
+        }
+        return 1;
+    }
+    env->aborted = 1;
+    snprintf(env->error_msg, sizeof(env->error_msg), "Loop iteration limit exceeded");
+    return 0;
+}
+
+static int vm_slow_call_enter(toad_env_t *env, const toad_bc_chunk_t *callee,
+                              uint32_t active_depth, size_t *out_frame_bytes) {
+    size_t frame_bytes = sizeof(toad_call_frame_t) +
+                         (size_t)callee->param_count * sizeof(toad_value_t);
+    *out_frame_bytes = frame_bytes;
+    if (!env) return 1;
+    if (env->safe_point) {
+        if (callee->root_node && callee->root_node->line > 0) {
+            env->last_line = callee->root_node->line;
+            env->last_column = callee->root_node->column;
+        }
+        if (env->safe_point(env->safe_point_user_data,
+                            TOAD_SAFE_POINT_FUNCTION_ENTER, frame_bytes) != 0) {
+            env->aborted = 1;
+            return 0;
+        }
+        if (env->curr_recursion + active_depth + 1u > env->max_recursion) {
+            env->aborted = 1;
+            (void)env->safe_point(env->safe_point_user_data,
+                                  TOAD_SAFE_POINT_FUNCTION_LEAVE, frame_bytes);
+            return 0;
+        }
+        if (callee->entry_nodes > 0 &&
+            env->safe_point(env->safe_point_user_data,
+                            TOAD_SAFE_POINT_STEP, callee->entry_nodes) != 0) {
+            env->aborted = 1;
+            (void)env->safe_point(env->safe_point_user_data,
+                                  TOAD_SAFE_POINT_FUNCTION_LEAVE, frame_bytes);
+            return 0;
+        }
+        return 1;
+    }
+    env->aborted = 1;
+    return 0;
+}
+
+static void vm_unwind_safe_points(toad_env_t *env, int has_safe_point,
+                                  const vm_call_info_t *call_stack,
+                                  uint32_t call_depth,
+                                  int entry_entered, size_t entry_frame_bytes) {
+    if (!env || !has_safe_point) return;
+    while (call_depth > 0) {
+        --call_depth;
+        (void)env->safe_point(env->safe_point_user_data,
+                              TOAD_SAFE_POINT_FUNCTION_LEAVE,
+                              call_stack[call_depth].frame_bytes);
+    }
+    if (entry_entered) {
+        (void)env->safe_point(env->safe_point_user_data,
+                              TOAD_SAFE_POINT_FUNCTION_LEAVE,
+                              entry_frame_bytes);
+    }
+}
+
+static toad_var_entry_t *vm_lookup_binding(toad_env_t *env, uint16_t depth,
+                                           uint16_t index, const char *name) {
+    if (!env || !env->vars) return NULL;
+    if (depth == 1u) {
+        toad_var_table_t *vars = (toad_var_table_t *)env->vars;
+        if (vars->slots && index < vars->count) {
+            toad_frame_slot_t *fs = &vars->slots[index];
+            if (toad_var_name_eq(fs->name, name))
+                return toad_binding_slot(&fs->entry);
+        }
+    } else if (depth > 1u) {
+        toad_env_t *scope = env->parent;
+        for (unsigned hops = depth - 2u; hops && scope; --hops) scope = scope->parent;
+        if (scope && scope->vars) {
+            toad_var_table_t *vars = (toad_var_table_t *)scope->vars;
+            if (vars->slots && index < vars->count) {
+                toad_frame_slot_t *fs = &vars->slots[index];
+                if (toad_var_name_eq(fs->name, name))
+                    return toad_binding_slot(&fs->entry);
+            }
+        }
+    } else if (!env->parent) {
+        toad_var_table_t *vars = (toad_var_table_t *)env->vars;
+        if (vars->map_cache) {
+            size_t idx = (((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 11)) &
+                         (TOAD_MAP_CACHE_SIZE - 1);
+            toad_var_cache_slot_t *c = &vars->map_cache[idx];
+            if (c->key == name && c->epoch == vars->map_epoch &&
+                toad_var_name_eq(c->entry->name, name))
+                return toad_binding_slot(c->entry);
+        }
+    }
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, NULL);
+    return entry ? toad_binding_slot(entry) : NULL;
+}
+
+static int vm_validate_math_mask(uint32_t math_mask, toad_env_t *env) {
+    if (math_mask == 0) return 1;
+    for (int mid = 0; mid < TOAD_FAST_MATH_COUNT; ++mid) {
+        if (!(math_mask & (1u << (unsigned)mid))) continue;
+        const char *mname = toad_math_fast_name(mid);
+        toad_builtin_fn expected = toad_math_fast_fn(mid);
+        if (!mname || !expected ||
+            toad_resolve_unshadowed_builtin(env, mname) != expected)
+            return 0;
+    }
+    return 1;
+}
+
+static const toad_type_t *vm_resolve_type_param(const toad_type_t *t,
+                                                const toad_type_t *args) {
+    if (!t || t->kind != TOAD_TYPE_PARAMETER || !t->name) return t;
+    for (const toad_type_t *p = args; p; p = p->next) {
+        if (p->key && strcmp(p->key, t->name) == 0 &&
+            !((p->qualifiers ^ t->qualifiers) & TOAD_CLASS_PARAMETER))
+            return p;
+    }
+    return t;
+}
+
+static int vm_bind_resolved_contracts(vm_resolved_fn_t *rf, toad_env_t *caller_env) {
+    const toad_bc_chunk_t *ch = rf->chunk;
+    if (!ch->is_generic) {
+        rf->has_param_contracts = ch->has_param_contracts;
+        rf->ret_prim = ch->ret_prim;
+        if (ch->param_count > 0)
+            memcpy(rf->param_prims, ch->param_prims, ch->param_count);
+        return 1;
+    }
+
+    if (toad_env_type_arguments(rf->lookup_env) || toad_env_type_arguments(caller_env))
+        return 0;
+
+    const toad_node_t *body = ch->root_node;
+    const toad_type_t *inst_args = toad_instance_arguments_for(
+        rf->bound_instance, rf->func ? rf->func->owner_class : NULL);
+    const toad_type_t *types = (rf->site_type_args && body && body->type_args)
+                                   ? rf->site_type_args
+                                   : NULL;
+    if (types && (!types->key || toad_type_needs_bindings(types))) return 0;
+    if (!inst_args && !types) return 0;
+
+    mem_pool_t temp_arena;
+    if (mem_init(&temp_arena, 512) != 0) return 0;
+
+    toad_env_t temp_env = *rf->lookup_env;
+    toad_var_table_t temp_vars;
+    memset(&temp_vars, 0, sizeof(temp_vars));
+    temp_env.parent = rf->lookup_env;
+    temp_env.vars = &temp_vars;
+
+    toad_type_t local_type;
+    if (!types) {
+        temp_vars.type_arguments = inst_args;
+    } else if (!types->next && !body->type_args->next) {
+        local_type = *types;
+        local_type.key = body->type_args->name;
+        local_type.next = (toad_type_t *)inst_args;
+        temp_vars.type_arguments = &local_type;
+    } else {
+        toad_type_t *head = toad_copy_type_arguments(types, caller_env, &temp_arena);
+        if (!head) { mem_destroy(&temp_arena); return 0; }
+        toad_type_t **tail = &head;
+        const toad_type_t *formal = body->type_args;
+        while (*tail && formal) {
+            (*tail)->key = formal->name;
+            formal = formal->next;
+            tail = &(*tail)->next;
+        }
+        if (*tail || formal) { mem_destroy(&temp_arena); return 0; }
+        *tail = (toad_type_t *)inst_args;
+        temp_vars.type_arguments = head;
+    }
+
+    int ok = 1;
+    toad_type_t view;
+    rf->ret_prim = VM_PRIM_ANY;
+    if (ch->ret_contract) {
+        const toad_type_t *rc = toad_bind_contract(ch->ret_contract, &temp_env, &temp_arena, &view);
+        rc = vm_resolve_type_param(rc, temp_vars.type_arguments);
+        if (!rc) {
+            ok = 0;
+        } else if (rc->kind == TOAD_TYPE_NAME && !rc->children && !rc->result &&
+                   rc->name && strcmp(rc->name, "void") == 0) {
+            rf->ret_prim = VM_PRIM_VOID;
+        } else if (!vm_classify_prim_contract(rc, &rf->ret_prim)) {
+            ok = 0;
+        }
+    }
+
+    rf->has_param_contracts = 0;
+    for (uint8_t p = 0; ok && p < ch->param_count; ++p) {
+        rf->param_prims[p] = VM_PRIM_ANY;
+        if (ch->param_contracts[p]) {
+            const toad_type_t *pc = toad_bind_contract(ch->param_contracts[p],
+                                                       &temp_env, &temp_arena, &view);
+            pc = vm_resolve_type_param(pc, temp_vars.type_arguments);
+            if (!pc || !vm_classify_prim_contract(pc, &rf->param_prims[p])) {
+                ok = 0;
+            } else if (rf->param_prims[p] != VM_PRIM_ANY) {
+                rf->has_param_contracts = 1;
+            }
+        }
+    }
+
+    mem_destroy(&temp_arena);
+    return ok;
+}
+
+static int vm_intern_resolved(vm_resolved_fn_t *resolved, uint8_t *count,
+                              const toad_bc_chunk_t *callee, toad_func_t *tf,
+                              toad_env_t *lenv, toad_instance_t *callee_inst,
+                              const toad_type_t *site_type_args) {
+    for (uint8_t k = 0; k < *count; ++k) {
+        if (resolved[k].chunk == callee && resolved[k].func == tf &&
+            resolved[k].bound_instance == callee_inst &&
+            resolved[k].site_type_args == site_type_args)
+            return (int)k;
+    }
+    if (*count >= TOAD_VM_MAX_CALLS) return -1;
+    uint8_t found = (*count)++;
+    resolved[found].chunk = callee;
+    resolved[found].func = tf;
+    resolved[found].lookup_env = tf->closure_env ? tf->closure_env : lenv;
+    resolved[found].bound_instance = callee_inst;
+    resolved[found].site_type_args = site_type_args;
+    resolved[found].fields = NULL;
+    resolved[found].field_instances = NULL;
+    resolved[found].prop_getters = NULL;
+    resolved[found].prop_setters = NULL;
+    resolved[found].upvals = NULL;
+    memset(resolved[found].call_map, 0, sizeof(resolved[found].call_map));
+    if (!vm_bind_resolved_contracts(&resolved[found], lenv)) {
+        (*count)--;
+        return -1;
+    }
+    return (int)found;
+}
+
+static int vm_resolve_call_graph(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
+                                 toad_instance_t *root_instance,
+                                 toad_instance_t *const *objs,
+                                 const uint8_t *obj_has_contract,
+                                 toad_env_t *env, vm_resolved_fn_t *resolved,
+                                 toad_vm_field_binding_t *field_pool,
+                                 toad_instance_t **field_inst_pool,
+                                 uint8_t *prop_getter_pool,
+                                 uint8_t *prop_setter_pool,
+                                 vm_upval_binding_t *upval_pool,
+                                 toad_vm_ephemeral_chunk_t **closure_pool_ptr,
+                                 toad_func_t *closure_funcs,
+                                 uint8_t *out_upval_used,
+                                 uint8_t *out_count) {
+    resolved[0].chunk = root_chunk;
+    resolved[0].func = root_func;
+    resolved[0].lookup_env = (root_func && root_func->closure_env) ? root_func->closure_env : env;
+    resolved[0].bound_instance = root_instance;
+    resolved[0].site_type_args = NULL;
+    resolved[0].fields = NULL;
+    resolved[0].field_instances = NULL;
+    resolved[0].prop_getters = NULL;
+    resolved[0].prop_setters = NULL;
+    resolved[0].upvals = NULL;
+    memset(resolved[0].call_map, 0, sizeof(resolved[0].call_map));
+    if (!vm_bind_resolved_contracts(&resolved[0], env)) return 0;
+    uint8_t count = 1;
+    uint8_t field_used = 0;
+    uint8_t upval_used = 0;
+    uint8_t closure_used = 0;
+
+    for (uint8_t idx = 0; idx < count; ++idx) {
+        const toad_bc_chunk_t *ch = resolved[idx].chunk;
+        toad_env_t *lenv = resolved[idx].lookup_env;
+        toad_class_t *cur_class = resolved[idx].func
+                                      ? resolved[idx].func->owner_class
+                                      : eval_current_class(env);
+        if (!vm_validate_math_mask(ch->math_mask, lenv)) return 0;
+
+        /* Bind scalar closure upvalues for function chunks that capture outer bindings. */
+        if (ch->is_func && ch->num_ext > 0) {
+            if ((uint32_t)upval_used + (uint32_t)ch->num_ext > TOAD_VM_UPVAL_POOL_CAP)
+                return 0;
+            resolved[idx].upvals = &upval_pool[upval_used];
+            for (uint8_t u = 0; u < ch->num_ext; ++u) {
+                const toad_vm_ext_var_t *ev = &ch->ext_vars[u];
+                toad_var_entry_t *raw = toad_env_find_binding(lenv, ev->name, NULL);
+                toad_var_entry_t *slot = raw ? toad_binding_slot(raw) : NULL;
+                if (!slot || slot->uninitialized) return 0;
+                toad_reg_t dummy;
+                if (!vm_reg_from_value(slot->value, &dummy)) return 0;
+                uint8_t uprim = VM_PRIM_ANY;
+                if (ev->is_written) {
+                    if (slot->is_constant || slot->is_borrowed) return 0;
+                    if (!vm_classify_prim_contract(slot->contract, &uprim)) return 0;
+                }
+                upval_pool[upval_used + u].slot = slot;
+                upval_pool[upval_used + u].name = ev->name;
+                upval_pool[upval_used + u].prim = uprim;
+            }
+            upval_used = (uint8_t)(upval_used + ch->num_ext);
+        }
+
+        if (ch->num_fields > 0) {
+            if ((uint32_t)field_used + (uint32_t)ch->num_fields > TOAD_VM_FIELD_POOL_CAP)
+                return 0;
+            resolved[idx].fields = &field_pool[field_used];
+            resolved[idx].field_instances = &field_inst_pool[field_used];
+            resolved[idx].prop_getters = &prop_getter_pool[field_used];
+            resolved[idx].prop_setters = &prop_setter_pool[field_used];
+            for (uint8_t f = 0; f < ch->num_fields; ++f) {
+                const toad_vm_field_site_t *fs = &ch->field_sites[f];
+                toad_instance_t *target_inst = (fs->obj_idx == TOAD_VM_OBJ_THIS)
+                                                   ? resolved[idx].bound_instance
+                                                   : objs[fs->obj_idx];
+                if (!target_inst) return 0;
+                uint8_t pidx = (uint8_t)(field_used + f);
+                prop_getter_pool[pidx] = 0xFF;
+                prop_setter_pool[pidx] = 0xFF;
+                if (!toad_instance_bind_vm_scalar_field(target_inst, fs->member, cur_class,
+                                                        fs->receiver_node, fs->is_written,
+                                                        &field_pool[pidx])) {
+                    if (env->exec_script_body) return 0;
+                    if (fs->obj_idx != TOAD_VM_OBJ_THIS && obj_has_contract &&
+                        obj_has_contract[fs->obj_idx])
+                        return 0;
+                    toad_func_t *gfn = NULL;
+                    toad_func_t *sfn = NULL;
+                    if (!toad_instance_bind_vm_property(target_inst, fs->member, cur_class,
+                                                        fs->receiver_node,
+                                                        fs->is_read, fs->is_written,
+                                                        &gfn, &sfn))
+                        return 0;
+                    memset(&field_pool[pidx], 0, sizeof(field_pool[pidx]));
+                    if (gfn) {
+                        if (!gfn->data.script.body ||
+                            gfn->data.script.body->type != TOAD_NODE_BLOCK)
+                            return 0;
+                        const toad_bc_chunk_t *gch = gfn->data.script.body->data.block.bytecode;
+                        if (!gch || !gch->is_func || !gch->is_method || gch->param_count != 0 ||
+                            gch->num_ext != 0 || gch->num_vecs != 0 || gch->num_objs != 0)
+                            return 0;
+                        int gid = vm_intern_resolved(resolved, &count, gch, gfn, lenv, target_inst, NULL);
+                        if (gid < 0) return 0;
+                        prop_getter_pool[pidx] = (uint8_t)gid;
+                    }
+                    if (sfn) {
+                        if (!sfn->data.script.body ||
+                            sfn->data.script.body->type != TOAD_NODE_BLOCK)
+                            return 0;
+                        const toad_bc_chunk_t *sch = sfn->data.script.body->data.block.bytecode;
+                        if (!sch || !sch->is_func || !sch->is_method || sch->param_count != 1 ||
+                            sch->num_ext != 0 || sch->num_vecs != 0 || sch->num_objs != 0)
+                            return 0;
+                        int sid = vm_intern_resolved(resolved, &count, sch, sfn, lenv, target_inst, NULL);
+                        if (sid < 0) return 0;
+                        prop_setter_pool[pidx] = (uint8_t)sid;
+                    }
+                }
+                field_inst_pool[pidx] = target_inst;
+            }
+            field_used = (uint8_t)(field_used + ch->num_fields);
+        }
+
+        if (ch->num_calls > 0 && env->exec_script_body) return 0;
+        for (uint8_t s = 0; s < ch->num_calls; ++s) {
+            const toad_vm_call_site_t *cs = &ch->call_sites[s];
+            toad_func_t *tf = NULL;
+            const toad_bc_chunk_t *callee = NULL;
+            toad_instance_t *callee_inst = NULL;
+
+            if (cs->kind == VM_CALL_FREE) {
+                toad_var_entry_t *binding = toad_env_find_binding(lenv, cs->name, NULL);
+                if (binding) {
+                    toad_var_entry_t *bslot = toad_binding_slot(binding);
+                    if (!bslot || bslot->uninitialized ||
+                        bslot->value.type != TOAD_VAL_FUNCTION ||
+                        (bslot->value.flags & TOAD_FUNC_FLAG_PROMISE_SETTLER) ||
+                        bslot->value.data.function.owner_class != NULL ||
+                        toad_func_arg_count(bslot->value) != cs->argc ||
+                        !bslot->value.data.function.body)
+                        return 0;
+                    const toad_node_t *cbody = bslot->value.data.function.body;
+                    toad_env_t *cenv = bslot->value.data.function.closure_env;
+                    int ci = -1;
+                    for (uint8_t j = 0; j < closure_used; ++j) {
+                        if (closure_funcs[j].data.script.body == cbody &&
+                            closure_funcs[j].closure_env == cenv) {
+                            ci = (int)j;
+                            break;
+                        }
+                    }
+                    if (ci < 0) {
+                        if (closure_used >= TOAD_VM_CLOSURE_POOL_CAP) return 0;
+                        if (!*closure_pool_ptr) {
+                            *closure_pool_ptr = (toad_vm_ephemeral_chunk_t *)malloc(
+                                TOAD_VM_CLOSURE_POOL_CAP * sizeof(toad_vm_ephemeral_chunk_t));
+                            if (!*closure_pool_ptr) return 0;
+                        }
+                        ci = (int)closure_used;
+                        if (!toad_vm_compile_ephemeral_func(
+                                &(*closure_pool_ptr)[ci], cbody,
+                                bslot->value.data.function.arg_params, cs->argc, 1))
+                            return 0;
+                        memset(&closure_funcs[ci], 0, sizeof(closure_funcs[ci]));
+                        closure_funcs[ci].name = (char *)cs->name;
+                        closure_funcs[ci].is_script = 1;
+                        closure_funcs[ci].closure_env = cenv;
+                        closure_funcs[ci].data.script.arg_params =
+                            bslot->value.data.function.arg_params;
+                        closure_funcs[ci].data.script.arg_count = cs->argc;
+                        closure_funcs[ci].data.script.body = (toad_node_t *)cbody;
+                        closure_used++;
+                    }
+                    tf = &closure_funcs[ci];
+                    callee = &(*closure_pool_ptr)[ci].chunk;
+                } else {
+                    tf = toad_registered_function(lenv, cs->name, 1);
+                    if (!tf || !tf->is_script || tf->owner_class ||
+                        !tf->data.script.body || tf->data.script.body->type != TOAD_NODE_BLOCK)
+                        return 0;
+                    callee = tf->data.script.body->data.block.bytecode;
+                    if (!callee || !callee->is_func || callee->is_method ||
+                        callee->param_count != cs->argc ||
+                        callee->num_ext != 0 || callee->num_vecs != 0 || callee->num_objs != 0)
+                        return 0;
+                }
+            } else if (cs->kind == VM_CALL_METHOD) {
+                callee_inst = (cs->obj_idx == TOAD_VM_OBJ_THIS)
+                                  ? resolved[idx].bound_instance
+                                  : objs[cs->obj_idx];
+                if (!callee_inst || !callee_inst->klass) return 0;
+                tf = toad_class_resolve_vm_method(callee_inst->klass, callee_inst, cs->name,
+                                                  cs->argc, cur_class, cs->receiver_node);
+                if (!tf || !tf->data.script.body || tf->data.script.body->type != TOAD_NODE_BLOCK)
+                    return 0;
+                callee = tf->data.script.body->data.block.bytecode;
+                if (!callee || !callee->is_func || !callee->is_method ||
+                    callee->param_count != cs->argc ||
+                    callee->num_ext != 0 || callee->num_vecs != 0 || callee->num_objs != 0)
+                    return 0;
+            } else if (cs->kind == VM_CALL_SUPER) {
+                callee_inst = resolved[idx].bound_instance;
+                toad_class_t *owner = resolved[idx].func ? resolved[idx].func->owner_class : NULL;
+                if (!callee_inst || !owner || !owner->prototype) return 0;
+                tf = toad_class_resolve_vm_method(owner->prototype, NULL, cs->name,
+                                                  cs->argc, owner, cs->receiver_node);
+                if (!tf || !tf->data.script.body || tf->data.script.body->type != TOAD_NODE_BLOCK)
+                    return 0;
+                callee = tf->data.script.body->data.block.bytecode;
+                if (!callee || !callee->is_func || !callee->is_method ||
+                    callee->param_count != cs->argc ||
+                    callee->num_ext != 0 || callee->num_vecs != 0 || callee->num_objs != 0)
+                    return 0;
+            } else {
+                return 0;
+            }
+
+            const toad_type_t *site_ta = cs->site ? cs->site->type_args : NULL;
+            uint8_t sret = VM_PRIM_ANY;
+            uint8_t sp_prims[TOAD_VM_MAX_PARAMS];
+            int has_site_sig = 0;
+            if (cs->site && cs->site->annotation) {
+                const toad_type_t *sig = cs->site->annotation;
+                if (toad_ambient_signature(sig) || toad_is_guard(sig->result)) return 0;
+                if (sig->result && sig->result->kind == TOAD_TYPE_NAME &&
+                    !sig->result->children && !sig->result->result &&
+                    sig->result->name && strcmp(sig->result->name, "void") == 0) {
+                    sret = VM_PRIM_VOID;
+                } else if (!vm_classify_prim_contract(sig->result, &sret)) {
+                    return 0;
+                }
+                const toad_type_t *sp = sig->children;
+                for (uint8_t p = 0; p < cs->argc; ++p) {
+                    if (!sp || !vm_classify_prim_contract(sp, &sp_prims[p])) return 0;
+                    sp = sp->next;
+                }
+                has_site_sig = 1;
+            }
+            int found = vm_intern_resolved(resolved, &count, callee, tf, lenv, callee_inst, site_ta);
+            if (found < 0) return 0;
+            if (has_site_sig) {
+                if (sret != VM_PRIM_ANY && resolved[found].ret_prim != sret) return 0;
+                for (uint8_t p = 0; p < cs->argc; ++p) {
+                    if (sp_prims[p] != VM_PRIM_ANY && resolved[found].param_prims[p] != sp_prims[p])
+                        return 0;
+                }
+            }
+            resolved[idx].call_map[s] = (uint8_t)found;
+        }
+    }
+    *out_upval_used = upval_used;
+    *out_count = count;
+    return 1;
+}
+
+static void vm_writeback_ext(const toad_bc_chunk_t *chunk, toad_env_t *env,
+                             toad_var_entry_t **ext_slots,
+                             const toad_reg_t *init_vals,
+                             const toad_reg_t *regs) {
+    if (!chunk || chunk->is_func || chunk->num_ext == 0) return;
+    /* Pass 1: update all existing slots BEFORE any new binding insertion can
+     * rehash env->vars->map and invalidate cached toad_var_entry_t pointers. */
+    for (uint8_t k = 0; k < chunk->num_ext; ++k) {
+        if (!chunk->ext_vars[k].is_written) continue;
+        toad_var_entry_t *slot = ext_slots[k];
+        if (!slot) continue;
+        toad_reg_t val = regs[chunk->ext_vars[k].reg];
+        if (val.tag == TOAD_REG_UNSET) continue;
+        if (val.tag != init_vals[k].tag || val.u.i != init_vals[k].u.i) {
+            slot->value = vm_reg_to_value(val);
+            if (slot->revision != UINT64_MAX) ++slot->revision;
+        }
+    }
+    /* Pass 2: create any newly assigned outer bindings after Pass 1 completes. */
+    for (uint8_t k = 0; k < chunk->num_ext; ++k) {
+        if (!chunk->ext_vars[k].is_written || ext_slots[k]) continue;
+        toad_reg_t val = regs[chunk->ext_vars[k].reg];
+        if (val.tag == TOAD_REG_UNSET) continue;
+        toad_env_assign(env, chunk->ext_vars[k].name, vm_reg_to_value(val));
+    }
+}
+
+static inline void vm_sync_budgets(toad_env_t *env, int has_safe_point,
+                                   uint32_t loops_rem, uint32_t nodes_rem) {
+    if (!env || has_safe_point) return;
+    env->curr_loop_iterations = env->max_loop_iterations - loops_rem;
+    env->curr_nodes = env->max_nodes - nodes_rem;
+}
+
+static inline void vm_write_scalar_value(toad_value_t *dst, toad_reg_t r) {
+    switch (r.tag) {
+        case TOAD_REG_INT:  dst->type = TOAD_VAL_INTEGER; dst->data.integer = r.u.i; break;
+        case TOAD_REG_NUM:  dst->type = TOAD_VAL_NUMBER;  dst->data.number  = r.u.n; break;
+        case TOAD_REG_BOOL: dst->type = TOAD_VAL_BOOL;    dst->data.boolean = r.u.b != 0; break;
+        default:            dst->type = TOAD_VAL_NULL;    break;
+    }
+}
+
+static inline double vm_eval_math1(int mid, double x) {
+    switch (mid) {
+        case TOAD_FAST_MATH_SIN:   return sin(x);
+        case TOAD_FAST_MATH_COS:   return cos(x);
+        case TOAD_FAST_MATH_TAN:   return tan(x);
+        case TOAD_FAST_MATH_SQRT:  return sqrt(x);
+        case TOAD_FAST_MATH_ABS:   return fabs(x);
+        case TOAD_FAST_MATH_EXP:   return exp(x);
+        case TOAD_FAST_MATH_LOG:   return log(x);
+        case TOAD_FAST_MATH_CEIL:  return ceil(x);
+        case TOAD_FAST_MATH_FLOOR: return floor(x);
+        case TOAD_FAST_MATH_ROUND: return round(x);
+        default:                   return 0.0;
+    }
+}
+
+typedef struct {
+    toad_sequence_op_t op;
+    const double *src_data;
+    size_t count;
+    size_t step;
+    size_t cur_i;
+    toad_value_t vec_out;
+    double *dst_data;
+    size_t dst_len;
+    toad_reg_t acc;
+    const toad_type_t *contract;
+    const toad_node_t *site;
+    uint8_t out_prim;
+    uint8_t is_reduce;
+    uint8_t backwards;
+    uint8_t has_vec_out;
+} vm_seq_batch_t;
+
+/* Shared execution core for compiled loops (entry_is_func == 0), direct
+ * function/method invocations (entry_is_func == 1, seq == NULL), and batch
+ * vector sequence callbacks (entry_is_func == 1, seq != NULL). */
+static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
+                               toad_instance_t *root_instance,
+                               int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
+                               vm_seq_batch_t *seq,
+                               toad_vm_ephemeral_chunk_t **closure_pool_out,
+                               toad_env_t *env, toad_value_t *out) {
+    /* 0. Hoist outer OOP instance variables (loop chunks only) before call graph binding. */
+    toad_instance_t *objs[TOAD_VM_MAX_OBJS];
+    uint8_t obj_has_contract[TOAD_VM_MAX_OBJS];
+    if (root_chunk->num_objs > 0) {
+        toad_env_t *cap_root = toad_capture_root(env);
+        const toad_var_table_t *root_vars = cap_root ? (const toad_var_table_t *)cap_root->vars : NULL;
+        for (uint8_t o = 0; o < root_chunk->num_objs; ++o) {
+            const toad_vm_obj_var_t *ov = &root_chunk->obj_vars[o];
+            toad_var_entry_t *slot = vm_lookup_binding(env, ov->slot_depth, ov->slot_index, ov->name);
+            if (!slot || slot->uninitialized || slot->value.type != TOAD_VAL_INSTANCE ||
+                !slot->value.data.instance_val.instance)
+                return 0;
+            toad_instance_t *inst = slot->value.data.instance_val.instance;
+            obj_has_contract[o] = (uint8_t)(slot->contract != NULL);
+            if (ov->is_written) {
+                if (root_vars && root_vars->writes) return 0;
+                if (slot->contract) {
+                    const toad_type_t *ct = slot->contract;
+                    if (ct->kind != TOAD_TYPE_NAME || ct->qualifiers || ct->children ||
+                        !ct->name || !inst->klass || !inst->klass->name ||
+                        strcmp(ct->name, inst->klass->name) != 0)
+                        return 0;
+                }
+            }
+            objs[o] = inst;
+        }
+    }
+
+    vm_resolved_fn_t resolved[TOAD_VM_MAX_CALLS];
+    toad_vm_field_binding_t field_pool[TOAD_VM_FIELD_POOL_CAP];
+    toad_instance_t *field_inst_pool[TOAD_VM_FIELD_POOL_CAP];
+    uint8_t prop_getter_pool[TOAD_VM_FIELD_POOL_CAP];
+    uint8_t prop_setter_pool[TOAD_VM_FIELD_POOL_CAP];
+    vm_upval_binding_t upval_pool[TOAD_VM_UPVAL_POOL_CAP];
+    toad_func_t closure_funcs[TOAD_VM_CLOSURE_POOL_CAP];
+    uint8_t upval_used = 0;
+    uint8_t resolved_count = 0;
+    if (!vm_resolve_call_graph(root_chunk, root_func, root_instance, objs, obj_has_contract, env,
+                               resolved, field_pool, field_inst_pool,
+                               prop_getter_pool, prop_setter_pool, upval_pool,
+                               closure_pool_out, closure_funcs, &upval_used, &resolved_count))
+        return 0;
+
+    /* 1. Validate & hoist vector bindings (loop chunks only). */
+    vm_vec_view_t vecs[TOAD_VM_MAX_VECS];
+    if (root_chunk->num_vecs > 0) {
+        toad_env_t *cap_root = toad_capture_root(env);
+        const toad_var_table_t *root_vars = cap_root ? (const toad_var_table_t *)cap_root->vars : NULL;
+        if (root_vars && root_vars->writes) return 0;
+
+        for (uint8_t v = 0; v < root_chunk->num_vecs; ++v) {
+            const toad_vm_vec_var_t *vv = &root_chunk->vec_vars[v];
+            toad_var_entry_t *slot = vm_lookup_binding(env, vv->slot_depth, vv->slot_index, vv->name);
+            if (!slot || slot->uninitialized || slot->value.type != TOAD_VAL_VECTOR)
+                return 0;
+            if (vv->is_written) {
+                if (slot->is_constant || slot->contract || slot->is_borrowed ||
+                    !slot->value.storage || mem_buffer_ref_count(slot->value.storage) > 1)
+                    return 0;
+            } else if (slot->contract && slot->contract->kind == TOAD_TYPE_TUPLE) {
+                return 0;
+            }
+            vecs[v].data = slot->value.data.vector.data;
+            vecs[v].len = slot->value.data.vector.size;
+        }
+    }
+
+    /* 2. Prepare flat register stack and hoist outer scalar bindings or function args. */
+    toad_reg_t reg_stack[TOAD_VM_STACK_REGS];
+    toad_var_entry_t *ext_slots[TOAD_VM_MAX_EXT_VARS];
+    toad_reg_t init_vals[TOAD_VM_MAX_EXT_VARS];
+    uint8_t ext_prim[TOAD_VM_MAX_EXT_VARS];
+
+    if (entry_is_func) {
+        if (entry_argc != root_chunk->param_count) return 0;
+        for (size_t i = 0; i < entry_argc; ++i) {
+            toad_reg_t rv;
+            if (!vm_reg_from_value(entry_args[i], &rv)) return 0;
+            if (root_chunk->has_param_contracts &&
+                !vm_reg_matches_prim(root_chunk->param_prims[i], rv))
+                return 0;
+            reg_stack[i] = rv;
+        }
+    } else {
+        for (uint8_t k = 0; k < root_chunk->num_ext; ++k) {
+            const toad_vm_ext_var_t *ev = &root_chunk->ext_vars[k];
+            toad_var_entry_t *slot = vm_lookup_binding(env, ev->slot_depth, ev->slot_index, ev->name);
+            ext_slots[k] = slot;
+            ext_prim[k] = VM_PRIM_ANY;
+
+            if (slot) {
+                if (slot->uninitialized) return 0;
+                toad_reg_t reg_val;
+                if (!vm_reg_from_value(slot->value, &reg_val)) return 0;
+                if (ev->is_written) {
+                    if (slot->is_constant || slot->is_borrowed) return 0;
+                    uint8_t prim = VM_PRIM_ANY;
+                    if (!vm_classify_prim_contract(slot->contract, &prim)) return 0;
+                    if (prim != VM_PRIM_ANY && prim != VM_PRIM_NUMBER) return 0;
+                    ext_prim[k] = prim;
+                }
+                reg_stack[ev->reg] = reg_val;
+                init_vals[k] = reg_val;
+            } else {
+                if (ev->is_read && !ev->is_written) return 0;
+                toad_reg_t unset = { .tag = TOAD_REG_UNSET };
+                reg_stack[ev->reg] = unset;
+                init_vals[k] = unset;
+            }
+        }
+        /* Reject if any live closure upvalue aliases a register-promoted loop ext_var. */
+        if (upval_used > 0 && root_chunk->num_ext > 0) {
+            for (uint8_t u = 0; u < upval_used; ++u) {
+                for (uint8_t k = 0; k < root_chunk->num_ext; ++k) {
+                    if (ext_slots[k] && ext_slots[k] == upval_pool[u].slot)
+                        return 0;
+                }
+            }
+        }
+    }
+
+    /* 3. Initialize safety budgets in local registers. */
+    int has_safe_point = env->safe_point != NULL;
+    uint32_t loops_rem = 0;
+    uint32_t nodes_rem = 0;
+    uint32_t recursion_rem = 0;
+    int entry_entered = 0;
+    size_t entry_frame_bytes = 0;
+    uint32_t init_cost = entry_is_func ? (uint32_t)root_chunk->entry_nodes : root_chunk->init_nodes;
+
+    if (entry_is_func) {
+        entry_frame_bytes = sizeof(toad_call_frame_t) + entry_argc * sizeof(toad_value_t);
+        if (has_safe_point) {
+            if (root_chunk->root_node && root_chunk->root_node->line > 0) {
+                env->last_line = root_chunk->root_node->line;
+                env->last_column = root_chunk->root_node->column;
+            }
+            if (env->safe_point(env->safe_point_user_data,
+                                TOAD_SAFE_POINT_FUNCTION_ENTER, entry_frame_bytes) != 0) {
+                env->aborted = 1;
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+            entry_entered = 1;
+        }
+        if (env->curr_recursion >= env->max_recursion) {
+            env->aborted = 1;
+            if (entry_entered)
+                (void)env->safe_point(env->safe_point_user_data,
+                                      TOAD_SAFE_POINT_FUNCTION_LEAVE, entry_frame_bytes);
+            *out = toad_val_num(0.0);
+            return 1;
+        }
+        if (has_safe_point) {
+            if (init_cost > 0 &&
+                env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_STEP, init_cost) != 0) {
+                env->aborted = 1;
+                (void)env->safe_point(env->safe_point_user_data,
+                                      TOAD_SAFE_POINT_FUNCTION_LEAVE, entry_frame_bytes);
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+        } else {
+            recursion_rem = env->max_recursion - (env->curr_recursion + 1u);
+            loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                            ? env->max_loop_iterations - env->curr_loop_iterations
+                            : 0u;
+            nodes_rem = env->curr_nodes <= env->max_nodes
+                            ? env->max_nodes - env->curr_nodes
+                            : 0u;
+            if (nodes_rem < init_cost) {
+                env->curr_nodes = env->max_nodes;
+                env->aborted = 1;
+                snprintf(env->error_msg, sizeof(env->error_msg), "Node limit exceeded");
+                if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+            nodes_rem -= init_cost;
+            if (seq) {
+                if (loops_rem == 0) {
+                    env->aborted = 1;
+                    snprintf(env->error_msg, sizeof(env->error_msg), "Loop iteration limit exceeded");
+                    if (seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+                    *out = toad_val_num(0.0);
+                    return 1;
+                }
+                --loops_rem;
+            }
+        }
+    } else {
+        if (has_safe_point) {
+            if (init_cost > 0 &&
+                env->safe_point(env->safe_point_user_data, TOAD_SAFE_POINT_STEP, init_cost) != 0) {
+                env->aborted = 1;
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+        } else {
+            recursion_rem = env->curr_recursion <= env->max_recursion
+                                ? env->max_recursion - env->curr_recursion
+                                : 0u;
+            loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                            ? env->max_loop_iterations - env->curr_loop_iterations
+                            : 0u;
+            nodes_rem = env->curr_nodes <= env->max_nodes
+                            ? env->max_nodes - env->curr_nodes
+                            : 0u;
+            if (nodes_rem < init_cost) {
+                env->curr_nodes = env->max_nodes;
+                env->aborted = 1;
+                snprintf(env->error_msg, sizeof(env->error_msg), "Node limit exceeded");
+                if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+            nodes_rem -= init_cost;
+            if (seq) {
+                if (loops_rem == 0) {
+                    env->aborted = 1;
+                    snprintf(env->error_msg, sizeof(env->error_msg), "Loop iteration limit exceeded");
+                    if (seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+                    *out = toad_val_num(0.0);
+                    return 1;
+                }
+                --loops_rem;
+            }
+        }
+    }
+
+    vm_call_info_t call_stack[TOAD_VM_MAX_CALL_DEPTH];
+    uint32_t call_depth = 0;
+
+    uint8_t cur_fn_id = 0;
+    const vm_resolved_fn_t *cur_fn = &resolved[0];
+    const toad_bc_chunk_t *cur_chunk = root_chunk;
+    uint16_t cur_base = 0;
+    toad_reg_t *regs = reg_stack;
+    const uint32_t *code = cur_chunk->code;
+    const toad_reg_t *consts = cur_chunk->consts;
+    const toad_vm_for_meta_t *for_meta = cur_chunk->for_meta;
+    const toad_vm_field_binding_t *fields = cur_fn->fields;
+    const uint32_t *pc = code;
+    uint32_t ins;
+
+#if VM_USE_COMPUTED_GOTO
+    static const void *const dispatch_table[VM_OP_COUNT] = {
+        [VM_OP_LOADK]          = &&op_LOADK,
+        [VM_OP_LOADI]          = &&op_LOADI,
+        [VM_OP_LOADNULL]       = &&op_LOADNULL,
+        [VM_OP_LOADBOOL]       = &&op_LOADBOOL,
+        [VM_OP_MOVE]           = &&op_MOVE,
+        [VM_OP_ADD]            = &&op_ADD,
+        [VM_OP_SUB]            = &&op_SUB,
+        [VM_OP_MUL]            = &&op_MUL,
+        [VM_OP_DIV]            = &&op_DIV,
+        [VM_OP_MOD]            = &&op_MOD,
+        [VM_OP_POW]            = &&op_POW,
+        [VM_OP_ADDI]           = &&op_ADDI,
+        [VM_OP_MULI]           = &&op_MULI,
+        [VM_OP_ADDK]           = &&op_ADDK,
+        [VM_OP_SUBK]           = &&op_SUBK,
+        [VM_OP_MULK]           = &&op_MULK,
+        [VM_OP_DIVK]           = &&op_DIVK,
+        [VM_OP_MODK]           = &&op_MODK,
+        [VM_OP_NEG]            = &&op_NEG,
+        [VM_OP_POS]            = &&op_POS,
+        [VM_OP_NOT]            = &&op_NOT,
+        [VM_OP_TOBOOL]         = &&op_TOBOOL,
+        [VM_OP_LT]             = &&op_LT,
+        [VM_OP_LE]             = &&op_LE,
+        [VM_OP_EQ]             = &&op_EQ,
+        [VM_OP_NE]             = &&op_NE,
+        [VM_OP_STRICT_EQ]      = &&op_STRICT_EQ,
+        [VM_OP_STRICT_NE]      = &&op_STRICT_NE,
+        [VM_OP_JMP]            = &&op_JMP,
+        [VM_OP_JUMPIF]         = &&op_JUMPIF,
+        [VM_OP_JUMPIFNOT]      = &&op_JUMPIFNOT,
+        [VM_OP_JMPNOTNULL]     = &&op_JMPNOTNULL,
+        [VM_OP_JGE_S]          = &&op_JGE_S,
+        [VM_OP_JGT_S]          = &&op_JGT_S,
+        [VM_OP_JNE_S]          = &&op_JNE_S,
+        [VM_OP_JEQ_S]          = &&op_JEQ_S,
+        [VM_OP_JNZ_S]          = &&op_JNZ_S,
+        [VM_OP_JZ_S]           = &&op_JZ_S,
+        [VM_OP_LOOP_TICK]      = &&op_LOOP_TICK,
+        [VM_OP_FORPREP_I]      = &&op_FORPREP_I,
+        [VM_OP_FORLOOP_I]      = &&op_FORLOOP_I,
+        [VM_OP_VEC_GET_F]      = &&op_VEC_GET_F,
+        [VM_OP_VEC_SET_F]      = &&op_VEC_SET_F,
+        [VM_OP_VEC_ADD_F]      = &&op_VEC_ADD_F,
+        [VM_OP_MATH1]          = &&op_MATH1,
+        [VM_OP_MATH_MIN]       = &&op_MATH_MIN,
+        [VM_OP_MATH_MAX]       = &&op_MATH_MAX,
+        [VM_OP_GETFIELD_IC]    = &&op_GETFIELD_IC,
+        [VM_OP_SETFIELD_IC]    = &&op_SETFIELD_IC,
+        [VM_OP_GETUPVAL]       = &&op_GETUPVAL,
+        [VM_OP_SETUPVAL]       = &&op_SETUPVAL,
+        [VM_OP_CALL_VM]        = &&op_CALL_VM,
+        [VM_OP_CHECK_NUM]      = &&op_CHECK_NUM,
+        [VM_OP_CHECK_EXT_TYPE] = &&op_CHECK_EXT_TYPE,
+        [VM_OP_CHECK_PRIM]     = &&op_CHECK_PRIM,
+        [VM_OP_RETURN]         = &&op_RETURN,
+        [VM_OP_HALT]           = &&op_HALT
+    };
+#define VM_NEXT() do { ins = *pc++; goto *dispatch_table[VM_OP(ins)]; } while (0)
+#define VM_CASE(name) op_##name:
+#define VM_DISPATCH_BEGIN() VM_NEXT();
+#define VM_DISPATCH_END()
+#else
+#define VM_NEXT() break
+#define VM_CASE(name) case VM_OP_##name:
+#define VM_DISPATCH_BEGIN() for (;;) { ins = *pc++; switch (VM_OP(ins)) {
+#define VM_DISPATCH_END() default: goto fail_aborted; } }
+#endif
+
+    const char *err_msg = NULL;
+    int err_is_bounds = 0;
+    int64_t err_idx_i = 0;
+    double err_idx_d = 0.0;
+    int err_idx_is_double = 0;
+    size_t err_vec_len = 0;
+
+    VM_DISPATCH_BEGIN()
+
+    VM_CASE(LOADK) {
+        regs[VM_A(ins)] = consts[VM_BX(ins)];
+        VM_NEXT();
+    }
+    VM_CASE(LOADI) {
+        regs[VM_A(ins)] = vm_reg_int((int64_t)VM_SBX(ins));
+        VM_NEXT();
+    }
+    VM_CASE(LOADNULL) {
+        regs[VM_A(ins)] = vm_reg_null();
+        VM_NEXT();
+    }
+    VM_CASE(LOADBOOL) {
+        regs[VM_A(ins)] = vm_reg_bool(VM_B(ins) != 0);
+        VM_NEXT();
+    }
+    VM_CASE(MOVE) {
+        regs[VM_A(ins)] = regs[VM_B(ins)];
+        VM_NEXT();
+    }
+
+    VM_CASE(ADD) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_add(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 addition overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(l.u.n + r.u.n);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(SUB) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_sub(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 subtraction overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(l.u.n - r.u.n);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) - vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MUL) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 multiplication overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(l.u.n * r.u.n);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(DIV) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
+            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
+            if (VM_UNLIKELY(l.u.i == INT64_MIN && r.u.i == -1)) {
+                err_msg = "int64 division overflow";
+                goto fail_error;
+            }
+            if (l.u.i % r.u.i == 0) regs[VM_A(ins)] = vm_reg_int(l.u.i / r.u.i);
+            else regs[VM_A(ins)] = vm_reg_num((double)l.u.i / (double)r.u.i);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dl = vm_reg_to_double(l);
+            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Division by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_num(dl / dr);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MOD) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_int(r.u.i == -1 ? 0 : l.u.i % r.u.i);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dl = vm_reg_to_double(l);
+            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_num(fmod(dl, dr));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(POW) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_num(pow(vm_reg_to_double(l), vm_reg_to_double(r)));
+        VM_NEXT();
+    }
+
+    VM_CASE(ADDI) {
+        toad_reg_t l = regs[VM_B(ins)];
+        int64_t imm = (int64_t)VM_C_S8(ins);
+        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_add(l.u.i, imm, &res))) {
+                err_msg = imm >= 0 ? "int64 addition overflow" : "int64 subtraction overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(l.u.n + (double)imm);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + (double)imm);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MULI) {
+        toad_reg_t l = regs[VM_B(ins)];
+        int64_t imm = (int64_t)VM_C_S8(ins);
+        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, imm, &res))) {
+                err_msg = "int64 multiplication overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(l.u.n * (double)imm);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * (double)imm);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(ADDK) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = consts[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_add(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 addition overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(SUBK) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = consts[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_sub(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 subtraction overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) - vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MULK) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = consts[VM_C(ins)];
+        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
+            int64_t res;
+            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, r.u.i, &res))) {
+                err_msg = "int64 multiplication overflow";
+                goto fail_error;
+            }
+            regs[VM_A(ins)] = vm_reg_int(res);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * vm_reg_to_double(r));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(DIVK) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = consts[VM_C(ins)];
+        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
+            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
+            if (VM_UNLIKELY(l.u.i == INT64_MIN && r.u.i == -1)) {
+                err_msg = "int64 division overflow";
+                goto fail_error;
+            }
+            if (l.u.i % r.u.i == 0) regs[VM_A(ins)] = vm_reg_int(l.u.i / r.u.i);
+            else regs[VM_A(ins)] = vm_reg_num((double)l.u.i / (double)r.u.i);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Division by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) / dr);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MODK) {
+        toad_reg_t l = regs[VM_B(ins)];
+        toad_reg_t r = consts[VM_C(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_int(r.u.i == -1 ? 0 : l.u.i % r.u.i);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_num(fmod(vm_reg_to_double(l), dr));
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(NEG) {
+        toad_reg_t r = regs[VM_B(ins)];
+        if (r.tag == TOAD_REG_INT) {
+            if (VM_UNLIKELY(r.u.i == INT64_MIN)) regs[VM_A(ins)] = vm_reg_num(-(double)r.u.i);
+            else regs[VM_A(ins)] = vm_reg_int(-r.u.i);
+        } else if (r.tag == TOAD_REG_NUM) {
+            regs[VM_A(ins)] = vm_reg_num(-r.u.n);
+        } else if (r.tag == TOAD_REG_BOOL) {
+            regs[VM_A(ins)] = vm_reg_num(r.u.b ? -1.0 : -0.0);
+        } else if (r.tag == TOAD_REG_NULL) {
+            regs[VM_A(ins)] = vm_reg_num(-0.0);
+        } else {
+            goto fail_unset;
+        }
+        VM_NEXT();
+    }
+    VM_CASE(POS) {
+        toad_reg_t r = regs[VM_B(ins)];
+        if (r.tag == TOAD_REG_INT || r.tag == TOAD_REG_NUM) regs[VM_A(ins)] = r;
+        else if (r.tag == TOAD_REG_BOOL) regs[VM_A(ins)] = vm_reg_num(r.u.b ? 1.0 : 0.0);
+        else if (r.tag == TOAD_REG_NULL) regs[VM_A(ins)] = vm_reg_num(0.0);
+        else goto fail_unset;
+        VM_NEXT();
+    }
+    VM_CASE(NOT) {
+        toad_reg_t r = regs[VM_B(ins)];
+        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_truthy(r));
+        VM_NEXT();
+    }
+    VM_CASE(TOBOOL) {
+        toad_reg_t r = regs[VM_B(ins)];
+        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_truthy(r));
+        VM_NEXT();
+    }
+
+    VM_CASE(LT) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_lt(l, r));
+        VM_NEXT();
+    }
+    VM_CASE(LE) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_le(l, r));
+        VM_NEXT();
+    }
+    VM_CASE(EQ) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_eq(l, r));
+        VM_NEXT();
+    }
+    VM_CASE(NE) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_eq(l, r));
+        VM_NEXT();
+    }
+    VM_CASE(STRICT_EQ) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_strict_eq(l, r));
+        VM_NEXT();
+    }
+    VM_CASE(STRICT_NE) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_strict_eq(l, r));
+        VM_NEXT();
+    }
+
+    VM_CASE(JMP) {
+        pc += VM_SBX(ins);
+        VM_NEXT();
+    }
+    VM_CASE(JUMPIF) {
+        toad_reg_t r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (vm_reg_truthy(r)) pc += VM_SBX(ins);
+        VM_NEXT();
+    }
+    VM_CASE(JUMPIFNOT) {
+        toad_reg_t r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (!vm_reg_truthy(r)) pc += VM_SBX(ins);
+        VM_NEXT();
+    }
+    VM_CASE(JMPNOTNULL) {
+        toad_reg_t r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (r.tag != TOAD_REG_NULL) pc += VM_SBX(ins);
+        VM_NEXT();
+    }
+    VM_CASE(JGE_S) {
+        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (!(l.u.i < r.u.i)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_lt(l, r)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JGT_S) {
+        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (!(l.u.i <= r.u.i)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_le(l, r)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JNE_S) {
+        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (l.u.i != r.u.i) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_eq(l, r)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JEQ_S) {
+        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+            if (l.u.i == r.u.i) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (vm_reg_eq(l, r)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JNZ_S) {
+        toad_reg_t l = regs[VM_A(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+            if (l.u.i != 0) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_NUM) {
+            if (fabs(l.u.n) >= 1e-9) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_BOOL) {
+            if (l.u.b != 0) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_NULL) {
+            pc += VM_SBX(ins);
+        } else {
+            goto fail_unset;
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JZ_S) {
+        toad_reg_t l = regs[VM_A(ins)];
+        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+            if (l.u.i == 0) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_NUM) {
+            if (fabs(l.u.n) < 1e-9) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_BOOL) {
+            if (l.u.b == 0) pc += VM_SBX(ins);
+        } else if (l.tag == TOAD_REG_NULL) {
+            /* null != 0 is true -> do not jump */
+        } else {
+            goto fail_unset;
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(LOOP_TICK) {
+        uint32_t cost = VM_BX(ins);
+        if (VM_UNLIKELY(loops_rem == 0)) {
+            if (!vm_slow_loop_tick(env, cost)) goto fail_aborted;
+        } else {
+            --loops_rem;
+            if (VM_UNLIKELY(nodes_rem < cost)) goto fail_node_limit;
+            nodes_rem -= cost;
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(FORPREP_I) {
+        const toad_vm_for_meta_t *m = &for_meta[VM_A(ins)];
+        int64_t idx = regs[m->var_reg].u.i;
+        int64_t lim = regs[m->limit_reg].u.i;
+        int cont = 0;
+        switch (m->op) {
+            case 0: cont = idx < lim; break;
+            case 1: cont = idx <= lim; break;
+            case 2: cont = idx > lim; break;
+            case 3: cont = idx >= lim; break;
+        }
+        if (!cont) {
+            pc += VM_SBX(ins);
+        } else {
+            if (VM_UNLIKELY(loops_rem == 0)) {
+                if (!vm_slow_loop_tick(env, m->tick_nodes)) goto fail_aborted;
+            } else {
+                --loops_rem;
+                if (VM_UNLIKELY(nodes_rem < m->tick_nodes)) goto fail_node_limit;
+                nodes_rem -= m->tick_nodes;
+            }
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(FORLOOP_I) {
+        const toad_vm_for_meta_t *m = &for_meta[VM_A(ins)];
+        int64_t cur = regs[m->var_reg].u.i;
+        int64_t lim = regs[m->limit_reg].u.i;
+        int64_t next;
+        if (VM_LIKELY(m->step == 1 && m->op == 0)) {
+            next = cur + 1;
+            regs[m->var_reg].u.i = next;
+            if (VM_LIKELY(next < lim)) {
+                if (VM_UNLIKELY(loops_rem == 0)) {
+                    if (!vm_slow_loop_tick(env, m->tick_nodes)) goto fail_aborted;
+                } else {
+                    --loops_rem;
+                    if (VM_UNLIKELY(nodes_rem < m->tick_nodes)) goto fail_node_limit;
+                    nodes_rem -= m->tick_nodes;
+                }
+                pc += VM_SBX(ins);
+            }
+            VM_NEXT();
+        }
+        if (VM_UNLIKELY(!vm_i64_add(cur, (int64_t)m->step, &next))) {
+            err_msg = m->step > 0 ? "int64 addition overflow" : "int64 subtraction overflow";
+            goto fail_error;
+        }
+        regs[m->var_reg].u.i = next;
+        int cont = 0;
+        switch (m->op) {
+            case 0: cont = next < lim; break;
+            case 1: cont = next <= lim; break;
+            case 2: cont = next > lim; break;
+            case 3: cont = next >= lim; break;
+        }
+        if (VM_LIKELY(cont)) {
+            if (VM_UNLIKELY(loops_rem == 0)) {
+                if (!vm_slow_loop_tick(env, m->tick_nodes)) goto fail_aborted;
+            } else {
+                --loops_rem;
+                if (VM_UNLIKELY(nodes_rem < m->tick_nodes)) goto fail_node_limit;
+                nodes_rem -= m->tick_nodes;
+            }
+            pc += VM_SBX(ins);
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(VEC_GET_F) {
+        const vm_vec_view_t *v = &vecs[VM_B(ins)];
+        toad_reg_t idxr = regs[VM_C(ins)];
+        size_t pos;
+        if (VM_LIKELY(idxr.tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(idxr.u.i < 0 || (uint64_t)idxr.u.i >= v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 0;
+                err_idx_i = idxr.u.i;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)idxr.u.i;
+        } else if (idxr.tag == TOAD_REG_NUM) {
+            double d = trunc(idxr.u.n);
+            if (VM_UNLIKELY(!isfinite(d) || d < 0.0 || d >= (double)v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 1;
+                err_idx_d = d;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)d;
+        } else {
+            err_msg = "Invalid indexing: expected vector[number]";
+            goto fail_error;
+        }
+        regs[VM_A(ins)] = vm_reg_num(v->data[pos]);
+        VM_NEXT();
+    }
+
+    VM_CASE(VEC_SET_F) {
+        const vm_vec_view_t *v = &vecs[VM_A(ins)];
+        toad_reg_t idxr = regs[VM_B(ins)];
+        toad_reg_t valr = regs[VM_C(ins)];
+        size_t pos;
+        if (VM_LIKELY(idxr.tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(idxr.u.i < 0 || (uint64_t)idxr.u.i >= v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 0;
+                err_idx_i = idxr.u.i;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)idxr.u.i;
+        } else if (idxr.tag == TOAD_REG_NUM) {
+            double d = trunc(idxr.u.n);
+            if (VM_UNLIKELY(!isfinite(d) || d < 0.0 || d >= (double)v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 1;
+                err_idx_d = d;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)d;
+        } else {
+            err_msg = "Invalid indexing: expected vector[number]";
+            goto fail_error;
+        }
+        if (VM_LIKELY(valr.tag == TOAD_REG_NUM)) {
+            v->data[pos] = valr.u.n;
+        } else if (VM_LIKELY(valr.tag == TOAD_REG_INT &&
+                             valr.u.i >= -INT64_C(9007199254740991) &&
+                             valr.u.i <= INT64_C(9007199254740991))) {
+            v->data[pos] = (double)valr.u.i;
+        } else {
+            err_msg = "Cannot write non-numeric value to fast vector";
+            goto fail_error;
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(VEC_ADD_F) {
+        const vm_vec_view_t *v = &vecs[VM_A(ins)];
+        toad_reg_t idxr = regs[VM_B(ins)];
+        toad_reg_t valr = regs[VM_C(ins)];
+        size_t pos;
+        if (VM_LIKELY(idxr.tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(idxr.u.i < 0 || (uint64_t)idxr.u.i >= v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 0;
+                err_idx_i = idxr.u.i;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)idxr.u.i;
+        } else if (idxr.tag == TOAD_REG_NUM) {
+            double d = trunc(idxr.u.n);
+            if (VM_UNLIKELY(!isfinite(d) || d < 0.0 || d >= (double)v->len)) {
+                err_is_bounds = 1;
+                err_idx_is_double = 1;
+                err_idx_d = d;
+                err_vec_len = v->len;
+                goto fail_error;
+            }
+            pos = (size_t)d;
+        } else {
+            err_msg = "Invalid indexing: expected vector[number]";
+            goto fail_error;
+        }
+        if (VM_UNLIKELY(valr.tag == TOAD_REG_UNSET)) goto fail_unset;
+        v->data[pos] += vm_reg_to_double(valr);
+        VM_NEXT();
+    }
+
+    VM_CASE(MATH1) {
+        toad_reg_t arg = regs[VM_B(ins)];
+        if (VM_LIKELY(arg.tag == TOAD_REG_INT || arg.tag == TOAD_REG_NUM)) {
+            double x = arg.tag == TOAD_REG_INT ? (double)arg.u.i : arg.u.n;
+            regs[VM_A(ins)] = vm_reg_num(vm_eval_math1(VM_C(ins), x));
+        } else if (arg.tag == TOAD_REG_UNSET) {
+            goto fail_unset;
+        } else {
+            int mid = VM_C(ins);
+            regs[VM_A(ins)] = vm_reg_num(mid == TOAD_FAST_MATH_ABS ? 0.0 : vm_eval_math1(mid, 0.0));
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MATH_MIN) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        double dl = vm_reg_to_double(l);
+        double dr = vm_reg_to_double(r);
+        regs[VM_A(ins)] = vm_reg_num(dr < dl ? dr : dl);
+        VM_NEXT();
+    }
+    VM_CASE(MATH_MAX) {
+        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
+        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
+        double dl = vm_reg_to_double(l);
+        double dr = vm_reg_to_double(r);
+        regs[VM_A(ins)] = vm_reg_num(dr > dl ? dr : dl);
+        VM_NEXT();
+    }
+
+    VM_CASE(GETFIELD_IC) {
+        const toad_vm_field_binding_t *fb = &fields[VM_B(ins)];
+        if (VM_UNLIKELY(!fb->slot_val)) goto slow_prop_get;
+        toad_reg_t r;
+        if (VM_UNLIKELY(!vm_reg_from_value(*fb->slot_val, &r))) {
+            err_msg = "Unexpected non-scalar field value";
+            goto fail_error;
+        }
+        regs[VM_A(ins)] = r;
+        VM_NEXT();
+    }
+
+    VM_CASE(SETFIELD_IC) {
+        uint8_t fidx = VM_A(ins);
+        const toad_vm_field_binding_t *fb = &fields[fidx];
+        toad_reg_t val = regs[VM_B(ins)];
+        if (VM_UNLIKELY(val.tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (VM_UNLIKELY(!fb->slot_val)) goto slow_prop_set;
+        if (VM_UNLIKELY(val.tag != TOAD_REG_NULL && !vm_reg_matches_prim(fb->prim, val)))
+            goto fail_setfield_type;
+        vm_write_scalar_value(fb->slot_val, val);
+        vm_write_scalar_value(fb->entry_val, val);
+        if (*fb->entry_rev != UINT64_MAX) ++(*fb->entry_rev);
+        if (VM_UNLIKELY(fb->is_cmeta_bool && fb->cmeta_bool_slot))
+            *fb->cmeta_bool_slot = (val.tag == TOAD_REG_BOOL && val.u.b != 0);
+        VM_NEXT();
+    }
+
+    VM_CASE(GETUPVAL) {
+        const vm_upval_binding_t *uv = &cur_fn->upvals[VM_B(ins)];
+        toad_reg_t r;
+        if (VM_UNLIKELY(!vm_reg_from_value(uv->slot->value, &r))) {
+            err_msg = "Unexpected non-scalar captured value";
+            goto fail_error;
+        }
+        regs[VM_A(ins)] = r;
+        VM_NEXT();
+    }
+
+    VM_CASE(SETUPVAL) {
+        uint8_t uidx = VM_A(ins);
+        const vm_upval_binding_t *uv = &cur_fn->upvals[uidx];
+        toad_reg_t val = regs[VM_B(ins)];
+        if (VM_UNLIKELY(val.tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (VM_UNLIKELY(!vm_reg_matches_prim(uv->prim, val))) {
+            uint32_t err_pc = (uint32_t)(pc - code - 1);
+            const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
+            const toad_type_t *contract = uv->slot->contract;
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                                  entry_entered, entry_frame_bytes);
+            vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+            if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+            if (contract) {
+                toad_check_value(contract, vm_reg_to_value(val), env, site, uv->name);
+            } else {
+                throw_error(env, site, "Type error for '%s'", uv->name);
+            }
+            *out = toad_val_num(0.0);
+            return 1;
+        }
+        vm_write_scalar_value(&uv->slot->value, val);
+        if (uv->slot->revision != UINT64_MAX) ++uv->slot->revision;
+        VM_NEXT();
+    }
+
+    VM_CASE(CALL_VM) {
+        uint8_t dst = VM_A(ins);
+        uint8_t site_idx = VM_B(ins);
+        uint8_t arg_base = VM_C(ins);
+        uint8_t callee_id = cur_fn->call_map[site_idx];
+        const vm_resolved_fn_t *callee_rf = &resolved[callee_id];
+        const toad_bc_chunk_t *callee = callee_rf->chunk;
+        uint8_t argc = callee->param_count;
+        uint32_t next_base = (uint32_t)cur_base + (uint32_t)cur_chunk->num_regs;
+        size_t call_frame_bytes = 0;
+
+        if (VM_UNLIKELY(recursion_rem == 0)) {
+            if (!vm_slow_call_enter(env, callee, call_depth + (uint32_t)entry_is_func,
+                                    &call_frame_bytes))
+                goto fail_aborted;
+        } else {
+            --recursion_rem;
+            if (VM_UNLIKELY(nodes_rem < callee->entry_nodes)) goto fail_node_limit;
+            nodes_rem -= callee->entry_nodes;
+        }
+
+        if (VM_UNLIKELY(call_depth >= TOAD_VM_MAX_CALL_DEPTH ||
+                        next_base + (uint32_t)callee->num_regs > TOAD_VM_STACK_REGS)) {
+            /* Deep recursion beyond inline VM stack: delegate to eval_call_frame. */
+            if (has_safe_point) {
+                (void)env->safe_point(env->safe_point_user_data,
+                                      TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
+            } else {
+                ++recursion_rem;
+                nodes_rem += callee->entry_nodes;
+            }
+            toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
+            for (uint8_t p = 0; p < argc; ++p)
+                slow_args[p] = vm_reg_to_value(regs[arg_base + p]);
+            uint32_t saved_rec = env->curr_recursion;
+            env->curr_recursion = saved_rec + call_depth + (uint32_t)entry_is_func;
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            toad_value_t rval = eval_call_frame(
+                callee_rf->func, argc, slow_args,
+                callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
+                env, callee_rf->bound_instance, NULL, cur_chunk->call_sites[site_idx].site);
+            env->curr_recursion = saved_rec;
+            if (!has_safe_point) {
+                loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                                ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
+                nodes_rem = env->curr_nodes <= env->max_nodes
+                                ? env->max_nodes - env->curr_nodes : 0u;
+            }
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+                toad_value_destroy(&rval);
+                goto fail_aborted;
+            }
+            toad_reg_t rr;
+            if (!vm_reg_from_value(rval, &rr)) {
+                toad_value_destroy(&rval);
+                err_msg = "Type error: unexpected non-scalar return value";
+                goto fail_error;
+            }
+            regs[dst] = rr;
+            VM_NEXT();
+        }
+
+        toad_reg_t *callee_regs = reg_stack + next_base;
+        if (VM_UNLIKELY(callee_rf->has_param_contracts)) {
+            for (uint8_t p = 0; p < argc; ++p) {
+                toad_reg_t av = regs[arg_base + p];
+                if (VM_UNLIKELY(!vm_reg_matches_prim(callee_rf->param_prims[p], av))) {
+                    if (has_safe_point) {
+                        (void)env->safe_point(env->safe_point_user_data,
+                                              TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
+                    }
+                    vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                    vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                                          entry_entered, entry_frame_bytes);
+                    vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+                    if (callee->is_generic) {
+                        toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
+                        for (uint8_t q = 0; q < argc; ++q)
+                            slow_args[q] = vm_reg_to_value(regs[arg_base + q]);
+                        toad_value_t rval = eval_call_frame(
+                            callee_rf->func, argc, slow_args,
+                            callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
+                            env, callee_rf->bound_instance, NULL, cur_chunk->call_sites[site_idx].site);
+                        toad_value_destroy(&rval);
+                    } else if (callee->param_contracts[p]) {
+                        toad_check_value(callee->param_contracts[p], vm_reg_to_value(av),
+                                         env, callee->param_sites[p], "Parameter");
+                    } else {
+                        throw_error(env, callee->param_sites[p], "Type error for parameter");
+                    }
+                    *out = toad_val_num(0.0);
+                    return 1;
+                }
+                callee_regs[p] = av;
+            }
+        } else {
+            for (uint8_t p = 0; p < argc; ++p)
+                callee_regs[p] = regs[arg_base + p];
+        }
+
+        call_stack[call_depth].pc = pc;
+        call_stack[call_depth].frame_bytes = call_frame_bytes;
+        call_stack[call_depth].base = cur_base;
+        call_stack[call_depth].fn_id = cur_fn_id;
+        call_stack[call_depth].ret_dst = dst;
+        ++call_depth;
+
+        cur_fn_id = callee_id;
+        cur_fn = callee_rf;
+        cur_chunk = callee;
+        cur_base = (uint16_t)next_base;
+        regs = callee_regs;
+        code = callee->code;
+        consts = callee->consts;
+        for_meta = callee->for_meta;
+        fields = callee_rf->fields;
+        pc = code;
+        VM_NEXT();
+    }
+
+    VM_CASE(CHECK_NUM) {
+        toad_reg_t r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(r.tag != TOAD_REG_INT && r.tag != TOAD_REG_NUM)) {
+            err_msg = "Update requires a numeric binding";
+            goto fail_error;
+        }
+        VM_NEXT();
+    }
+    VM_CASE(CHECK_EXT_TYPE) {
+        uint8_t eidx = VM_B(ins);
+        toad_reg_t r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(!vm_reg_matches_prim(ext_prim[eidx], r))) {
+            uint32_t err_pc = (uint32_t)(pc - code - 1);
+            const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
+            const toad_type_t *contract = ext_slots[eidx] ? ext_slots[eidx]->contract : NULL;
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                                  entry_entered, entry_frame_bytes);
+            vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+            if (contract) {
+                toad_check_value(contract, vm_reg_to_value(r), env, site,
+                                 root_chunk->ext_vars[eidx].name);
+            } else {
+                throw_error(env, site, "Type error for '%s'", root_chunk->ext_vars[eidx].name);
+            }
+            *out = toad_val_num(0.0);
+            return 1;
+        }
+        VM_NEXT();
+    }
+    VM_CASE(CHECK_PRIM) {
+        toad_reg_t r = regs[VM_A(ins)];
+        uint8_t prim = VM_B(ins);
+        if (VM_UNLIKELY(!vm_reg_matches_prim(prim, r))) {
+            err_msg = "Type error: value does not match binding type";
+            goto fail_error;
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(RETURN) {
+        toad_reg_t ret_r = regs[VM_A(ins)];
+        if (VM_UNLIKELY(cur_fn->ret_prim == VM_PRIM_VOID)) {
+            ret_r = vm_reg_null();
+        } else if (VM_UNLIKELY(cur_fn->ret_prim != VM_PRIM_ANY &&
+                               !vm_reg_matches_prim(cur_fn->ret_prim, ret_r))) {
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                                  entry_entered, entry_frame_bytes);
+            vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+            if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+            if (cur_chunk->ret_contract && !cur_chunk->is_generic) {
+                toad_check_value(cur_chunk->ret_contract, vm_reg_to_value(ret_r),
+                                 env, cur_chunk->root_node, "Return value");
+            } else {
+                throw_error(env, cur_chunk->root_node, "Type error for return value");
+            }
+            *out = toad_val_num(0.0);
+            return 1;
+        }
+        if (call_depth > 0) {
+            const vm_call_info_t *ci = &call_stack[--call_depth];
+            if (VM_UNLIKELY(has_safe_point)) {
+                if (env->safe_point(env->safe_point_user_data,
+                                    TOAD_SAFE_POINT_FUNCTION_LEAVE, ci->frame_bytes) != 0) {
+                    env->aborted = 1;
+                    goto fail_aborted;
+                }
+            } else {
+                ++recursion_rem;
+            }
+            cur_fn_id = ci->fn_id;
+            cur_fn = &resolved[cur_fn_id];
+            cur_chunk = cur_fn->chunk;
+            cur_base = ci->base;
+            regs = reg_stack + cur_base;
+            code = cur_chunk->code;
+            consts = cur_chunk->consts;
+            for_meta = cur_chunk->for_meta;
+            fields = cur_fn->fields;
+            pc = ci->pc;
+            if (ci->ret_dst != 0xFF) regs[ci->ret_dst] = ret_r;
+            VM_NEXT();
+        }
+        if (VM_UNLIKELY(seq != NULL)) {
+            if (VM_UNLIKELY(seq->out_prim != VM_PRIM_ANY &&
+                            !vm_reg_matches_prim(seq->out_prim, ret_r))) {
+                vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                if (seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+                toad_check_value(seq->contract->result, vm_reg_to_value(ret_r),
+                                 env, seq->site,
+                                 seq->is_reduce ? "Accumulator" : "Array callback result");
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+            switch (seq->op) {
+                case TOAD_SEQ_FILTER:
+                    if (vm_reg_truthy(ret_r))
+                        seq->dst_data[seq->dst_len++] = seq->src_data[seq->cur_i];
+                    break;
+                case TOAD_SEQ_MAP:
+                    if (VM_LIKELY(ret_r.tag == TOAD_REG_NUM)) {
+                        seq->dst_data[seq->dst_len++] = ret_r.u.n;
+                    } else if (VM_LIKELY(ret_r.tag == TOAD_REG_INT &&
+                                         ret_r.u.i >= -INT64_C(9007199254740991) &&
+                                         ret_r.u.i <= INT64_C(9007199254740991))) {
+                        seq->dst_data[seq->dst_len++] = (double)ret_r.u.i;
+                    } else {
+                        /* Non-numeric map result triggers vector->list promotion;
+                         * pure callback has no side effects, so fall back cleanly. */
+                        toad_value_destroy(&seq->vec_out);
+                        return 0;
+                    }
+                    break;
+                case TOAD_SEQ_REDUCE:
+                case TOAD_SEQ_REDUCE_RIGHT:
+                    seq->acc = ret_r;
+                    break;
+                case TOAD_SEQ_EVERY:
+                    if (!vm_reg_truthy(ret_r)) {
+                        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                        *out = toad_val_bool(0);
+                        return 1;
+                    }
+                    break;
+                case TOAD_SEQ_SOME:
+                    if (vm_reg_truthy(ret_r)) {
+                        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                        *out = toad_val_bool(1);
+                        return 1;
+                    }
+                    break;
+                case TOAD_SEQ_FIND:
+                case TOAD_SEQ_FIND_LAST:
+                    if (vm_reg_truthy(ret_r)) {
+                        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                        *out = toad_val_num(seq->src_data[seq->cur_i]);
+                        return 1;
+                    }
+                    break;
+                case TOAD_SEQ_FIND_INDEX:
+                case TOAD_SEQ_FIND_LAST_INDEX:
+                    if (vm_reg_truthy(ret_r)) {
+                        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                        *out = toad_val_int((int64_t)seq->cur_i);
+                        return 1;
+                    }
+                    break;
+                default:
+                    break;
+            }
+            ++seq->step;
+            if (VM_UNLIKELY(seq->step >= seq->count)) {
+                vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                if (seq->has_vec_out) {
+                    seq->vec_out.data.vector.size = seq->dst_len;
+                    mem_set_used(seq->vec_out.storage, seq->dst_len * sizeof(double));
+                    *out = seq->vec_out;
+                } else if (seq->is_reduce) {
+                    *out = vm_reg_to_value(seq->acc);
+                } else if (seq->op == TOAD_SEQ_EVERY) {
+                    *out = toad_val_bool(1);
+                } else if (seq->op == TOAD_SEQ_SOME) {
+                    *out = toad_val_bool(0);
+                } else if (seq->op == TOAD_SEQ_FIND_INDEX ||
+                           seq->op == TOAD_SEQ_FIND_LAST_INDEX) {
+                    *out = toad_val_int(-1);
+                } else {
+                    *out = (toad_value_t){.type = TOAD_VAL_NULL};
+                }
+                return 1;
+            }
+            if (VM_UNLIKELY(loops_rem == 0)) {
+                env->aborted = 1;
+                snprintf(env->error_msg, sizeof(env->error_msg), "Loop iteration limit exceeded");
+                goto fail_aborted;
+            }
+            --loops_rem;
+            if (VM_UNLIKELY(nodes_rem < cur_chunk->entry_nodes)) goto fail_node_limit;
+            nodes_rem -= cur_chunk->entry_nodes;
+            size_t next_i = seq->backwards ? (seq->count - 1 - seq->step) : seq->step;
+            seq->cur_i = next_i;
+            uint8_t pc_cnt = cur_chunk->param_count;
+            if (seq->is_reduce) {
+                if (pc_cnt >= 1) {
+                    if (VM_UNLIKELY(cur_chunk->has_param_contracts &&
+                                    !vm_reg_matches_prim(cur_chunk->param_prims[0], seq->acc))) {
+                        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+                        if (cur_chunk->param_contracts[0]) {
+                            toad_check_value(cur_chunk->param_contracts[0],
+                                             vm_reg_to_value(seq->acc), env,
+                                             cur_chunk->param_sites[0], "Parameter");
+                        } else {
+                            throw_error(env, cur_chunk->param_sites[0], "Type error for parameter");
+                        }
+                        *out = toad_val_num(0.0);
+                        return 1;
+                    }
+                    regs[0] = seq->acc;
+                }
+                if (pc_cnt >= 2) regs[1] = vm_reg_num(seq->src_data[next_i]);
+                if (pc_cnt >= 3) regs[2] = vm_reg_int((int64_t)next_i);
+            } else {
+                if (pc_cnt >= 1) regs[0] = vm_reg_num(seq->src_data[next_i]);
+                if (pc_cnt >= 2) regs[1] = vm_reg_int((int64_t)next_i);
+            }
+            pc = code;
+            VM_NEXT();
+        }
+        toad_value_t ret = vm_reg_to_value(ret_r);
+        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+        if (entry_entered) {
+            if (env->safe_point(env->safe_point_user_data,
+                                TOAD_SAFE_POINT_FUNCTION_LEAVE, entry_frame_bytes) != 0) {
+                env->aborted = 1;
+                *out = toad_val_num(0.0);
+                return 1;
+            }
+        }
+        if (!entry_is_func) {
+            vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+            env->return_value = ret;
+            env->flow = toad_FLOW_RETURN;
+        }
+        *out = ret;
+        return 1;
+    }
+
+    VM_CASE(HALT) {
+        toad_value_t ret = vm_reg_to_value(regs[VM_A(ins)]);
+        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+        vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+        *out = ret;
+        return 1;
+    }
+
+    VM_DISPATCH_END()
+
+fail_setfield_type: {
+    uint8_t fidx = VM_A(ins);
+    toad_reg_t val = regs[VM_B(ins)];
+    uint32_t err_pc = (uint32_t)(pc - code - 1);
+    const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
+    toad_instance_t *target_inst = cur_fn->field_instances[fidx];
+    const char *fname = cur_chunk->field_sites[fidx].member;
+    vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+    vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                          entry_entered, entry_frame_bytes);
+    vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+    char err_buf[256];
+    err_buf[0] = '\0';
+    (void)toad_instance_set_field_checked(target_inst, fname,
+                                          vm_reg_to_value(val),
+                                          err_buf, sizeof(err_buf));
+    throw_error(env, site, "%s", err_buf[0] ? err_buf : "Invalid field value");
+    *out = toad_val_num(0.0);
+    return 1;
+}
+
+slow_prop_get:
+slow_prop_set: {
+    int is_set = (VM_OP(ins) == VM_OP_SETFIELD_IC);
+    uint8_t fidx = is_set ? VM_A(ins) : VM_B(ins);
+    uint8_t dst = is_set ? 0xFF : VM_A(ins);
+    uint8_t callee_id = is_set ? cur_fn->prop_setters[fidx] : cur_fn->prop_getters[fidx];
+    const vm_resolved_fn_t *callee_rf = &resolved[callee_id];
+    const toad_bc_chunk_t *callee = callee_rf->chunk;
+    uint32_t next_base = (uint32_t)cur_base + (uint32_t)cur_chunk->num_regs;
+    size_t call_frame_bytes = 0;
+
+    if (VM_UNLIKELY(recursion_rem == 0)) {
+        if (!vm_slow_call_enter(env, callee, call_depth + (uint32_t)entry_is_func,
+                                &call_frame_bytes))
+            goto fail_aborted;
+    } else {
+        --recursion_rem;
+        if (VM_UNLIKELY(nodes_rem < callee->entry_nodes)) goto fail_node_limit;
+        nodes_rem -= callee->entry_nodes;
+    }
+
+    if (VM_UNLIKELY(call_depth >= TOAD_VM_MAX_CALL_DEPTH ||
+                    next_base + (uint32_t)callee->num_regs > TOAD_VM_STACK_REGS)) {
+        if (has_safe_point) {
+            (void)env->safe_point(env->safe_point_user_data,
+                                  TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
+        } else {
+            ++recursion_rem;
+            nodes_rem += callee->entry_nodes;
+        }
+        toad_value_t slow_arg = is_set ? vm_reg_to_value(regs[VM_B(ins)]) : toad_val_num(0.0);
+        uint32_t saved_rec = env->curr_recursion;
+        env->curr_recursion = saved_rec + call_depth + (uint32_t)entry_is_func;
+        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+        toad_value_t rval = eval_call_frame(
+            callee_rf->func, is_set ? 1u : 0u, is_set ? &slow_arg : NULL,
+            callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
+            env, callee_rf->bound_instance, NULL, cur_chunk->field_sites[fidx].site);
+        env->curr_recursion = saved_rec;
+        if (!has_safe_point) {
+            loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                            ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
+            nodes_rem = env->curr_nodes <= env->max_nodes
+                            ? env->max_nodes - env->curr_nodes : 0u;
+        }
+        if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+            toad_value_destroy(&rval);
+            goto fail_aborted;
+        }
+        if (!is_set) {
+            toad_reg_t rr;
+            if (!vm_reg_from_value(rval, &rr)) {
+                toad_value_destroy(&rval);
+                err_msg = "Type error: unexpected non-scalar return value";
+                goto fail_error;
+            }
+            regs[dst] = rr;
+        } else {
+            toad_value_destroy(&rval);
+        }
+        VM_NEXT();
+    }
+
+    toad_reg_t *callee_regs = reg_stack + next_base;
+    if (is_set) {
+        toad_reg_t av = regs[VM_B(ins)];
+        if (VM_UNLIKELY(callee_rf->has_param_contracts &&
+                        !vm_reg_matches_prim(callee_rf->param_prims[0], av))) {
+            if (has_safe_point) {
+                (void)env->safe_point(env->safe_point_user_data,
+                                      TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
+            }
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                                  entry_entered, entry_frame_bytes);
+            vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+            if (callee->param_contracts[0]) {
+                toad_check_value(callee->param_contracts[0], vm_reg_to_value(av),
+                                 env, callee->param_sites[0], "Parameter");
+            } else {
+                throw_error(env, callee->param_sites[0], "Type error for parameter");
+            }
+            *out = toad_val_num(0.0);
+            return 1;
+        }
+        callee_regs[0] = av;
+    }
+
+    call_stack[call_depth].pc = pc;
+    call_stack[call_depth].frame_bytes = call_frame_bytes;
+    call_stack[call_depth].base = cur_base;
+    call_stack[call_depth].fn_id = cur_fn_id;
+    call_stack[call_depth].ret_dst = dst;
+    ++call_depth;
+
+    cur_fn_id = callee_id;
+    cur_fn = callee_rf;
+    cur_chunk = callee;
+    cur_base = (uint16_t)next_base;
+    regs = callee_regs;
+    code = callee->code;
+    consts = callee->consts;
+    for_meta = callee->for_meta;
+    fields = callee_rf->fields;
+    pc = code;
+    VM_NEXT();
+}
+
+fail_node_limit:
+    vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+    vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                          entry_entered, entry_frame_bytes);
+    env->curr_nodes = env->max_nodes;
+    env->aborted = 1;
+    snprintf(env->error_msg, sizeof(env->error_msg), "Node limit exceeded");
+    vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+    if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+    *out = toad_val_num(0.0);
+    return 1;
+
+fail_aborted:
+    vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+    vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                          entry_entered, entry_frame_bytes);
+    vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+    if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+    *out = toad_val_num(0.0);
+    return 1;
+
+fail_unset:
+    err_msg = "Undefined variable";
+    /* fall through */
+
+fail_error: {
+    uint32_t err_pc = (uint32_t)(pc - code - 1);
+    const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
+    vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+    vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
+                          entry_entered, entry_frame_bytes);
+    vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
+    if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
+    if (err_is_bounds) {
+        if (err_idx_is_double) {
+            throw_error(env, site, "Array index %.17g out of bounds [0, %zu)",
+                        err_idx_d, err_vec_len);
+        } else {
+            throw_error(env, site, "Array index %lld out of bounds [0, %zu)",
+                        (long long)err_idx_i, err_vec_len);
+        }
+    } else {
+        throw_error(env, site, "%s", err_msg ? err_msg : "VM runtime error");
+    }
+    *out = toad_val_num(0.0);
+    return 1;
+}
+}
+
+static int vm_run_engine(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
+                         toad_instance_t *root_instance,
+                         int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
+                         vm_seq_batch_t *seq,
+                         toad_env_t *env, toad_value_t *out) {
+    toad_vm_ephemeral_chunk_t *closure_pool = NULL;
+    int rc = vm_run_engine_inner(root_chunk, root_func, root_instance,
+                                 entry_is_func, entry_argc, entry_args,
+                                 seq, &closure_pool, env, out);
+    if (VM_UNLIKELY(closure_pool != NULL)) free(closure_pool);
+    return rc;
+}
+
+int toad_vm_exec_loop(const toad_bc_chunk_t *chunk, toad_env_t *env, toad_value_t *out) {
+#if !TOAD_VM_ENABLED
+    (void)chunk; (void)env; (void)out;
+    return 0;
+#else
+    if (!chunk || !env || !g_toad_vm_enabled || env->aborted || env->flow != toad_FLOW_NORMAL)
+        return 0;
+    return vm_run_engine(chunk, NULL, NULL, 0, 0, NULL, NULL, env, out);
+#endif
+}
+
+int toad_vm_exec_func(const toad_bc_chunk_t *chunk, toad_func_t *func,
+                      toad_instance_t *receiver,
+                      size_t argc, const toad_value_t *args,
+                      toad_env_t *caller_env, toad_value_t *out) {
+#if !TOAD_VM_ENABLED
+    (void)chunk; (void)func; (void)receiver; (void)argc; (void)args; (void)caller_env; (void)out;
+    return 0;
+#else
+    if (!chunk || !chunk->is_func || chunk->is_generic || !func || !caller_env ||
+        !g_toad_vm_enabled || caller_env->aborted || caller_env->flow != toad_FLOW_NORMAL ||
+        caller_env->exec_script_body)
+        return 0;
+    if (chunk->is_method ? (!receiver || !func->owner_class || func->is_static_method)
+                         : (receiver != NULL))
+        return 0;
+    return vm_run_engine(chunk, func, receiver, 1, argc, args, NULL, caller_env, out);
+#endif
+}
+
+int toad_vm_exec_vector_seq(toad_sequence_op_t op, toad_value_t source,
+                            toad_value_t callback, size_t arity,
+                            int has_init, toad_value_t init_val, int pack,
+                            const toad_type_t *contract, const toad_node_t *site,
+                            toad_env_t *env, toad_value_t *out) {
+#if !TOAD_VM_ENABLED
+    (void)op; (void)source; (void)callback; (void)arity; (void)has_init;
+    (void)init_val; (void)pack; (void)contract; (void)site; (void)env; (void)out;
+    return 0;
+#else
+    if (!g_toad_vm_enabled || !env || env->aborted || env->flow != toad_FLOW_NORMAL ||
+        env->safe_point || env->exec_script_body ||
+        source.type != TOAD_VAL_VECTOR || source.data.vector.size == 0 ||
+        callback.type != TOAD_VAL_FUNCTION ||
+        (callback.flags & TOAD_FUNC_FLAG_PROMISE_SETTLER) ||
+        callback.data.function.owner_class != NULL)
+        return 0;
+
+    int is_reduce = (op == TOAD_SEQ_REDUCE || op == TOAD_SEQ_REDUCE_RIGHT);
+    int backwards = (op == TOAD_SEQ_REDUCE_RIGHT || op == TOAD_SEQ_FIND_LAST ||
+                     op == TOAD_SEQ_FIND_LAST_INDEX);
+    if (op != TOAD_SEQ_FILTER && op != TOAD_SEQ_MAP && !is_reduce &&
+        op != TOAD_SEQ_EVERY && op != TOAD_SEQ_SOME &&
+        op != TOAD_SEQ_FIND && op != TOAD_SEQ_FIND_LAST &&
+        op != TOAD_SEQ_FIND_INDEX && op != TOAD_SEQ_FIND_LAST_INDEX &&
+        op != TOAD_SEQ_FOREACH)
+        return 0;
+    if (op == TOAD_SEQ_MAP && !pack) return 0;
+
+    size_t param_count = toad_func_arg_count(callback);
+    if (param_count > arity || param_count > (is_reduce ? 3u : 2u)) return 0;
+
+    uint8_t out_prim = VM_PRIM_ANY;
+    if (contract) {
+        if (!vm_classify_prim_contract(contract->result, &out_prim)) return 0;
+        if (out_prim == VM_PRIM_INT) return 0;
+    }
+
+    const toad_node_t *body = callback.data.function.body;
+    if (!body) return 0;
+
+    toad_vm_ephemeral_chunk_t eph;
+    if (!toad_vm_compile_ephemeral_func(&eph, body, callback.data.function.arg_params,
+                                        param_count, 1))
+        return 0;
+    if (eph.chunk.num_calls > 0 || eph.chunk.num_vecs > 0 ||
+        eph.chunk.num_objs > 0 || eph.chunk.num_fields > 0)
+        return 0;
+    if (op == TOAD_SEQ_MAP) {
+        for (uint8_t u = 0; u < eph.chunk.num_ext; ++u)
+            if (eph.chunk.ext_vars[u].is_written) return 0;
+    }
+
+    size_t count = source.data.vector.size;
+    const double *src = source.data.vector.data;
+    size_t first = 0;
+    toad_reg_t acc = vm_reg_null();
+    if (is_reduce) {
+        if (has_init) {
+            if (!vm_reg_from_value(init_val, &acc)) return 0;
+        } else {
+            acc = vm_reg_num(src[backwards ? count - 1 : 0]);
+            first = 1;
+            if (first >= count) {
+                *out = vm_reg_to_value(acc);
+                return 1;
+            }
+        }
+    }
+
+    size_t first_i = backwards ? (count - 1 - first) : first;
+    toad_value_t first_args[3];
+    if (is_reduce) {
+        first_args[0] = vm_reg_to_value(acc);
+        first_args[1] = toad_val_num(src[first_i]);
+        first_args[2] = toad_val_int((int64_t)first_i);
+    } else {
+        first_args[0] = toad_val_num(src[first_i]);
+        first_args[1] = toad_val_int((int64_t)first_i);
+    }
+
+    /* Validate constant-typed element/index contracts once before allocating output. */
+    if (eph.chunk.has_param_contracts) {
+        for (size_t p = 0; p < param_count; ++p) {
+            toad_reg_t rv;
+            if (!vm_reg_from_value(first_args[p], &rv) ||
+                !vm_reg_matches_prim(eph.chunk.param_prims[p], rv))
+                return 0;
+        }
+    }
+
+    vm_seq_batch_t seq;
+    memset(&seq, 0, sizeof(seq));
+    seq.op = op;
+    seq.src_data = src;
+    seq.count = count;
+    seq.step = first;
+    seq.cur_i = first_i;
+    seq.acc = acc;
+    seq.contract = contract;
+    seq.site = site;
+    seq.out_prim = out_prim;
+    seq.is_reduce = (uint8_t)is_reduce;
+    seq.backwards = (uint8_t)backwards;
+    if (op == TOAD_SEQ_FILTER || op == TOAD_SEQ_MAP) {
+        if (toad_alloc_vector(&env->arena, 0, count, &seq.vec_out) != 0)
+            return 0;
+        seq.dst_data = seq.vec_out.data.vector.data;
+        seq.dst_len = 0;
+        seq.has_vec_out = 1;
+    }
+
+    toad_func_t fake_func;
+    memset(&fake_func, 0, sizeof(fake_func));
+    fake_func.name = "<callback>";
+    fake_func.is_script = 1;
+    fake_func.closure_env = callback.data.function.closure_env;
+    fake_func.data.script.arg_params = callback.data.function.arg_params;
+    fake_func.data.script.arg_count = param_count;
+    fake_func.data.script.body = (toad_node_t *)body;
+
+    if (!vm_run_engine(&eph.chunk, &fake_func, NULL, 1, param_count, first_args,
+                       &seq, env, out)) {
+        if (seq.has_vec_out) toad_value_destroy(&seq.vec_out);
+        return 0;
+    }
+    return 1;
+#endif
+}

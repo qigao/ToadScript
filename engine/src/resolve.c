@@ -512,4 +512,5 @@ void toad_resolve_slots(toad_node_t *root) {
         .blocks_outer = 1
     };
     resolve_node(root, &root_scope);
+    toad_vm_compile_tree(root);
 }

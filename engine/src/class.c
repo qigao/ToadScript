@@ -3100,3 +3100,180 @@ void toad_instance_destroy(toad_instance_t *instance) {
 
     // Note: instance itself is arena-allocated
 }
+
+static int vm_classify_field_declared_type(const char *declared_type, uint8_t *out_prim) {
+    if (!declared_type || strcmp(declared_type, "any") == 0) {
+        *out_prim = 0; /* VM_PRIM_ANY */
+        return 1;
+    }
+    if (strcmp(declared_type, "number") == 0) { *out_prim = 1; return 1; }
+    if (strcmp(declared_type, "int") == 0 || strcmp(declared_type, "int64") == 0 ||
+        strcmp(declared_type, "integer") == 0) {
+        *out_prim = 2;
+        return 1;
+    }
+    if (strcmp(declared_type, "float") == 0) { *out_prim = 3; return 1; }
+    if (strcmp(declared_type, "bool") == 0 || strcmp(declared_type, "boolean") == 0) {
+        *out_prim = 4;
+        return 1;
+    }
+    return 0;
+}
+
+static int vm_check_oop_access(toad_class_t *current_class, toad_class_t *owner,
+                               int access_level, const toad_node_t *receiver_node,
+                               const char *member_name) {
+    if (member_name && member_name[0] == '_') {
+        if (!receiver_node || receiver_node->type != TOAD_NODE_THIS) return 0;
+    }
+    if (access_level == TOAD_ACCESS_PUBLIC) return 1;
+    if (!current_class || !owner) return 0;
+    if (current_class == owner) return 1;
+    if (access_level == TOAD_ACCESS_PROTECTED)
+        return toad_class_is_a(current_class, owner);
+    return 0;
+}
+
+int toad_instance_bind_vm_scalar_field(
+    toad_instance_t *instance,
+    const char *name,
+    toad_class_t *current_class,
+    const toad_node_t *receiver_node,
+    int for_write,
+    toad_vm_field_binding_t *out)
+{
+    if (!instance || !instance->klass || !instance->fields || !name || !out) return 0;
+    toad_class_t *klass = instance->klass;
+    if (toad_class_property(klass, name, 0) != NULL) return 0;
+    if (!class_sync_prototype_instance_fields(klass)) return 0;
+
+    size_t index = 0;
+    int access = TOAD_ACCESS_PUBLIC;
+    toad_class_t *owner = NULL;
+    const char *declared_type = NULL;
+    if (!toad_class_get_instance_field_meta(klass, name, &index, &access,
+                                            &owner, &declared_type))
+        return 0;
+    if (index >= instance->field_slot_count || !instance->field_slot_used ||
+        !instance->field_slot_used[index])
+        return 0;
+    if (!vm_check_oop_access(current_class, owner ? owner : klass, access,
+                             receiver_node, name))
+        return 0;
+
+    toad_value_type_t cur_t = instance->field_slots[index].type;
+    if (cur_t != TOAD_VAL_INTEGER && cur_t != TOAD_VAL_NUMBER &&
+        cur_t != TOAD_VAL_BOOL && cur_t != TOAD_VAL_NULL)
+        return 0;
+
+    uint8_t prim = 0;
+    field_entry_t *entry = NULL;
+    if (for_write) {
+        if (toad_member_type(owner ? owner : klass, instance, name) != NULL) return 0;
+        if (!vm_classify_field_declared_type(declared_type, &prim)) return 0;
+        if (instance->cmeta_string_slots && instance->cmeta_string_slots[index].data)
+            return 0;
+        field_table_t *fields = (field_table_t *)instance->fields;
+        if (index < fields->slot_entry_cap) entry = fields->slot_entries[index];
+        if (!entry) {
+            entry = hash_map_get(&fields->map, &name);
+            if (!entry) return 0;
+            if (index >= fields->slot_entry_cap) {
+                size_t new_cap = instance->field_slot_capacity > index
+                                     ? instance->field_slot_capacity
+                                     : index + 1;
+                field_entry_t **grown = (field_entry_t **)realloc(
+                    fields->slot_entries, new_cap * sizeof(*grown));
+                if (grown) {
+                    memset(grown + fields->slot_entry_cap, 0,
+                           (new_cap - fields->slot_entry_cap) * sizeof(*grown));
+                    fields->slot_entries = grown;
+                    fields->slot_entry_cap = new_cap;
+                }
+            }
+            if (index < fields->slot_entry_cap) fields->slot_entries[index] = entry;
+        }
+        if (entry->revision == UINT64_MAX) return 0;
+    }
+
+    out->slot_val = &instance->field_slots[index];
+    out->entry_val = entry ? &entry->value : NULL;
+    out->entry_rev = entry ? &entry->revision : NULL;
+    out->cmeta_bool_slot = instance->cmeta_bool_slots ? &instance->cmeta_bool_slots[index] : NULL;
+    out->declared_type = declared_type;
+    out->is_cmeta_bool = (uint8_t)(declared_type &&
+                                   (!strcmp(declared_type, "bool") || !strcmp(declared_type, "boolean")));
+    out->prim = prim;
+    return 1;
+}
+
+int toad_instance_bind_vm_property(
+    toad_instance_t *instance,
+    const char *name,
+    toad_class_t *current_class,
+    const toad_node_t *receiver_node,
+    int for_read,
+    int for_write,
+    toad_func_t **out_getter,
+    toad_func_t **out_setter)
+{
+    if (!instance || !instance->klass || !name || !out_getter || !out_setter) return 0;
+    *out_getter = NULL;
+    *out_setter = NULL;
+    toad_class_t *klass = instance->klass;
+    const toad_property_t *prop = toad_class_property(klass, name, 0);
+    if (!prop) return 0;
+    if (toad_member_type(klass, instance, name) != NULL) return 0;
+    if (for_read) {
+        toad_func_t *g = prop->getter;
+        if (!g || !g->is_script || g->is_static_method) return 0;
+        if (!vm_check_oop_access(current_class, g->owner_class, g->access_level,
+                                 receiver_node, prop->name))
+            return 0;
+        *out_getter = g;
+    }
+    if (for_write) {
+        toad_func_t *s = prop->setter;
+        if (!s || !s->is_script || s->is_static_method) return 0;
+        if (!vm_check_oop_access(current_class, s->owner_class, s->access_level,
+                                 receiver_node, prop->name))
+            return 0;
+        *out_setter = s;
+    }
+    return 1;
+}
+
+toad_func_t *toad_class_resolve_vm_method(
+    toad_class_t *start_class,
+    toad_instance_t *instance,
+    const char *name,
+    size_t argc,
+    toad_class_t *caller_class,
+    const toad_node_t *receiver_node)
+{
+    if (!start_class || !name) return NULL;
+    if (toad_class_property(start_class, name, 0) != NULL) return NULL;
+
+    for (toad_class_t *k = start_class; k; k = k->prototype) {
+        const method_table_t *mt = (const method_table_t *)k->methods;
+        if (mt && mt->has_overloads) return NULL;
+    }
+
+    if (instance) {
+        toad_value_t dummy;
+        if (toad_callable_field(start_class, instance, name, &dummy)) return NULL;
+    }
+
+    toad_func_t *method = toad_class_lookup_method(start_class, name, 0);
+    if (!method || !method->is_script || method->is_static_method ||
+        method->data.script.arg_count != argc)
+        return NULL;
+    if (method->owner_class && method->owner_class->prototype &&
+        method_has_full_type_signature(method) &&
+        toad_class_lookup_method(method->owner_class->prototype, name, 0) != NULL)
+        return NULL;
+    if (!vm_check_oop_access(caller_class, method->owner_class, method->access_level,
+                             receiver_node, name))
+        return NULL;
+    return method;
+}

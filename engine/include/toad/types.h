@@ -70,6 +70,7 @@ typedef enum {
 } toad_node_type_t;
 
 typedef struct toad_node_s toad_node_t;
+struct toad_bc_chunk_s;
 
 /* Type expressions use the syntax arena. Children describe union alternatives,
  * tuple entries, record fields, type arguments or callable parameters. */
@@ -171,12 +172,14 @@ struct toad_node_s {
     struct {
       toad_node_t *condition;
       toad_node_t *body;
+      struct toad_bc_chunk_s *bytecode;
     } while_loop;
     struct {
       toad_node_t *init;
       toad_node_t *condition;
       toad_node_t *post;
       toad_node_t *body;
+      struct toad_bc_chunk_s *bytecode;
     } for_loop;
     struct {
       toad_node_t **statements;
@@ -191,6 +194,7 @@ struct toad_node_s {
       int is_generator;
       int bind_receiver;
       int is_readonly_body;
+      struct toad_bc_chunk_s *bytecode;
     } block;
     struct {
       int type;             // toad_TOKEN_BREAK, _CONTINUE, _RETURN
