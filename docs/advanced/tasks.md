@@ -109,11 +109,11 @@ let answer = pair[0] + pair[1];
 import("net");
 
 var first = task.spawn(() => {
-    return http.get("https://example.com/", map { timeout: 5000, transport: "auto" });
+    return http.get("https://example.com/", map { timeout: 5000, transport: "h1" });
 });
 
 var second = task.spawn(() => {
-    return http.get("https://www.iana.org/", map { timeout: 5000, transport: "auto" });
+    return http.get("https://www.iana.org/", map { timeout: 5000, transport: "h2" });
 });
 
 var report = task.spawn(() => {
@@ -127,9 +127,14 @@ var report = task.spawn(() => {
 });
 ```
 
-仓库内版本见 [task_parallel_http.toad](../../examples/task_parallel_http.toad)。`http.get()` 对当前脚本 task 仍是同步调用：函数返回后下一行才执行；底层连接、发送和接收等待会挂起当前 coroutine，因此其他 task 可以继续运行。这是协作式并发，不是多线程并行，CPU 密集代码必须显式 `task.yield()` 才会让出执行权。
-
-`http.get()` 与 `http.post()` 通过 `CHttp::Client` facade 发起请求。options 中的 `transport` 可取 `"auto"`、`"h1"` 或 `"h2"`；默认 `"auto"` 会先尝试 HTTP/2，只在连接阶段、尚未发送请求数据时回退到 HTTP/1。显式 `"h2"` 不执行 H1 fallback。`ws.*` 继续使用 CoroNet 的 `ws://` / `wss://` 客户端，因为当前 Salts facade 未公开 WebSocket 客户端句柄；现有 task 连接隔离和取消语义不变。
+仓库内版本见 [task_parallel_http.toad](../../examples/task_parallel_http.toad)。
+注意：`modules/net` 中的 `http.get()`、`http.post()` 和 `ws.*` 当前基于同步 `CHttp`
+客户端实现，在 task 或 timer 内调用会阻塞该上下文唯一的执行器分片直到 I/O 返回或超时；
+协作取消不会中断在途的 `CHttp` socket 等待（详见
+[Executor 运行时契约](../architecture/toad-executor-runtime.md)）。
+`options` 中的 `transport` 支持 `"h1"`（默认）或 `"h2"`。
+`ws.*` 同样使用 `CHttp` WebSocket 客户端，并通过 `toad_script_current_task_token()`
+为每个托管 task 分配独立连接槽位（最多 256 条）。
 
 ## 结果、容量与错误
 
@@ -182,10 +187,10 @@ int run_batch(void) {
 构造入口、任务内的类型副本、内部回调绑定和待定状态，保留原静态方法和聚合协议。
 
 - timer 保持串行、不重叠语义；需要并发 I/O 的 timer callback 可快速 `task.spawn()` 后返回。
-- `ws.*` 在 managed task 内按 task 隔离连接；多个 task 可并行调用同名的
-  `ws.connect/send/consume/close`，不会覆盖彼此的 socket。root 环境中的 `ws.*` 仍保持
-  原有单连接语义。task WebSocket 注册表最多同时持有 256 条连接，满时连接失败；
-  `task.cancel()` 可中断等待中的 WebSocket connect/send/consume。
+- `ws.*` 在 managed task 内通过 `toad_script_current_task_token()` 按 task 隔离连接；
+  多个 task 可独立调用 `ws.connect/send/consume/close`，不会覆盖彼此的客户端句柄。
+  root 环境中的 `ws.*` 仍保持原有单连接语义。task WebSocket 注册表最多同时持有 256 条连接，
+  满时连接失败；底层 `CHttp` WebSocket 接收为同步调用，需配置合理的 `timeout_ms`。
 - `ws.consume(timeout, callback)` 将帧限制在 callback 生命周期内；只有 callback
   明确返回的值才逃逸到 task 环境并计入 task 配额。仓库中的
   [Polymarket long-run 示例](../../examples/polymarket_multi_channel_long_run.toad)

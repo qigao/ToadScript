@@ -114,8 +114,9 @@ WebSocket 数据路径的候选方案：
 HTTP、timer 与 task 的同步脚本语义不变。迁移成本集中在 WebSocket 消费者；构建时
 对旧名称的查找失败，运行时调用旧名称也会明确报错。
 
-managed `toad_value_t` 元数据改变了 Native ABI（`TOAD_SCRIPT_NATIVE_ABI_VERSION = 3`）；
-Toad 0.1.x 发布系列保持该 Native ABI v3 契约。所有宿主 callback 和二进制插件必须使用
+精简后的 `toad_value_t`（64 位下由 88 字节收缩至 48 字节，移除 `storage_aux`、
+紧缩 `toad_datetime_t`/`toad_enum_value_t`/`list`/`function` 布局）升级了 Native ABI
+（`TOAD_SCRIPT_NATIVE_ABI_VERSION = 4`）。所有宿主 callback 和二进制插件必须使用
 同一轮 ABI 编译，不提供旧布局 adapter。
 
 回滚只能整体回退本次 API/脚本迁移，不提供运行时 fallback。验证范围包括函数

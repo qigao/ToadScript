@@ -48,8 +48,29 @@ The frontend is implemented by `engine`:
 - `parser/lexer.re`: re2c lexer.
 - `src/grammar/recursive_parser.c` implements recursive descent and Pratt expression parsing.
 - `include/toad/types.h`: AST nodes and runtime value shapes.
-- `src/validate.c` checks program structure and scopes.
-- `src/typecheck.c` resolves annotations, infers local types and checks contracts.
+- `src/validate.c` checks program structure and scopes, then invokes `src/resolve.c`
+  (`toad_resolve_slots`) to annotate lexical slot hints (`slot_depth`/`slot_index`) on
+  variable, `this`, `super`, and assignment AST nodes within functions, methods, and lexical blocks,
+  and marks pure read-only function bodies (`is_readonly_body`) eligible for zero-copy parameter
+  borrowing in `eval_call_frame`.
+- `src/typecheck/` (`tc_internal.h`, `tc_algebra.c`, `tc_generics.c`, `tc_check.c`,
+  `tc_runtime.c`) resolves annotations, infers local types and enforces runtime contracts
+  with fast paths for primitive scalar types.
+- Runtime execution splits across `src/eval.c` (core AST dispatch & inline slot/scalar fast paths
+  via `src/var_inline.h`), `src/eval_access.c` (collection indexing with short stack-buffer keys,
+  member access, and nested write paths), `src/runtime.c` (environments, pooled call frames,
+  reusable sequence callback frames, lazy var maps, closures, module/binding lifecycle),
+  `src/registry.c` (named call/builtin dispatch with root epoch-validated `call_cache` and
+  scalar/empty-scratch fast paths), `src/pattern.c` (destructuring patterns, suspendable cursors,
+  parameter destructuring), `src/gc.c` (closure-cycle GC, retained-bytes accounting, deep value
+  release), `src/class.c` (class/instance metadata with epoch-validated method, field-sync, and
+  slot-entry caches), `src/oop.c` (access checks, class definition/instantiation, accessors,
+  Promises), and `src/methods.c` (built-in type member/method dispatchers).
+- Async/Promise scheduling in `script/src/task.c` uses deferred combinator activation
+  (`deferred_wait`/`deferred_ready`) for non-generator Promise combinators (`.then`/`.catch`/`.finally`,
+  `Promise.all`/`allSettled`/`race`/`any`), avoiding parked coroutines while waiting on upstream
+  handles, draining ready host continuations inline in FIFO order on `await`, and flushing any
+  un-awaited ready continuations to `ctx->executor` when releasing or suspending the context lock.
 
 The parser builds and folds syntax. The script layer manages prepared programs
 and the engine evaluates nodes.
@@ -437,3 +458,60 @@ Split SDK migration was subsequently qualified and published starting with
 Toad 0.1.0 (using CHttp 0.1.0, CNet 0.1.12, SaltsUtils 0.1.4, CMeta 0.1.7,
 SaltsBase 0.1.8, and vcpkg-cache 0.1.3). See `docs/releases/` for exact
 per-release verification records.
+
+## Native ABI v4 and AST Runtime Refactor (2026-12-25)
+
+### Background & Options Considered
+
+Profiling the AST interpreter after MIR-JIT removal showed structural overhead from:
+1. An 88-byte by-value `toad_value_t` (including a rarely used `storage_aux` field,
+   40-byte `datetime_t`, 48-byte `toad_enum_value_t`, 40-byte `list`, and 56-byte `function`).
+2. Per-call `malloc`/`free`, eager `hash_map_t` initialization, 256-byte `error_msg` zeroing,
+   and unnecessary closure-chain spinlock acquisition on ordinary child frames.
+3. Unconditional `try_fast_expr` stream probing on every assignment and non-stream call,
+   and an O(capacity) linear key scan in `toad_map_delete`.
+4. A monolithic 6,798-line `engine/src/typecheck.c` without primitive fast-paths for
+   hot runtime contract checks (`toad_type_accepts`, `toad_check_value`, `toad_bind_contract`).
+5. ~700 lines of dead MIR-JIT OOP lowering helpers still exported in `<toad/engine.h>`,
+   and `net_ws_owner()` returning `NULL` instead of isolating per-task WebSocket slots.
+
+Candidates evaluated:
+- **Full bytecode VM rewrite**: highest theoretical loop throughput, but higher risk,
+  longer migration window, and larger impact on generators/CFlow/Host ABI.
+- **In-place AST runtime + Native ABI v4 refactor (selected)**: preserves 100% of script
+  semantics and Host ABI v1 compatibility while shrinking `toad_value_t` by 45.5%,
+  eliminating hot-path allocations/locks/scans, splitting `typecheck` into four parallel
+  units, removing dead MIR-JIT OOP lowering exports, and wiring task-isolated WebSockets.
+
+### Key Changes & Tradeoffs
+
+- **Native ABI v4 (`TOAD_SCRIPT_NATIVE_ABI_VERSION = 4`)**: `toad_value_t` is packed to
+  48 bytes on 64-bit (`_Static_assert(sizeof(toad_value_t) == 48)`). `storage_aux` is removed
+  (enum/flags pack `type_name\0symbol\0` into one `mem_buffer_t *storage`), `toad_datetime_t`
+  packs to 16 bytes, `list` packs count/capacity/heap_owned into 24 bytes (capped at 2^31-1
+  elements with overflow fail-fast), and function metadata (`arg_count`, `access_level`,
+  `is_static`) lives in the 16-byte header (`aux16`/`flags`). Native plugins and C hosts
+  using `toad_value_t` directly must be recompiled against ABI v4.
+- **O(1) map deletion**: `engine/src/map.c` stores `toad_map_entry_t` (`{key, value}`) inside
+  the CSTL hash map so `toad_map_delete` recovers the owned key pointer in O(1) without
+  `toad_map_find_key_slot`.
+- **Evaluator & frame hot paths**: per-root bounded call-frame freelist (up to 16 frames)
+  shared by non-generator calls and lexical blocks; lazy `hash_map_t` initialization with
+  8 inline frame slots and a 16-slot direct-mapped pointer cache (epoch-validated) for
+  root/module maps; skipping the closure-chain spinlock on ordinary child frames; syntactic
+  + atomic-flag gating before invoking `try_fast_expr`; inline scalar drop, scalar binary
+  op, and primitive-contract scalar assignment fast paths.
+- **Modular typechecker**: `engine/src/typecheck.c` is split into `engine/src/typecheck/`
+  (`tc_internal.h`, `tc_algebra.c`, `tc_generics.c`, `tc_check.c`, `tc_runtime.c`), with
+  O(1) primitive fast paths in `toad_type_accepts`, `toad_check_value`, and `toad_bind_contract`.
+- **MIR-JIT cleanup & task-isolated WebSocket**: removed 21 unused `toad_oop_*_numeric` /
+  `*_cached*` / `*_mono*` / `toad_member_call_checked_*` MIR-JIT lowering helpers from
+  `<toad/engine.h>` and `engine/src/runtime.c`; added `toad_script_current_task_token()` so
+  `modules/net` isolates per-task WebSocket clients; aligned `docs/advanced/tasks.md` with
+  the synchronous `CHttp` contract.
+
+### Migration & Rollback
+
+Rebuild all native plugins and C/C++ hosts together against the ABI v4 headers and updated
+`toad_script` export table. Roll back as one coherent revision across `engine/`, `script/`,
+and `modules/net/` without mixing ABI v3 and ABI v4 binaries.

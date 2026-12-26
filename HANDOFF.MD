@@ -1,5 +1,152 @@
 # 上游拆分 SDK 迁移记录
 
+## 2026-12-25 Native ABI v4 与 AST 运行时重构
+
+- **瘦身 `toad_value_t`（ABI v4）**：64 位下 `sizeof(toad_value_t)` 由 88 字节压缩至
+  48 字节（`_Static_assert(sizeof(toad_value_t) == 48)`，`TOAD_SCRIPT_NATIVE_ABI_VERSION = 4`）。
+  移除 `storage_aux`（`TOAD_VAL_ENUM`/`TOAD_VAL_FLAGS` 将 `type_name\0symbol\0` 打包进单一
+  `mem_buffer_t *storage`），紧缩 `toad_datetime_t`（16B）、`toad_enum_value_t`（32B）、
+  `toad_typed_array_t`（24B）、`list`（24B，31 位容量带溢出 fail-fast），函数元数据
+  （`arg_count`/`access_level`/`is_static`）移入 16B 头部 `aux16`/`flags`。
+- **消除 `map.c` 删除线性扫描**：`engine/src/map.c` 的 CSTL 哈希表值改为 `toad_map_entry_t`
+  （`{key, value}`），移除 `toad_map_find_key_slot`，$O(\text{capacity})$ 删除改为均摊 $O(1)$。
+- **求值与作用域热路径优化**：
+  - 非生成器函数调用与词法块复用按根环境隔离的 `toad_call_frame_t` 空闲链（上限 16），
+    消除热路径每帧 `malloc`/`free`；`toad_var_table_t` 改为 8 个内联槽 + 延迟初始化 `hash_map_t`
+    + 根/模块表 16 槽 epoch 校验直映缓存；跳过普通子帧 `error_msg[256]` 全量清零和全局闭包链自旋锁。
+  - `toad_eval` 在进入 `try_fast_expr` 前做语法 + 原子标记门控，避免非流赋值/方法调用误触发 CFlow 探查；
+    新增内联标量释放、标量二元运算和原始类型契约标量赋值快路径。
+- **模块化 `typecheck/` 与运行期原始契约快路径**：6,798 行 `engine/src/typecheck.c` 拆分为
+  `engine/src/typecheck/` 下 `tc_internal.h`、`tc_algebra.c`、`tc_generics.c`、`tc_check.c`、
+  `tc_runtime.c`，在 `toad_type_accepts`、`toad_check_value`、`toad_bind_contract` 增加 $O(1)$
+  原始标量快路径。
+- **MIR/JIT 死代码清理与 WebSocket task 隔离**：从 `<toad/engine.h>` 与 `engine/src/runtime.c`
+  移除 21 个已无调用方的 MIR-JIT OOP lowering 导出（净减 717 行）；新增
+  `toad_script_current_task_token()` 并在 `modules/net/src/mod_http.c` 接入 `net_ws_owner()`，
+  同步修正 `docs/advanced/tasks.md` 中关于同步 `CHttp` 与 `transport` 的文档矛盾。
+- **Phase 2 深度热路径与 `runtime.c` 结构拆分**：
+  - `engine/src/eval.c` + `engine/src/runtime.c`：新增单次查找标量原地更新
+    `toad_env_update_scalar`（覆 `i++`/`j--`/`sum += i`/`x *= y` 且完整保留
+    `max_nodes` 计数、溢出 fail-fast 与原始契约校验）；在 `eval_condition` 增加直连标量比较快路径；
+    将 `TOAD_NODE_BINARY_OP` 拆出 `eval_application_node` 缩小算术栈帧；消除
+    `TOAD_NODE_MEMBER_CALL` 和 `eval_member_set` 对变量 receiver 的二次查找。
+  - `engine/src/class.c`：修复热路径 `toad_class_get_instance_field_access`/`type` 每次读写都重复
+    遍历原型链的 `class_sync_prototype_instance_fields`（引入全局原子 `toad_class_field_epoch` +
+    每类 `field_sync_epoch`，降至 $O(1)$）；新增全局 `toad_class_method_epoch` 校验的 4 槽直映方法缓存
+    `method_table_t.cache`（支持自有与继承方法）及单次查找 `toad_instance_get_field_with_access`。
+  - `engine/src/runtime.c`：`TOAD_FRAME_SLOTS` 调优至 6，在 `eval_call_frame` 为非生成器 `"this"`
+    与原始标量形参直写内联槽位（跳过 `bind_entry`/`annotate_binding`），空 arena 跳过 `mem_destroy`。
+  - 拆分 5,761 行 `engine/src/runtime.c` 为 `runtime.c`（4,203 行，核心环境/帧池/闭包/GC/解构）、
+    `oop.c`（822 行，访问控制/类定义与实例化/访问器/Promise 构造与调用封装）与 `methods.c`（770 行，
+    内建类型成员与方法分派），由 `engine/module.json` 注册。
+- **Phase 3 调用帧零分配销毁、实例槽缓存与 `eval.c` 拆分**：
+  - `engine/src/runtime.c`：
+    - `release_frame_env()` 为无溢出、无捕获、纯内联标量/借用槽且空 arena 的池化帧跳过
+      `toad_env_free()`，直接归还 `free_frames`；
+    - `toad_var_table_new()` 延迟初始化 `hash_map_t`（消除 `Promise.resolve`/`.then`/空任务作用域的堆表分配）；
+    - `toad_value_retained_bytes()` 增加内联标量 $O(1)$ 返回；`var_local()` 对 1–2 字符短标识符免 `strcmp` 调用；
+    - `eval_call_frame()` 仅在 `argc != std_args || is_variadic` 时扫描参数注解。
+  - `engine/src/class.c` + `engine/src/eval_access.c`：
+    - `field_table_t` 增加按类字段索引懒分配的 `slot_entries` 直达缓存（新增字段 `hash_map_put` 时整表清零，
+      实例销毁时释放），热路径字段覆写消除 `hash_map_get`；
+    - 新增 `toad_class_get_instance_field_meta()` 与 `toad_instance_set_field_at_checked()`，
+      将 `eval_member_set` 的 3 次字段扫描合并为 1 次，且 `this.x = ...` 跳过无意义的 `toad_check_element` 查找。
+  - `engine/src/eval.c` + `engine/src/eval_access.c`：
+    - `toad_eval`、`eval_for`、`eval_while` 展开单语句无声明简单块，`eval_block_contents` 对无声明块跳过
+      `eval_prepare_block`；
+    - 将 3,419 行 `engine/src/eval.c` 拆分为 `eval.c`（2,454 行）与 `eval_access.c`（1,014 行，集合索引、
+      成员访问与嵌套写入路径），注册于 `engine/module.json`。
+- **Phase 4 静态词法槽位解析与内联快路径**：
+  - `engine/include/toad/types.h`：利用 `toad_node_t` 头部 `type` 与 `arena` 间原有 4 字节对齐空洞新增
+    `uint16_t slot_depth` 与 `uint16_t slot_index`（`sizeof(toad_node_t)` 零增长，`toad_node_copy` 自动保留，
+    未校验 AST 默认 0 安全回退）。
+  - `engine/src/resolve.c`（由 `validate.c` 在验证与类型检查后调用）：按运行期精确作用域边界为函数、
+    方法/构造函数（`this` 占 0 号槽）、词法 `for`/`for-in` 与词法块内的变量读写、赋值、`this`/`super`
+    写入 `(slot_depth, slot_index)`，并在溢出槽位、`catch` 遮蔽或函数闭包边界自动截断，防止越界误命中。
+  - `engine/src/var_inline.h`（仅 `eval.c`/`runtime.c` 私有引用）：将内联槽位与根作用域 `map_cache` 查找、
+    标量赋值、原地算术更新直接内联进 `eval.c`（消除 Windows x64 4 寄存器 ABI 下的跨 TU 栈参数溢出），
+    并把 `TOAD_NODE_THIS` 与整数 `*`/`/`/`%`（含溢出与除零 fail-fast）合入 `eval.c` 热路径。
+  - `engine/test/test_engine.c`：新增 `Static Lexical Slot Resolution` 回归（覆盖函数参数/嵌套块/词法 `for`
+    槽位断言，以及 >6 变量槽位溢出遮蔽、`catch` 遮蔽与闭包捕获一致性）。
+- **Phase 5 Promise 延迟组合子微任务快路径与 `runtime.c` 最终拆分**：
+  - `script/src/task.c` + `script/src/task.h` + `script/src/script.c`：
+    - 为非生成器 Promise 组合子（`.then`/`.catch`/`.finally`/`Promise.all`/`allSettled`/`race`/`any`）
+      引入 `deferred_wait`（上游未就绪时不占协程栈，由 `task_finalize` 激活）与宿主侧 `deferred_ready`
+      FIFO 队列（`ts_async_await` 内联按 FIFO 排空，避免宿主↔执行器线程切换）；`ts_env_unlock`（递归深度归零前）
+      与 `ts_env_suspend_unlock` 通过 `atomic_int has_ready` 零锁快检并调用 `ts_task_flush_ready()` 将未 `await`
+      的就绪组合子冲刷到 `ctx->executor`。
+    - 为 `count <= 1` 的单源 Promise 内联 `ts_promise_group_t`（消除 `calloc`/`free`）；引入
+      `cond_waiters` 计数避免无等待者时的 `sync_cond_broadcast`；修正 `script/src/script.c` 一处 `uint32_t` 格式告警。
+    - `async function*`（`TS_PROMISE_GENERATOR`）保持运行在 `ctx->executor` 以完整支持 `task.yield()`/`task.sleep()`。
+    - `script/test/test_script_task.c` 新增微任务非同步触发、FIFO 顺序、`deferred_ready`/`deferred_wait` 取消与宿主退出冲刷回归。
+  - `engine/src/pattern.c`（480 行）+ `engine/src/gc.c`（657 行）：从 `engine/src/runtime.c` 拆出解构模式与循环 GC/内存统计/深层释放子系统，
+    `runtime.c` 由 5,761 行累计降至 2,966 行（-48.5%），共享私有声明集中于 `engine/src/var_inline.h` 并注册于 `engine/module.json`。
+- **Phase 6 命名/内建调用缓存、依赖类型快选与序列回调单帧复用**：
+  - `engine/src/registry.c` + `engine/src/var_inline.h` + `engine/src/runtime.c`：
+    - 为根环境表懒分配 32 槽直映 `call_cache`（按 `root->structure_epoch`、`map_epoch` 与原子 `g_registry_epoch`
+      三重校验，且校验无中间局部遮蔽、仅在无同名根变量时缓存内建），消除热路径 25+ 次 `env->funcs` 线性扫描、
+      全局注册表互斥锁与 `bsearch`；将 `normalize_numeric_args` 延迟至真正需要的 native/builtin 调用并跳过无整数参数的 48B 拷贝；
+      `call_builtin_at` 增加内联标量直返与空 `scratch` 跳过 `mem_destroy`。
+  - `engine/src/eval_access.c` + `engine/src/typecheck/{tc_internal.h, tc_generics.c, tc_runtime.c}`：
+    - 长度 <64 的字符串 map 读写键改用栈缓冲（保留内嵌 NUL 的 fail-fast 校验），消除 `v[k]` 的每读 `malloc`/`free`；
+    - `tc_value_matches` 在 `tc_dependent` 分支先调用 `tc_bind_dependent_view` 免空 `mem_pool_t` 分配，
+      并在 `tc_selected_operand` 增加单字段 record `infer` 条件类型（`T extends { k: infer V } ? V : Fallback`）直选。
+  - `engine/src/sequence.c` + `engine/src/runtime.c`：
+    - 新增 `toad_seq_fast_begin/call/end`，为非生成器/非泛型/非守卫/非 `safe_point` 的 1–2 参数纯脚本回调在
+      `eval_sequence_method` 循环内复用单帧（与 Phase 4 词法槽位直连），遇非标量、闭包捕获、局部变量或异常时完整清理/回退。
+  - `engine/test/test_engine.c`：新增 `Call Cache and Sequence Fast Frame Invalidation` 回归（覆盖局部/根变量遮蔽内建、
+    函数重定义失效、序列回调闭包捕获、异常传播与混合类型回退）。
+- **Phase 7 零分配 Promise Settler 与只读函数借用实参快路径**：
+  - `engine/include/toad/types.h` + `engine/src/oop.c` + `engine/src/runtime.c` + `script/src/worker_mod.c`：
+    - 利用 `toad_value_t.flags` 空闲位 `TOAD_FUNC_FLAG_PROMISE_SETTLER` / `TOAD_FUNC_FLAG_PROMISE_REJECT` 与
+      `data.function` 内联 `promise_ticket`（`sizeof(toad_value_t)` 保持 48B），`toad_promise_settler`
+      返回静态模板 `TOAD_VAL_FUNCTION` 零堆分配值（消除每 Promise 的闭包作用域、7 个 AST 节点与全局闭包链自旋锁）；
+      `eval_function_value` 直接分派至 `__toad_promise_settle`（命中 `call_cache`），`worker_mod.c` 与
+      `toad_seq_fast_begin` 显式识别并隔离。
+  - `engine/src/resolve.c` + `engine/src/internal.h` + `engine/src/typecheck/tc_runtime.c` + `engine/src/runtime.c`：
+    - `toad_resolve_slots` 静态标记纯读函数体 `block.is_readonly_body`（1 = 无任何写/外变/外部调用/闭包且仅直接读取参数属性；
+      2 = 仅含自身直接递归调用）；`eval_call_frame` 在 `toad_type_needs_object_materialize` 为假时以 `is_borrowed = 1`
+      直写内联槽位，跳过 `object`/`map`/`string` 实参整表深拷贝与完整 `toad_env_free`（别名变量调用 `saved(obj)` 不走模式 2）。
+  - `engine/test/test_engine.c` + `script/test/test_script_task.c`：新增只读借用别名隔离/函数重定义/独立返回副本回归，
+    以及跨 `toad_script_run` 逃逸的零分配 Promise resolver 回归。
+- **对抗式代码审查与安全加固（修复 3 项 HIGH + 4 项 MED）**：
+  - `script/src/task.c` + `script/src/script.c` + `script/src/internal.h`：`finish_inline` 围绕 `run_promise` 保存/恢复
+    `ts_task_current_job`（消除内联 `.then()` 自引用死锁与 `fail_task()` 污染根环境）并移除表达式中段的全量
+    `toad_env_sweep_closures` 调用（防止同线程 UAF）；`fn_yield`/`fn_sleep`/`fn_join` 强制校验处于执行器协程线程；
+    `ts_async_await` 在 `sync_cond_wait` 期间保存/清空 `ts_task_current_job`、登记 `waiting_on` 并改用
+    `ts_env_suspend_unlock_no_flush` 彻底消除 `s->mutex` 锁顺序脆弱性。
+  - `engine/src/eval.c`：`eval_strict_equal` 按 `TOAD_FUNC_FLAG_PROMISE_SETTLER | TOAD_FUNC_FLAG_PROMISE_REJECT` 与
+    `promise_ticket` 区分不同 Promise resolver/rejecter；`eval_binary_node` 将借用保护扩展至函数/协程/OOP 左操作数。
+  - `engine/src/runtime.c`：`eval_call_frame` 在存在 `TOAD_VAL_INSTANCE`/`TOAD_VAL_CLASS` 实参时关闭只读借用（防止 getter 副作用引发 UAF）；
+    `toad_seq_fast_begin` 拦截 `owner_class != NULL`（静态私有方法访问控制）与非基础返回契约（`int64[]` 等物化）。
+  - `engine/src/registry.c`：`mod_cache_find_entry` 沿 `env->parent` 链查找，统一根模块函数的冷/热 `call_cache` 可见性。
+  - 对应回归全部加入 `engine/test/test_engine.c` 与 `script/test/test_script_task.c`，并在 Release + ASan 下全部通过，
+    `slate install --preset release --prefix build/slate-stage` 验证通过。
+- **验证证据（Windows x64 LLVM-MinGW Clang 23.1.4，Phase 1–7 累计）**：
+  - `slate test --preset tests`：63/63 通过（含 Phase 1–7 全部新增回归）。
+  - `slate build --preset release`：全部目标构建成功。
+  - `slate test --preset asan-tests`（`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`）：
+    `test_engine*`、`test_oop`、`test_net_ctx`、`test_script_ast*`、`test_script_task`、
+    `test_script_worker_pool` 全部通过，0 ASan 告警。
+  - `slate test --preset benchmarks --label benchmark --filter bench_script_ast`（48 项同机对照基线，
+    `exec (compiled)` p50 口径，完整套跑总时长 `1m44s -> 50–52s`，全集中位数提速 **~+95%**）：
+    - Phase 7 新增跃升：`Generic Key Projection (1k)` `2281.3 -> 592.7–863.3 us`（**2.64×–3.85×**，较 P6 **2.07×–3.01×**）、
+      `Stable Callback Sort (64)` `1359.4 -> 732.3 us`（**1.86×**，较 P6 +60.5%）、
+      `Promise Construction (64)` `360.0 -> 264.0 us`（**1.36×**，较 P6 +13.2%）、
+      `Deferred Promise (64)` `458.9 -> 346.0 us`（**1.33×**，较 P6 +11.0%）、
+      `Typed Session Reuse` `37.43 -> 18.81 us`（**1.99×**，常驻内存再降 2 KB）。
+    - 全阶段累计代表项：`Promise Chain (64)` `826.9 -> 152.5 us`（**5.42×**）、
+      `Nested Loop (10k)` `2.563 -> 0.578 ms`（**4.44×**）、
+      `Typed Promise Chain (64)` `860.8 -> 201.7 us`（**4.27×**）、
+      `Generic Key Projection (1k)` `2.281 -> 0.593 ms`（**3.85×**）、
+      `Explicit Array Results (1k)` `763.8 -> 217.1–224.3 us`（**3.41×–3.52×**）、
+      `Loop Binding Pair (10k)` `4.571 -> 1.532 ms`（**2.98×**）、
+      `Pure Loop (100k)` `26.396 -> 9.298 ms`（**2.84×**）、
+      `Math Functions (mixed, 10k)` `10.794 -> 3.723 ms`（**2.90×**）、
+      `Complex Expression (10k)` `12.140 -> 4.387 ms`（**2.77×**）、
+      `Math Functions (sqrt, 10k)` `5.113 -> 1.912 ms`（**2.67×**）。
+  - 未验证范围：本机无 `cl.exe` 与 `emcc`，尚未在 MSVC / Linux / macOS / Android 矩阵与 `wasm-tests` 上复测。
+
 ## 原生 AST 运行时替换 MIR 后端
 
 - 脚本执行改为引擎 AST 解释器：`script/src/ast_exec.c` 实现
