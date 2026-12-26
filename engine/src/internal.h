@@ -196,6 +196,15 @@ int toad_instance_set_field_at_checked(toad_instance_t *instance, size_t index,
                                        char *error_msg, size_t error_msg_len);
 int toad_env_assign_scalar(toad_env_t *env, const char *name, toad_value_t value);
 int toad_env_move_object(toad_env_t *env, const char *name, toad_value_t *value, toad_value_t *out);
+int toad_env_bind_local_move(toad_env_t *env, const char *name, toad_value_t *value, int is_constant);
+static inline int toad_value_is_movable_container(const toad_value_t *v) {
+    if (!v || v->ownership != TOAD_VALUE_OWNED || v->storage != NULL) return 0;
+    if (v->type == TOAD_VAL_OBJECT || v->type == TOAD_VAL_MAP)
+        return v->data.map.htab != NULL;
+    if (v->type == TOAD_VAL_LIST || v->type == TOAD_VAL_SET)
+        return v->data.list.count == 0 || v->data.list.heap_owned;
+    return 0;
+}
 int toad_env_update_scalar(toad_env_t *env, const char *name, int op, toad_value_t rhs,
                            int postfix, toad_value_t *out);
 int toad_env_bind_constant_borrowed_if_absent(toad_env_t *env, const char *name,
@@ -239,6 +248,8 @@ static inline int toad_fits_vector(toad_value_t item) {
 int toad_vector_extend(toad_value_t *vec, const toad_value_t *args, size_t count,
                        mem_pool_t *arena, int pack_integers);
 int toad_alloc_vector(mem_pool_t *pool, size_t length, size_t capacity, toad_value_t *out);
+int toad_list_reserve(toad_value_t *list, size_t capacity);
+int toad_list_push_owned(toad_value_t *list, toad_value_t *item);
 int toad_list_set(toad_value_t *list, size_t index, toad_value_t value);
 int toad_env_bind_constant(toad_env_t *env, const char *name, toad_value_t value);
 int toad_env_binding_is_constant(toad_env_t *env, const char *name, int local_only);
@@ -262,8 +273,11 @@ int eval_may_rebind(const toad_node_t *node);
 size_t eval_last_rebinding_arg(toad_node_t *const *nodes, size_t count);
 int eval_preserve_borrowed(toad_value_t *value, toad_env_t *env);
 enum { TOAD_INLINE_ARGS = 2 };
+toad_value_t *eval_call_args_borrow(toad_node_t **nodes, size_t count, toad_env_t *env,
+                                    size_t *out_count, toad_value_t *buffer, int borrow_fn_idx);
 toad_value_t *eval_call_args(toad_node_t **nodes, size_t count, toad_env_t *env,
                              size_t *out_count, toad_value_t *buffer);
+toad_func_t *toad_call_cache_lookup_func(toad_env_t *env, const char *name);
 int eval_save_spread(toad_value_t *source, const toad_node_t *node, toad_env_t *env);
 toad_value_t *eval_expand_args(toad_node_t **nodes, size_t count,
                                  toad_env_t *env, size_t *out_count);
@@ -343,6 +357,7 @@ typedef struct {
     toad_env_t    *env;
     uint64_t receiver_revision;
     const toad_node_t *site;
+    int receiver_owned;
 } mc_ctx_t;
 
 toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,

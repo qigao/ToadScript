@@ -63,6 +63,7 @@ typedef struct {
     } target;
     uint8_t kind;
     uint8_t raw_args;
+    uint8_t var_absent;
     char key[TOAD_CALL_KEY_BYTES];
 } toad_call_cache_slot_t;
 
@@ -71,7 +72,8 @@ typedef struct toad_call_frame_s toad_call_frame_t;
 typedef enum {
     TOAD_BIND_STORE,
     TOAD_BIND_CLONE,
-    TOAD_BIND_BORROW
+    TOAD_BIND_BORROW,
+    TOAD_BIND_MOVE
 } toad_binding_mode_t;
 
 enum { TOAD_INLINE_IDENTITIES = 4, TOAD_MEASURE_BATCH_DEPTH = 32 };
@@ -196,6 +198,21 @@ static inline toad_var_entry_t *toad_fast_find_entry(toad_env_t *env,
                          (TOAD_MAP_CACHE_SIZE - 1);
             toad_var_cache_slot_t *c = &vars->map_cache[idx];
             if (c->key == name && c->epoch == vars->map_epoch &&
+                toad_var_name_eq(c->entry->name, name))
+                return toad_binding_slot(c->entry);
+        }
+    } else if (!env->parent->parent && env->parent->vars) {
+        toad_var_table_t *lvars = (toad_var_table_t *)env->vars;
+        toad_var_table_t *rvars = (toad_var_table_t *)env->parent->vars;
+        if (lvars->slots && !lvars->map.initialized && rvars->map_cache) {
+            for (size_t i = 0; i < lvars->count; ++i) {
+                if (toad_var_name_eq(lvars->slots[i].name, name))
+                    return toad_binding_slot(&lvars->slots[i].entry);
+            }
+            size_t idx = (((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 11)) &
+                         (TOAD_MAP_CACHE_SIZE - 1);
+            toad_var_cache_slot_t *c = &rvars->map_cache[idx];
+            if (c->key == name && c->epoch == rvars->map_epoch &&
                 toad_var_name_eq(c->entry->name, name))
                 return toad_binding_slot(c->entry);
         }

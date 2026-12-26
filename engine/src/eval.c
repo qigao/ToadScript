@@ -1413,6 +1413,7 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_application_node(const toad_node_t *
         case TOAD_NODE_INVOKE:
         case TOAD_NODE_FUNCTION_CALL: {
             toad_value_t callee = zero;
+            toad_func_t *cached_fn = NULL;
             if (node->type == TOAD_NODE_INVOKE) {
                 callee = toad_eval(node->data.function.callee, env);
                 if (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) return callee;
@@ -1422,11 +1423,18 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_application_node(const toad_node_t *
                     toad_value_destroy(&callee);
                     return throw_error(env, node, "Value is not callable");
                 }
-            } else if (toad_env_lookup(env, node->data.function.name, &callee) < 0) {
-                return throw_error(env, node, "Cannot access '%s' before initialization",
-                                   node->data.function.name);
+            } else {
+                if (eval_last_rebinding_arg(node->data.function.args,
+                                            node->data.function.arg_count) == 0) {
+                    cached_fn = toad_call_cache_lookup_func(env, node->data.function.name);
+                    if (cached_fn && !cached_fn->is_script) cached_fn = NULL;
+                }
+                if (!cached_fn && toad_env_lookup(env, node->data.function.name, &callee) < 0) {
+                    return throw_error(env, node, "Cannot access '%s' before initialization",
+                                       node->data.function.name);
+                }
             }
-            if (callee.type == TOAD_VAL_CLASS) {
+            if (!cached_fn && callee.type == TOAD_VAL_CLASS) {
                 if (toad_ambient_signature(node->annotation)) {
                     toad_value_destroy(&callee);
                     return throw_error(env, node, "A declared function cannot be a class");
@@ -1440,7 +1448,8 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_application_node(const toad_node_t *
 
             /* Evaluate the callee before its arguments. An argument can
              * replace the variable from which the callee was borrowed. */
-            if (callee.type == TOAD_VAL_FUNCTION && callee.ownership == TOAD_VALUE_BORROWED)
+            if (!cached_fn && callee.type == TOAD_VAL_FUNCTION &&
+                callee.ownership == TOAD_VALUE_BORROWED)
                 callee = toad_value_retain(callee);
             size_t actual_count = 0;
             toad_value_t buffer[TOAD_INLINE_ARGS];
@@ -1449,9 +1458,14 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_application_node(const toad_node_t *
             toad_value_t result = zero;
             if (args && (!env || (!env->aborted && env->flow == toad_FLOW_NORMAL)) &&
                 (!node->annotation || eval_checked_arguments(node, env, args, actual_count))) {
-                result = env && toad_ambient_signature(node->annotation)
-                           ? eval_declared_call(node, env, callee, actual_count, args)
-                           : eval_call_target(node, env, callee, actual_count, args);
+                if (cached_fn && (!env || !toad_ambient_signature(node->annotation))) {
+                    result = eval_call_frame(cached_fn, actual_count, args, env, env,
+                                             NULL, NULL, node);
+                } else {
+                    result = env && toad_ambient_signature(node->annotation)
+                               ? eval_declared_call(node, env, callee, actual_count, args)
+                               : eval_call_target(node, env, callee, actual_count, args);
+                }
             }
             if (node->annotation && env && !env->aborted && env->flow == toad_FLOW_NORMAL &&
                 !toad_check_value(node->annotation->result, result, env, node, "Return value")) {
@@ -1508,6 +1522,7 @@ static toad_value_t eval_member_call_body(const toad_node_t *node, toad_value_t 
         .env      = env,
         .receiver_revision = receiver_revision,
         .site = node,
+        .receiver_owned = (receiver.ownership == TOAD_VALUE_OWNED),
     };
 
     toad_value_t mc_result;
@@ -1811,10 +1826,40 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_dispatch_node(const toad_node_t *nod
                 }
             }
 
-            toad_value_t buffer[TOAD_INLINE_ARGS];
-            toad_value_t *mc_args = eval_call_args(
-                node->data.member_call.args, node->data.member_call.arg_count, env, &mc_argc, buffer);
             int check_call = node->annotation && !toad_sequence_contract(node);
+            int borrow_fn_idx = -1;
+            if (!check_call && env && !toad_env_type_arguments(env)) {
+                if (qualified) {
+                    if (strcmp(qualified_name, "Array.from") == 0 &&
+                        !toad_registered_function(env, "Array.from", 0))
+                        borrow_fn_idx = 1;
+                } else if (receiver.type == TOAD_VAL_VECTOR || receiver.type == TOAD_VAL_LIST ||
+                           receiver.type == TOAD_VAL_SET || receiver.type == TOAD_VAL_TYPED_ARRAY) {
+                    switch (toad_sequence_op(node->data.member_call.method)) {
+                        case TOAD_SEQ_MAP:
+                        case TOAD_SEQ_FILTER:
+                        case TOAD_SEQ_FOREACH:
+                        case TOAD_SEQ_REDUCE:
+                        case TOAD_SEQ_REDUCE_RIGHT:
+                        case TOAD_SEQ_EVERY:
+                        case TOAD_SEQ_SOME:
+                        case TOAD_SEQ_FIND:
+                        case TOAD_SEQ_FIND_INDEX:
+                        case TOAD_SEQ_FLAT_MAP:
+                        case TOAD_SEQ_FIND_LAST:
+                        case TOAD_SEQ_FIND_LAST_INDEX:
+                        case TOAD_SEQ_SORT:
+                            borrow_fn_idx = 0;
+                            break;
+                        default:
+                            break;
+                    }
+                }
+            }
+            toad_value_t buffer[TOAD_INLINE_ARGS];
+            toad_value_t *mc_args = eval_call_args_borrow(
+                node->data.member_call.args, node->data.member_call.arg_count, env,
+                &mc_argc, buffer, borrow_fn_idx);
             if (!mc_args || (env && (env->aborted || env->flow != toad_FLOW_NORMAL)) ||
                 (check_call && !eval_checked_arguments(node, env, mc_args, mc_argc))) {
                 toad_values_destroy(mc_args, mc_argc);
@@ -1889,8 +1934,7 @@ toad_value_t eval_store_assignment(const toad_node_t *node, toad_env_t *env, toa
             if (env->aborted || env->flow != toad_FLOW_NORMAL) return zero;
             return throw_error(env, node, "Cannot reassign constant '%s'", name);
         }
-        if (!node->type_args && val.ownership == TOAD_VALUE_OWNED && !val.storage &&
-            (val.type == TOAD_VAL_OBJECT || val.type == TOAD_VAL_MAP)) {
+        if (!node->type_args && toad_value_is_movable_container(&val)) {
             toad_value_t moved;
             if (toad_env_move_object(env, name, &val, &moved)) return moved;
         }
@@ -1904,14 +1948,24 @@ toad_value_t eval_store_assignment(const toad_node_t *node, toad_env_t *env, toa
                           ? toad_env_function_scope(env) : env;
     /* A captured variable may live in a different arena. Bind a borrowed
      * view so both retention in the same pool and copying to another pool
-     * leave exactly one evaluation temporary for us to release. */
+     * leave exactly one evaluation temporary for us to release. Self-contained
+     * heap-owned containers can transfer ownership directly without cloning. */
     toad_value_t input = val.ownership == TOAD_VALUE_OWNED ? toad_value_borrow(val) : val;
     if (node->type == TOAD_NODE_CONSTANT_DECL) {
-        if (node->type_args) toad_map_freeze_enum(&input);
-        if (!toad_env_bind_constant(dst, name, input)) {
-            toad_value_destroy(&val);
-            if (env->aborted) return zero;
-            return throw_error(env, node, "Cannot redeclare constant '%s'", name);
+        if (toad_value_is_movable_container(&val)) {
+            if (node->type_args) toad_map_freeze_enum(&val);
+            if (!toad_env_bind_local_move(dst, name, &val, 1)) {
+                toad_value_destroy(&val);
+                if (env->aborted) return zero;
+                return throw_error(env, node, "Cannot redeclare constant '%s'", name);
+            }
+        } else {
+            if (node->type_args) toad_map_freeze_enum(&input);
+            if (!toad_env_bind_constant(dst, name, input)) {
+                toad_value_destroy(&val);
+                if (env->aborted) return zero;
+                return throw_error(env, node, "Cannot redeclare constant '%s'", name);
+            }
         }
     } else if (node->data.assignment.declaration) {
         if (toad_env_binding_is_constant(dst, name, 1)) {
@@ -1921,6 +1975,8 @@ toad_value_t eval_store_assignment(const toad_node_t *node, toad_env_t *env, toa
         if (node->data.assignment.declaration == toad_TOKEN_VAR && node->optional_parameter) {
             if (!toad_env_reserve_var(dst, name)) env->aborted |= dst->aborted;
             val = toad_env_get(dst, name);
+        } else if (toad_value_is_movable_container(&val)) {
+            (void)toad_env_bind_local_move(dst, name, &val, 0);
         } else {
             toad_env_set_local(dst, name, input);
         }

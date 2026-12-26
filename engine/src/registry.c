@@ -493,6 +493,29 @@ static toad_value_t invoke_builtin(toad_builtin_fn fn, int raw_args, size_t argc
     return result;
 }
 
+toad_func_t *toad_call_cache_lookup_func(toad_env_t *env, const char *name) {
+    if (!env || !name) return NULL;
+    toad_env_t *root = env;
+    while (root->parent) {
+        if (root->funcs || root->modules || toad_env_has_local(root, name)) return NULL;
+        root = root->parent;
+    }
+    if (root->closure_root || !root->vars) return NULL;
+    toad_var_table_t *vars = (toad_var_table_t *)root->vars;
+    if (vars->slots || !vars->call_cache) return NULL;
+    size_t name_len = strlen(name);
+    if (name_len >= TOAD_CALL_KEY_BYTES) return NULL;
+    toad_call_cache_slot_t *slot = &vars->call_cache[call_cache_index(name)];
+    if (slot->kind == TOAD_CALL_CACHE_FUNC && slot->var_absent &&
+        slot->structure_epoch == root->structure_epoch &&
+        slot->map_epoch == vars->map_epoch &&
+        slot->key[0] == name[0] &&
+        memcmp(slot->key, name, name_len + 1) == 0) {
+        return slot->target.func;
+    }
+    return NULL;
+}
+
 toad_value_t eval_named_call(const char *name, size_t argc, toad_value_t *args,
                              toad_env_t *env, const toad_node_t *site) {
     toad_env_t *cache_root = NULL;
@@ -556,6 +579,7 @@ toad_value_t eval_named_call(const char *name, size_t argc, toad_value_t *args,
                 slot->target.func = f;
                 slot->kind = TOAD_CALL_CACHE_FUNC;
                 slot->raw_args = 0;
+                slot->var_absent = toad_env_has_local(cache_root, name) ? 0 : 1;
                 memcpy(slot->key, name, name_len + 1);
             }
         }

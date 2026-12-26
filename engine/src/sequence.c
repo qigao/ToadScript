@@ -77,6 +77,32 @@ static int append_result(toad_value_t *out, toad_value_t item, toad_env_t *env, 
     return toad_list_push(out, item) == 0;
 }
 
+static int append_result_owned(toad_value_t *out, toad_value_t *item, toad_env_t *env, int pack) {
+    if (out->type == TOAD_VAL_VECTOR) {
+        if (item->type == TOAD_VAL_NUMBER || (pack && toad_fits_vector(*item)))
+            return toad_vector_extend(out, item, 1, &env->arena, pack);
+        size_t old = out->data.vector.size;
+        toad_value_t list = toad_val_list_empty();
+        if (old > 0) {
+            (void)toad_list_reserve(&list, old + 1);
+            for (size_t j = 0; j < old; ++j) {
+                if (toad_list_push(&list, toad_val_num(out->data.vector.data[j])) != 0) {
+                    toad_value_destroy(&list);
+                    return 0;
+                }
+            }
+        }
+        if (toad_list_push_owned(&list, item) != 0) {
+            toad_value_destroy(&list);
+            return 0;
+        }
+        toad_value_destroy(out);
+        *out = list;
+        return 1;
+    }
+    return toad_list_push_owned(out, item) == 0;
+}
+
 static int is_sequence(toad_value_t value) {
     return value.type == TOAD_VAL_VECTOR || value.type == TOAD_VAL_LIST ||
            value.type == TOAD_VAL_TYPED_ARRAY;
@@ -407,6 +433,10 @@ toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapp
     toad_value_t out = entries ? toad_val_object() : toad_val_list_empty();
     if (entries && !out.data.map.htab)
         return throw_error(env, NULL, "Cannot allocate object result");
+    if (!entries && (is_sequence(source) || source.type == TOAD_VAL_SET)) {
+        size_t hint = toad_sequence_length(source);
+        if (hint > 0 && hint <= 65536u) (void)toad_list_reserve(&out, hint);
+    }
     toad_value_t fn = mapper ? toad_value_retain(*mapper) : (toad_value_t){.type = TOAD_VAL_NULL};
     size_t arity = mapper ? callback_arity(fn, 2) : 0;
     const toad_type_t *contract = toad_sequence_contract(site);
@@ -441,7 +471,7 @@ toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapp
             if (ok && contract)
                 ok = toad_check_value(contract->result, item, env, site, "Array.from result");
         }
-        if (ok) ok = entries ? put_entry(&out, item, env) : toad_list_push(&out, item) == 0;
+        if (ok) ok = entries ? put_entry(&out, item, env) : toad_list_push_owned(&out, &item) == 0;
         toad_value_destroy(&item);
         if (!ok && !env->aborted && env->flow == toad_FLOW_NORMAL)
             throw_error(env, NULL, "Failed to collect iterable element");
@@ -538,8 +568,10 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
     sort_state_t state = {.call = mc, .source = toad_value_borrow(mc->obj),
                           .fn.type = TOAD_VAL_NULL, .window = toad_gc_begin(env)};
     if (mc->argc) {
-        state.source = copy_result(mc->obj, env);
-        if (env->aborted) goto done;
+        if (!mc->receiver_owned) {
+            state.source = copy_result(mc->obj, env);
+            if (env->aborted) goto done;
+        }
         state.fn = toad_value_retain(mc->args[0]);
         state.arity = callback_arity(state.fn, 2);
         state.fast_ready = toad_seq_fast_begin(&state.fast_frame, state.fn, state.arity, env, mc->site);
@@ -562,15 +594,33 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
         next = indices;
         indices = tmp;
     }
-    if (toad_alloc_vector(&env->arena, 0, count, &out) != 0) {
-        throw_error(env, mc->obj_node, "Cannot allocate sorted array");
-        goto done;
-    }
-    for (size_t i = 0; i < count; ++i) {
-        if (!eval_loop_tick(env)) break;
-        if (!append_result(&out, toad_sequence_get(state.source, indices[i]), env, 0)) {
-            throw_error(env, mc->obj_node, "Cannot copy sorted array element");
-            break;
+    int move_list = state.source.type == TOAD_VAL_LIST &&
+                    state.source.ownership == TOAD_VALUE_OWNED &&
+                    state.source.data.list.items[indices[0]].type != TOAD_VAL_NUMBER;
+    if (move_list) {
+        out = toad_val_list_empty();
+        if (toad_list_reserve(&out, count) != 0) {
+            throw_error(env, mc->obj_node, "Cannot allocate sorted array");
+            goto done;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!eval_loop_tick(env)) break;
+            if (toad_list_push_owned(&out, &state.source.data.list.items[indices[i]]) != 0) {
+                throw_error(env, mc->obj_node, "Cannot copy sorted array element");
+                break;
+            }
+        }
+    } else {
+        if (toad_alloc_vector(&env->arena, 0, count, &out) != 0) {
+            throw_error(env, mc->obj_node, "Cannot allocate sorted array");
+            goto done;
+        }
+        for (size_t i = 0; i < count; ++i) {
+            if (!eval_loop_tick(env)) break;
+            if (!append_result(&out, toad_sequence_get(state.source, indices[i]), env, 0)) {
+                throw_error(env, mc->obj_node, "Cannot copy sorted array element");
+                break;
+            }
         }
     }
 done:
@@ -625,8 +675,9 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
     }
 
     /* Callbacks may append, replace or clear the source binding. Pin a
-     * snapshot before the first callback. The caller still owns mc->obj. */
-    toad_value_t source = copy_result(mc->obj, env);
+     * snapshot before the first callback unless the receiver is already an
+     * unaliased owned expression temporary. The caller still owns mc->obj. */
+    toad_value_t source = mc->receiver_owned ? toad_value_borrow(mc->obj) : copy_result(mc->obj, env);
     if (env->aborted) return source;
     /* The callback itself may replace its own binding on the first call. */
     toad_value_t callback = toad_value_retain(mc->args[0]);
@@ -702,7 +753,8 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
         int stop = 0;
         if (op == TOAD_SEQ_MAP || op == TOAD_SEQ_FLAT_MAP || (op == TOAD_SEQ_FILTER && match)) {
             int ok = op == TOAD_SEQ_FLAT_MAP ? append_expanded(&out, &value, env)
-                : append_result(&out, op == TOAD_SEQ_MAP ? value : item, env, pack);
+                : (op == TOAD_SEQ_MAP ? append_result_owned(&out, &value, env, pack)
+                                      : append_result(&out, item, env, pack));
             if (!ok) {
                 if (!env->aborted) throw_error(env, mc->obj_node, "Failed to store array result");
                 stop = 1;

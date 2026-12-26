@@ -479,10 +479,13 @@ static int bind_entry(toad_env_t *env, const char *name, toad_value_t value, int
     toad_value_t stored = value;
     if (!inline_scalar(value.type)) {
         if (mode == TOAD_BIND_STORE) stored = toad_value_store_to_env(value, owner);
-        if (mode == TOAD_BIND_CLONE) stored = toad_value_clone_to_env(value, owner);
-        if (!owner->aborted && entry->contract && mode == TOAD_BIND_STORE &&
+        else if (mode == TOAD_BIND_CLONE) stored = toad_value_clone_to_env(value, owner);
+        else if (mode == TOAD_BIND_MOVE) stored.ownership = TOAD_VALUE_OWNED;
+        if (!owner->aborted && entry->contract &&
+            (mode == TOAD_BIND_STORE || mode == TOAD_BIND_MOVE) &&
             !toad_materialize_elements(entry->contract, &stored, owner)) {
-            if (!value.storage || value.ownership != TOAD_VALUE_OWNED || value.storage != stored.storage)
+            if (mode == TOAD_BIND_STORE &&
+                (!value.storage || value.ownership != TOAD_VALUE_OWNED || value.storage != stored.storage))
                 toad_value_destroy(&stored);
         }
     }
@@ -520,6 +523,16 @@ int toad_env_bind_local(toad_env_t *env, const char *name, toad_value_t value,
                                int is_constant, toad_binding_mode_t mode) {
     toad_var_entry_t *entry = env && env->vars && name ? var_local(env->vars, name) : NULL;
     return bind_entry(env, name, value, is_constant, mode, entry);
+}
+
+int toad_env_bind_local_move(toad_env_t *env, const char *name, toad_value_t *value,
+                             int is_constant) {
+    if (!value || !toad_value_is_movable_container(value))
+        return value ? toad_env_bind_local(env, name, *value, is_constant, TOAD_BIND_STORE) : 0;
+    toad_var_entry_t *entry = env && env->vars && name ? var_local(env->vars, name) : NULL;
+    if (!bind_entry(env, name, *value, is_constant, TOAD_BIND_MOVE, entry)) return 0;
+    *value = (toad_value_t){.type = TOAD_VAL_NULL};
+    return 1;
 }
 
 void toad_env_set_local(toad_env_t *env, const char *name, toad_value_t value) {
@@ -784,9 +797,7 @@ int toad_env_assign_scalar(toad_env_t *env, const char *name, toad_value_t value
 
 int toad_env_move_object(toad_env_t *env, const char *name, toad_value_t *value, toad_value_t *out) {
     if (!env || !name || !value || !out || env->aborted ||
-        value->ownership != TOAD_VALUE_OWNED || value->storage != NULL ||
-        (value->type != TOAD_VAL_OBJECT && value->type != TOAD_VAL_MAP) ||
-        !value->data.map.htab)
+        !toad_value_is_movable_container(value))
         return 0;
     toad_env_t *scope = env;
     toad_var_entry_t *entry = toad_env_find_binding(env, name, &scope);
@@ -2304,9 +2315,15 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
         return zero;
     }
 
-    /* The function may be rebound by a nested script while its body runs. */
+    int ro_mode = (!generator && !map_receiver && func->data.script.body &&
+                   func->data.script.body->type == TOAD_NODE_BLOCK)
+        ? func->data.script.body->data.block.is_readonly_body : 0;
+
+    /* The function may be rebound by a nested script while its body runs.
+     * Pure readonly bodies (ro_mode == 1) execute no assignments or calls. */
     toad_env_t *definition = func->closure_env;
-    toad_env_retain(definition);
+    int retained_definition = (definition != NULL && ro_mode != 1);
+    if (retained_definition) toad_env_retain(definition);
     if (definition) parent_env = definition;
     toad_env_t *local_env = &frame->env;
     init_child(local_env, parent_env, frame);
@@ -2391,9 +2408,6 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
         throw_error(local_env,func->data.script.body,"Type error: too many arguments");
         goto finish_call;
     }
-    int ro_mode = (!generator && !map_receiver && func->data.script.body &&
-                   func->data.script.body->type == TOAD_NODE_BLOCK)
-        ? func->data.script.body->data.block.is_readonly_body : 0;
     int can_borrow_params = ro_mode == 1 ||
         (ro_mode == 2 && func->name && strcmp(func->name, "<function>") != 0);
     if (can_borrow_params) {
@@ -2404,12 +2418,13 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
             }
         }
     }
+    toad_type_t param_views[TOAD_FRAME_SLOTS];
     for (size_t i = 0; i < std_args; ++i) {
         toad_node_t *param = params ? params[i] : NULL;
         toad_node_t *binding_param = param;
         if (!binding_param) continue;
         if (!generator && !snapshot && i < argc && binding_param->type == TOAD_NODE_VARIABLE &&
-            !toad_is_guard(returns) && frame->vars.count < TOAD_FRAME_SLOTS) {
+            !toad_is_assertion(returns) && frame->vars.count < TOAD_FRAME_SLOTS) {
             const char *pname = binding_param->data.variable.name;
             if (inline_scalar(args[i].type) && pname &&
                 (!param->annotation ||
@@ -2425,6 +2440,9 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
                         }
                     }
                     if (!dup) {
+                        if (toad_is_predicate(returns) &&
+                            (size_t)returns->result->literal.integer == i)
+                            predicate_matches = toad_type_accepts(returns->children, args[i], local_env);
                         toad_frame_slot_t *slot = &frame->slots[frame->vars.count++];
                         memcpy(slot->name, pname, plen + 1);
                         slot->entry = (toad_var_entry_t){
@@ -2436,8 +2454,11 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
                         continue;
                     }
                 }
-            } else if (can_borrow_params && pname &&
-                       (args[i].type == TOAD_VAL_STRING || toad_value_is_object_like(&args[i]))) {
+            } else if (pname &&
+                       (inline_scalar(args[i].type) ||
+                        (can_borrow_params &&
+                         (args[i].type == TOAD_VAL_STRING ||
+                          toad_value_is_object_like(&args[i]))))) {
                 size_t plen = strlen(pname);
                 if (plen < TOAD_FRAME_NAME_BYTES) {
                     int dup = 0;
@@ -2449,23 +2470,28 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
                         }
                     }
                     if (!dup) {
+                        toad_type_t *pview = (!generator && i < TOAD_FRAME_SLOTS) ? &param_views[i] : NULL;
                         const toad_type_t *contract = toad_bind_contract(
-                            param->annotation, local_env, &local_env->arena, NULL);
+                            param->annotation, local_env, &local_env->arena, pview);
                         if (param->annotation && !contract) {
                             throw_error(local_env, param, "Cannot resolve generic parameter type");
                             goto finish_call;
                         }
-                        if (contract &&
+                        if (contract && !(param->optional_parameter && args[i].type == TOAD_VAL_NULL) &&
                             !toad_check_value(contract, args[i], local_env, param, "Parameter"))
                             goto finish_call;
-                        if (!contract || args[i].type == TOAD_VAL_STRING ||
+                        int is_scalar = inline_scalar(args[i].type);
+                        if (is_scalar || !contract || args[i].type == TOAD_VAL_STRING ||
                             !toad_type_needs_object_materialize(contract, local_env)) {
+                            if (toad_is_predicate(returns) &&
+                                (size_t)returns->result->literal.integer == i)
+                                predicate_matches = toad_type_accepts(returns->children, args[i], local_env);
                             toad_frame_slot_t *slot = &frame->slots[frame->vars.count++];
                             memcpy(slot->name, pname, plen + 1);
                             slot->entry = (toad_var_entry_t){
                                 .name = slot->name,
-                                .value = toad_value_borrow(args[i]),
-                                .is_borrowed = 1,
+                                .value = is_scalar ? args[i] : toad_value_borrow(args[i]),
+                                .is_borrowed = is_scalar ? 0 : 1,
                                 .contract = contract,
                                 .revision = 1
                             };
@@ -2666,6 +2692,14 @@ finish_call:
     } else if (!caller_env->aborted) {
         if (inline_scalar(local_result.type)) {
             result = local_result;
+        } else if (!local_env->arena.total_allocated && !local_env->arena.oversize_head &&
+                   !local_env->arena.recycle_head &&
+                   toad_value_is_movable_container(&local_result)) {
+            result = local_result;
+            local_result = (toad_value_t){.type = TOAD_VAL_NULL};
+            if (returns && !caller_env->aborted &&
+                !toad_materialize_elements(async_body ? returns->children : returns, &result, caller_env))
+                toad_value_destroy(&result);
         } else {
             result = toad_value_clone_to_env(local_result, caller_env);
             if (returns && !caller_env->aborted &&
@@ -2676,7 +2710,7 @@ finish_call:
     }
     if (!inline_scalar(local_result.type)) toad_value_destroy(&local_result);
     release_frame_env(caller_env, frame);
-    if (definition) toad_env_release(definition);
+    if (retained_definition) toad_env_release(definition);
     if (frame_entered &&
         caller_env->safe_point(caller_env->safe_point_user_data,
                                TOAD_SAFE_POINT_FUNCTION_LEAVE, frame_bytes) != 0)
@@ -2836,9 +2870,11 @@ int eval_save_spread(toad_value_t *source, const toad_node_t *node, toad_env_t *
 }
 
 /* A non-spreading call with up to two arguments borrows storage from its
- * caller. Spread can change the count, so only heap storage is ever grown. */
-toad_value_t *eval_call_args(toad_node_t **nodes, size_t count, toad_env_t *env,
-                             size_t *out_count, toad_value_t *buffer) {
+ * caller. Spread can change the count, so only heap storage is ever grown.
+ * When borrow_fn_idx >= 0, a non-escaping arrow/function literal at that
+ * argument position borrows the caller scope instead of cloning a closure. */
+toad_value_t *eval_call_args_borrow(toad_node_t **nodes, size_t count, toad_env_t *env,
+                                    size_t *out_count, toad_value_t *buffer, int borrow_fn_idx) {
     size_t actual = 0;
     size_t cap = count ? count : 1;
     toad_value_t *vals = NULL;
@@ -2858,6 +2894,26 @@ toad_value_t *eval_call_args(toad_node_t **nodes, size_t count, toad_env_t *env,
         } else {
             if (actual == cap && (actual == SIZE_MAX || !toad_grow_value_array(&vals, &cap, actual + 1)))
                 goto failed;
+            if (borrow_fn_idx >= 0 && actual == (size_t)borrow_fn_idx &&
+                nodes[i]->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+                nodes[i]->data.func_def.body &&
+                !(nodes[i]->data.func_def.body->type == TOAD_NODE_BLOCK &&
+                  (nodes[i]->data.func_def.body->data.block.is_generator ||
+                   nodes[i]->data.func_def.body->data.block.is_async_body ||
+                   nodes[i]->data.func_def.body->data.block.bind_receiver))) {
+                if (env && !eval_node_tick(env)) goto failed;
+                if (env && nodes[i]->line > 0) {
+                    env->last_line = nodes[i]->line;
+                    env->last_column = nodes[i]->column;
+                }
+                toad_value_t arg = {.type = TOAD_VAL_FUNCTION, .ownership = TOAD_VALUE_BORROWED};
+                arg.data.function.arg_params = nodes[i]->data.func_def.arg_params;
+                arg.data.function.body = nodes[i]->data.func_def.body;
+                arg.data.function.closure_env = NULL;
+                toad_func_set_meta(&arg, nodes[i]->data.func_def.arg_count, TOAD_ACCESS_PUBLIC, 0);
+                vals[actual++] = arg;
+                continue;
+            }
             toad_value_t arg = toad_env_eval_node(nodes[i], env);
             if ((arg.type == TOAD_VAL_FUNCTION || arg.type == TOAD_VAL_COROUTINE) &&
                 arg.ownership == TOAD_VALUE_BORROWED)
@@ -2878,6 +2934,11 @@ failed:
         snprintf(env->error_msg, sizeof(env->error_msg), "failed to allocate call arguments");
     }
     return NULL;
+}
+
+toad_value_t *eval_call_args(toad_node_t **nodes, size_t count, toad_env_t *env,
+                             size_t *out_count, toad_value_t *buffer) {
+    return eval_call_args_borrow(nodes, count, env, out_count, buffer, -1);
 }
 
 toad_value_t *eval_expand_args(toad_node_t **nodes, size_t count, toad_env_t *env, size_t *out_count) {

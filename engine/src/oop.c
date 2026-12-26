@@ -274,11 +274,12 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass, const char *cla
 
     size_t actual_count = 0;
     const toad_type_t *signature = site->annotation;
-    toad_value_t *args = eval_expand_args(arg_nodes, arg_count, env, &actual_count);
-    if (env->flow != toad_FLOW_NORMAL || env->aborted ||
+    toad_value_t buffer[TOAD_INLINE_ARGS];
+    toad_value_t *args = eval_call_args(arg_nodes, arg_count, env, &actual_count, buffer);
+    if (!args || env->flow != toad_FLOW_NORMAL || env->aborted ||
         (signature && !eval_checked_arguments(site, env, args, actual_count))) {
         toad_values_destroy(args, actual_count);
-        free(args);
+        if (args != buffer) free(args);
         return zero;
     }
 
@@ -286,7 +287,7 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass, const char *cla
     toad_instance_t *instance = new_script_instance(env, klass, actuals);
     if (!instance) {
         toad_values_destroy(args, actual_count);
-        free(args);
+        if (args != buffer) free(args);
         return zero;
     }
 
@@ -297,13 +298,13 @@ toad_value_t eval_class_value_instantiation(toad_class_t *klass, const char *cla
 
         if (env->flow != toad_FLOW_NORMAL || env->aborted) {
             toad_values_destroy(args, actual_count);
-            free(args);
+            if (args != buffer) free(args);
             return zero;
         }
     }
 
     toad_values_destroy(args, actual_count);
-    free(args);
+    if (args != buffer) free(args);
     return checked_instance(instance, env);
 }
 

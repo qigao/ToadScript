@@ -3750,5 +3750,178 @@ suite("toad_grammar") {
             toad_vm_set_enabled(1);
             check_true(fabs(vm_res - ref) < 1e-9);
         }
+
+        it("preserves closure, this-binding, and escaping-callback semantics with borrowed sequence callbacks") {
+            const char *src =
+                "let fns = [1, 2, 3].map(x => () => x * 10);\n"
+                "let c1 = fns[0]() + fns[1]() + fns[2]();\n"
+                "let mut_arr = [10, 20, 30];\n"
+                "let c2 = mut_arr.map(x => { mut_arr = []; return x + 1; }).reduce((a, b) => a + b, 0);\n"
+                "class Biased {\n"
+                "  private bias: number;\n"
+                "  constructor(b: number) { this.bias = b; }\n"
+                "  apply(xs: number[]): number {\n"
+                "    return xs.map(x => x + this.bias).reduce((a, b) => a + b, 0);\n"
+                "  }\n"
+                "  unbound_fn(xs: number[]): number {\n"
+                "    let bad = 0;\n"
+                "    xs.forEach(function(x: number) { try { let _ = this.bias; bad += 1; } catch (e) {} });\n"
+                "    return bad;\n"
+                "  }\n"
+                "}\n"
+                "let inst = new Biased(5);\n"
+                "let c3 = inst.apply([1, 2, 3]);\n"
+                "let c4 = inst.unbound_fn([1, 2]);\n"
+                "class Saver {\n"
+                "  saved: ((n: number) => number) | null = null;\n"
+                "  map(cb: (n: number) => number): number { this.saved = cb; return 0; }\n"
+                "}\n"
+                "let saver = new Saver();\n"
+                "function register(s: Saver, k: number): void { s.map(v => v + k); }\n"
+                "register(saver, 7);\n"
+                "let c5 = saver.saved ? saver.saved(10) : -1;\n"
+                "let mapped = Array.from([2, 4, 6], (v, i) => ({ v: v, i: i }));\n"
+                "let c6 = mapped[0].v + mapped[2].v + mapped[2].i;\n"
+                "c1 * 10000 + c2 * 100 + c3 + c4 * 1000000 + c5 + c6;\n";
+
+            toad_env_t env;
+            toad_env_init(&env);
+            char err[256] = {0};
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t r = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(env.aborted, 0);
+            /* c1=60, c2=63, c3=21, c4=0, c5=17, c6=2+6+2=10 => 600000 + 6300 + 21 + 0 + 17 + 10 = 606348 */
+            check_true(fabs(value_to_double(r) - 606348.0) < 1e-9);
+            toad_value_destroy(&r);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+
+        it("preserves value independence, string pool ownership, and int64 materialization across container moves") {
+            const char *src =
+                "function make_rows(): { tag: string; rank: number }[] {\n"
+                "  return Array.from([3, 1, 2], v => ({ tag: 'r' + v, rank: v }));\n"
+                "}\n"
+                "let rows = make_rows();\n"
+                "let copy = rows;\n"
+                "copy[0].rank = 999;\n"
+                "let sorted = rows.toSorted((a, b) => a.rank - b.rank);\n"
+                "let tags = sorted[0].tag + sorted[1].tag + sorted[2].tag;\n"
+                "let nums: int64[] = [1, 2, 3];\n"
+                "let ok_tags = tags == 'r1r2r3' ? 1 : 0;\n"
+                "let ok_indep = rows[0].rank == 3 ? 1 : 0;\n"
+                "ok_tags * 10 + ok_indep;\n";
+
+            toad_env_t env;
+            toad_env_init(&env);
+            char err[256] = {0};
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t r = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(env.aborted, 0);
+            check_true(fabs(value_to_double(r) - 11.0) < 1e-9);
+            toad_value_t nums_val = toad_env_get(&env, "nums");
+            check_equal(nums_val.type, TOAD_VAL_LIST);
+            check_equal(nums_val.data.list.count, 3u);
+            check_equal(nums_val.data.list.items[0].type, TOAD_VAL_INTEGER);
+            check_equal(nums_val.data.list.items[2].data.integer, (int64_t)3);
+            toad_value_destroy(&r);
+            toad_free(root);
+            toad_env_free(&env);
+
+            /* Const redeclaration with a movable container must fail cleanly without leaks. */
+            const char *redecl =
+                "const a = Array.from([1, 2], v => ({ x: v }));\n"
+                "const a = Array.from([3, 4], v => ({ x: v }));\n";
+            toad_env_init(&env);
+            root = toad_parse(redecl, 0);
+            check_not_null(root);
+            toad_value_t r2 = toad_eval(root, &env);
+            check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+            toad_value_destroy(&r2);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+
+        it("invalidates call-cache on shadowing, enforces lying generic predicates, and handles >2 constructor args") {
+            const char *src =
+                "function calc(x: number): number { return x + 1; }\n"
+                "let total = 0;\n"
+                "for (let i = 0; i < 4; i++) { total += calc(i); }\n"
+                "{ let calc = (x: number): number => x * 10; total += calc(3); }\n"
+                "let total2 = 0;\n"
+                "for (let i = 0; i < 2; i++) { total2 += calc(i); }\n"
+                "class Tuple3<T> {\n"
+                "  constructor(public a: T, public b: T, public c: T) {}\n"
+                "  first(): T { return this.a; }\n"
+                "}\n"
+                "let t = new Tuple3<number>(7, 8, 9);\n"
+                "total + total2 + t.first() + t.b + t.c;\n";
+
+            toad_env_t env;
+            toad_env_init(&env);
+            char err[256] = {0};
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t r = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(env.aborted, 0);
+            /* total = (1+2+3+4)+30 = 40; total2 = (1+2) = 3; t = 7+8+9 = 24 => 67 */
+            check_true(fabs(value_to_double(r) - 67.0) < 1e-9);
+            toad_value_destroy(&r);
+            toad_free(root);
+            toad_env_free(&env);
+
+            /* Root variable shadowing a previously cached script function across runs invalidates call_cache. */
+            const char *shadow_part1 =
+                "function f(x: number): number { return x + 1; }\n"
+                "let s = 0;\n"
+                "for (let i = 0; i < 3; i++) { s += f(i); }\n"
+                "s;\n";
+            const char *shadow_part2 =
+                "let f = (x: number): number => x + 100;\n"
+                "for (let i = 0; i < 2; i++) { s += f(i); }\n"
+                "s;\n";
+            toad_env_init(&env);
+            root = toad_parse(shadow_part1, 0);
+            check_not_null(root);
+            toad_value_t r_shadow1 = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(env.aborted, 0);
+            check_true(fabs(value_to_double(r_shadow1) - 6.0) < 1e-9);
+            toad_value_destroy(&r_shadow1);
+            toad_free(root);
+            root = toad_parse(shadow_part2, 0);
+            check_not_null(root);
+            toad_value_t r_shadow2 = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(env.aborted, 0);
+            /* 6 + (100+101) = 207 */
+            check_true(fabs(value_to_double(r_shadow2) - 207.0) < 1e-9);
+            toad_value_destroy(&r_shadow2);
+            toad_free(root);
+            toad_env_free(&env);
+
+            /* Lying generic predicate must still throw via fast predicate path. */
+            const char *bad_pred =
+                "function bad<T>(v: T | null): v is T { return v == null; }\n"
+                "let rows: ({ value: number } | null)[] = [{ value: 1 }, null];\n"
+                "rows.filter(bad);\n";
+            toad_env_init(&env);
+            root = toad_parse(bad_pred, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t r2 = toad_eval(root, &env);
+            check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+            toad_value_destroy(&r2);
+            toad_free(root);
+            toad_env_free(&env);
+        }
     }
 }

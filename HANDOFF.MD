@@ -78,6 +78,27 @@
       - `bench_script_ast`（`exec (compiled)` p50）：
         - `Promise Construction (64 awaits)`：`447.8 -> 103.5 us`（**4.33×**，`exec_ast` `450.9 -> 100.0 us` **4.51×**）
         - `Deferred Promise (64 settlements)`：`377.5 -> 187.4 us`（**2.01×**，`exec_ast` `382.0 -> 184.0 us` **2.08×**）
+  - **S5d（容器零拷贝移动、非逃逸序列回调借用与调用/查找/类型检查热路径优化）**：
+    - `engine/src/{value.c, sequence.c, runtime.c, eval.c, internal.h, var_inline.h}`：
+      - 新增 `toad_value_is_movable_container`、`toad_list_reserve`、`toad_list_push_owned` 与 `TOAD_BIND_MOVE` / `toad_env_bind_local_move`，并跳过纯内联标量/可移动容器列表的懒 `value_pool` 堆分配；在 `Array.from`（`toad_collect_iterable`）、`sequence_sorted`（排序完成后直接移出自有 `state.source` 列表）、`eval_sequence_method`（`.map`）、`eval_store_assignment`（`let`/`const`/`var` 及覆写赋值）与 `eval_call_frame` 空 arena 返回中直接转移堆自有容器所有权；同时在 `mc_ctx_t` 传递 `receiver_owned` 标志，链式临时序列（如 `rows.filter(present).map(amount)`）免除二次快照深拷贝；
+      - 新增 `eval_call_args_borrow`，对内建同步序列方法（`map`/`filter`/`forEach`/`reduce`/`reduceRight`/`every`/`some`/`find`/`findIndex`/`flatMap`/`findLast`/`findLastIndex`/`sort`/`toSorted`）与未遮蔽的 `Array.from` 内联非逃逸箭头回调（排除 `generator`/`async`/`bind_receiver` 与泛型外层作用域）直接构造借用 `TOAD_VAL_FUNCTION`（`closure_env = NULL`），保留 `eval_node_tick` 与位置跟踪；
+    - `engine/src/{registry.c, eval.c, var_inline.h, oop.c, runtime.c, typecheck/tc_runtime.c}`：
+      - `toad_call_cache_slot_t` 记录 `var_absent`（与根 `map_epoch`/`structure_epoch` 联动），`eval_application_node` 经 `toad_call_cache_lookup_func` 跳过无重绑定参数脚本函数调用前的失败 `hash_map_get` 探测；`toad_fast_find_entry` 支持单层词法块（如 `for (let i = 0; ...)`）穿透至根 `map_cache`；
+      - `eval_call_frame` 对纯只读体（`ro_mode == 1`）免除 `definition` 自旋锁 `retain`/`release`，为参数投影类型使用栈上 `param_views[TOAD_FRAME_SLOTS]`，并放开类型谓词（`toad_is_predicate`）与非基础契约标量的栈槽/借用快路径；`eval_class_value_instantiation` 改用栈上 `buffer[TOAD_INLINE_ARGS]` 替代每次 `new` 的 `eval_expand_args` 堆分配；`tc_value_matches`/`toad_check_value` 提前内联 `tc_fast_primitive_match` 并直解 `TOAD_TYPE_PARAMETER`。
+    - `engine/test/test_engine.c`：新增 3 组回归测试（借用序列回调的逃逸内层闭包/类 `this`/常规 `function` `bind_receiver`/自定义 `.map` 存回调、容器移动的值语义独立性/字符串池所有权/`int64[]` 物化/`const` 重声明清理、`call_cache` 跨运行遮蔽失效/撒谎泛型谓词抛错/`>2` 参数泛型构造）。
+    - 验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）：
+      - `slate test --preset tests && slate build --preset release`：**63/63 通过**，release 构建 0 警告；
+      - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+      - `bench_script_ast`（全量 49 项零回退，`exec (compiled)` p50 S5c -> S5d）：
+        - `Stable Callback Sort (64 records)`：`193.0 -> 150.1 us`（**1.29×**）
+        - `Typed Record Pipeline`：`28.20 -> 22.17 us`（**1.27×**）
+        - `Typed Array Callbacks (1k inputs)`：`31.50 -> 25.00 us`（**1.26×**）；`Declared Host Vector (1k inputs)`：`31.80 -> 25.30 us`（**1.26×**）
+        - `Generic Callback Pipeline (128 inputs)`：`319.3 -> 257.0 us`（**1.24×**）
+        - `Typed Session Reuse (10k)`：`19.32 -> 15.70 us`（**1.23×**）
+        - `Explicit Array Results (1k inputs)`：`32.30 -> 27.10 us`（**1.19×**）
+        - `Generic Key Projection (1k reads)`：`670.0 -> 573.1 us`（**1.17×**）
+        - `Generic Factory (100 instances)`：`357.2 -> 308.4 us`（**1.16×**）
+        - `Recursive Records (128 walks)`：`454.7 -> 408.4 us`（**1.11×**）
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径

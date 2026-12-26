@@ -316,26 +316,17 @@ int toad_list_set(toad_value_t *list, size_t index, toad_value_t value) {
     return 0;
 }
 
-int toad_list_push(toad_value_t *list, toad_value_t item) {
-    mem_pool_t *pool;
-    toad_value_t stored;
+static int toad_list_append_stored(toad_value_t *list, toad_value_t stored) {
     vec_t vec = {0};
     size_t new_capacity;
-
-    if (!list || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET))
-        return -1;
-    pool = toad_list_pool(list);
-    if (!pool || toad_value_copy_to_pool(item, pool, &stored) != 0) return -1;
 
     if (list->data.list.count < list->data.list.capacity) {
         list->data.list.items[list->data.list.count++] = stored;
         return 0;
     }
     if (list->data.list.capacity > UINT32_C(0x3fffffff) ||
-        (size_t)list->data.list.capacity > SIZE_MAX / 2U) {
-        toad_value_destroy(&stored);
+        (size_t)list->data.list.capacity > SIZE_MAX / 2U)
         return -1;
-    }
     new_capacity = list->data.list.capacity ? (size_t)list->data.list.capacity * 2U : 4U;
 
     if (list->data.list.heap_owned) {
@@ -349,13 +340,10 @@ int toad_list_push(toad_value_t *list, toad_value_t item) {
         vec.initialized = true;
     } else {
         if (vec_init_bytes(&vec, sizeof(toad_value_t), _Alignof(toad_value_t),
-                           SIZE_MAX / sizeof(toad_value_t)) != STL_OK) {
-            toad_value_destroy(&stored);
+                           SIZE_MAX / sizeof(toad_value_t)) != STL_OK)
             return -1;
-        }
         if (vec_reserve(&vec, new_capacity) != STL_OK) {
             vec_destroy(&vec);
-            toad_value_destroy(&stored);
             return -1;
         }
         if (list->data.list.items && list->data.list.count > 0) {
@@ -368,7 +356,6 @@ int toad_list_push(toad_value_t *list, toad_value_t item) {
     if (vec_reserve(&vec, new_capacity) != STL_OK ||
         vec_push(&vec, &stored) != STL_OK) {
         if (!list->data.list.heap_owned) vec_destroy(&vec);
-        toad_value_destroy(&stored);
         return -1;
     }
     list->data.list.items = (toad_value_t *)vec.data;
@@ -377,6 +364,89 @@ int toad_list_push(toad_value_t *list, toad_value_t item) {
     list->data.list.heap_owned = 1u;
     list->ownership = TOAD_VALUE_OWNED;
     return 0;
+}
+
+int toad_list_reserve(toad_value_t *list, size_t capacity) {
+    vec_t vec = {0};
+
+    if (!list || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET))
+        return -1;
+    if (capacity <= list->data.list.capacity) return 0;
+    if (capacity > UINT32_C(0x3fffffff) || capacity > SIZE_MAX / sizeof(toad_value_t))
+        return -1;
+
+    if (list->data.list.heap_owned) {
+        vec.data = list->data.list.items;
+        vec.size = list->data.list.count;
+        vec.capacity = list->data.list.capacity;
+        vec.elem_size = sizeof(toad_value_t);
+        vec.elem_stride = sizeof(toad_value_t);
+        vec.elem_align = _Alignof(toad_value_t);
+        vec.element_limit = SIZE_MAX / sizeof(toad_value_t);
+        vec.initialized = true;
+    } else {
+        if (vec_init_bytes(&vec, sizeof(toad_value_t), _Alignof(toad_value_t),
+                           SIZE_MAX / sizeof(toad_value_t)) != STL_OK)
+            return -1;
+        if (vec_reserve(&vec, capacity) != STL_OK) {
+            vec_destroy(&vec);
+            return -1;
+        }
+        if (list->data.list.items && list->data.list.count > 0) {
+            memcpy(vec.data, list->data.list.items,
+                   list->data.list.count * sizeof(toad_value_t));
+            vec.size = list->data.list.count;
+        }
+    }
+
+    if (vec_reserve(&vec, capacity) != STL_OK) {
+        if (!list->data.list.heap_owned) vec_destroy(&vec);
+        return -1;
+    }
+    list->data.list.items = (toad_value_t *)vec.data;
+    list->data.list.count = (uint32_t)vec.size;
+    list->data.list.capacity = (uint32_t)vec.capacity;
+    list->data.list.heap_owned = 1u;
+    list->ownership = TOAD_VALUE_OWNED;
+    return 0;
+}
+
+static inline int toad_list_is_inline_scalar(toad_value_type_t type) {
+    return type == TOAD_VAL_NUMBER || type == TOAD_VAL_INTEGER ||
+           type == TOAD_VAL_BOOL || type == TOAD_VAL_NULL;
+}
+
+int toad_list_push(toad_value_t *list, toad_value_t item) {
+    toad_value_t stored;
+
+    if (!list || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET))
+        return -1;
+    if (toad_list_is_inline_scalar(item.type)) {
+        stored = item;
+        stored.storage = NULL;
+        stored.ownership = TOAD_VALUE_BORROWED;
+    } else {
+        mem_pool_t *pool = toad_list_pool(list);
+        if (!pool || toad_value_copy_to_pool(item, pool, &stored) != 0) return -1;
+    }
+    if (toad_list_append_stored(list, stored) != 0) {
+        toad_value_destroy(&stored);
+        return -1;
+    }
+    return 0;
+}
+
+int toad_list_push_owned(toad_value_t *list, toad_value_t *item) {
+    if (!list || !item || (list->type != TOAD_VAL_LIST && list->type != TOAD_VAL_SET))
+        return -1;
+    if (toad_value_is_movable_container(item)) {
+        toad_value_t moved = *item;
+        moved.ownership = TOAD_VALUE_OWNED;
+        if (toad_list_append_stored(list, moved) != 0) return -1;
+        *item = (toad_value_t){.type = TOAD_VAL_NULL};
+        return 0;
+    }
+    return toad_list_push(list, *item);
 }
 
 void toad_value_destroy(toad_value_t *value) {

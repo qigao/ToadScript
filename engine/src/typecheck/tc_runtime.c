@@ -185,7 +185,9 @@ int toad_type_accepts(const toad_type_t *type, toad_value_t value, toad_env_t *e
 
 static int tc_value_matches(const toad_type_t *type, toad_value_t value, toad_env_t *env,
                             unsigned depth, tc_value_budget_t *budget) {
-  if (!type || named(type, "any") || named(type, "unknown")) return 1;
+  int fast = tc_fast_primitive_match(type, value);
+  if (fast >= 0) return fast;
+  if (named(type, "any") || named(type, "unknown")) return 1;
   if (depth > TC_MAX_DEPTH ||
       (toad_type_reference(type) && ++budget->references > TC_MAX_TYPES)) {
     budget->exceeded = 1;
@@ -367,14 +369,17 @@ static void report_mismatch(const toad_type_t *type, toad_value_t value, toad_en
 
 int toad_check_value(const toad_type_t *type, toad_value_t value, toad_env_t *env,
                      const toad_node_t *site, const char *where) {
-  int fast = tc_fast_primitive_match(type, value);
+  const toad_type_t *resolved = type;
+  if (resolved && resolved->kind == TOAD_TYPE_PARAMETER)
+    resolved = parameter_type(resolved, env);
+  int fast = tc_fast_primitive_match(resolved, value);
   if (fast == 1) return 1;
   if (fast == 0) {
     report_mismatch(type, value, env, site, where);
     return 0;
   }
   tc_value_budget_t budget = {0};
-  if (tc_value_matches(type, value, env, 1, &budget)) return 1;
+  if (tc_value_matches(resolved, value, env, 1, &budget)) return 1;
   if (budget.exceeded)
     throw_error(env, site, "Type check limit exceeded for %s", where ? where : "value");
   else report_mismatch(type, value, env, site, where);
