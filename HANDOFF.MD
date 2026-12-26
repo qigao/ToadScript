@@ -69,6 +69,15 @@
       - `bench_script_ast`（`exec (compiled)` p50）：
         - `Generator Iteration (1k yields)`：`115.7 -> 25.0 us`（**4.63× vs S5a / 9.11× vs S2**，`exec_ast` `24.1 us`，~25 ns/yield）
         - `Generator Expressions (1k resumes)`：`509.0 -> 401.4 us`（**1.27× vs S5a / 6.11× vs M4**，`exec_ast` `394.9 us`）
+  - **S5c（`new Promise` 非逃逸内联 executor 零拷贝快速路径）**：
+    - `engine/src/oop.c`：`construct_promise` 对单参数 `TOAD_NODE_FUNCTION_EXPRESSION` 直接构造借用 `TOAD_VAL_FUNCTION`（`closure_env = NULL`，同步以调用方 `env` 为父作用域运行，并保留 `eval_node_tick` 与位置跟踪），跳过每轮 `toad_capture_function`、4 KiB 捕获池、`toad_cell_t` 堆提升、全局闭包链自旋锁与 `toad_node_copy`；同时合并 `eval_class_instantiation` 对 `Promise` 的两次查找为单次 `toad_env_lookup`。
+    - `script/test/test_script_task.c`：新增非逃逸 executor 回归（覆盖循环内逃逸嵌套闭包每轮独立 `let i` 捕获、延迟结算、`async` executor、同步 `throw`、实例方法 `this` 捕获及 `function*` 拒绝）。
+    - 验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）：
+      - `slate test --preset tests && slate build --preset release`：**63/63 通过**，release 构建 0 警告；
+      - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+      - `bench_script_ast`（`exec (compiled)` p50）：
+        - `Promise Construction (64 awaits)`：`447.8 -> 103.5 us`（**4.33×**，`exec_ast` `450.9 -> 100.0 us` **4.51×**）
+        - `Deferred Promise (64 settlements)`：`377.5 -> 187.4 us`（**2.01×**，`exec_ast` `382.0 -> 184.0 us` **2.08×**）
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径

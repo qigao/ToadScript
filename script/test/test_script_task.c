@@ -420,4 +420,39 @@ suite("Toad Executor tasks") {
     check_equal(toad_script_task_active_count(ctx), (size_t)0);
     toad_script_free(ctx);
   }
+
+  it("preserves closure, async, throw, and generator-reject semantics for non-escaping Promise executors") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "let fns = [];"
+            "let sum = 0;"
+            "for (let i = 0; i < 4; i++) {"
+            "  sum += await new Promise<number>(resolve => { fns.push(() => i); resolve(i); });"
+            "}"
+            "let captured = fns[0]() * 1000 + fns[1]() * 100 + fns[2]() * 10 + fns[3]();"
+            "let finish: any;"
+            "let deferred = new Promise<number>(r => { finish = r; });"
+            "finish(42);"
+            "let def_val = await deferred;"
+            "let async_val = await new Promise<number>(async r => { await task.yield(); r(99); });"
+            "let caught_sync = 0;"
+            "try { await new Promise(() => { throw 7; }); } catch (e) { caught_sync = e; }"
+            "class Holder { value = 12; make(): Promise<number> { return new Promise<number>(r => r(this.value)); } }"
+            "let this_val = await new Holder().make();"),
+        0);
+    check_equal(toad_script_get_num(ctx, "sum"), 6.0);
+    check_equal(toad_script_get_num(ctx, "captured"), 123.0);
+    check_equal(toad_script_get_num(ctx, "def_val"), 42.0);
+    check_equal(toad_script_get_num(ctx, "async_val"), 99.0);
+    check_equal(toad_script_get_num(ctx, "caught_sync"), 7.0);
+    check_equal(toad_script_get_num(ctx, "this_val"), 12.0);
+    check_equal(toad_script_run(ctx, "new Promise(function*(r) { yield 1; });"), -1);
+    wait_for_tasks(ctx);
+    check_equal(toad_script_task_active_count(ctx), (size_t)0);
+    toad_script_free(ctx);
+  }
 }

@@ -338,6 +338,26 @@ static toad_value_t construct_promise(const toad_node_t *site, toad_env_t *env) 
         return throw_error(env, site, "Promise: task scheduler is unavailable");
     if (site->type_args && site->type_args->next)
         return throw_error(env, site, "Promise accepts one type argument");
+    if (site->data.new_expr.arg_count == 1 && site->data.new_expr.args[0] &&
+        site->data.new_expr.args[0]->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+        site->data.new_expr.args[0]->data.func_def.body) {
+        /* Promise executors run synchronously and never escape construct_promise.
+         * Borrow the inline AST node directly against the caller env to skip
+         * capture scope allocation, cell promotion, and AST deep copy. */
+        const toad_node_t *fn = site->data.new_expr.args[0];
+        if (fn->line > 0) {
+            env->last_line = fn->line;
+            env->last_column = fn->column;
+        }
+        if (!eval_node_tick(env)) return toad_val_num(0);
+        toad_value_t exec_val = {.type = TOAD_VAL_FUNCTION, .ownership = TOAD_VALUE_BORROWED};
+        exec_val.data.function.arg_params = fn->data.func_def.arg_params;
+        exec_val.data.function.body = fn->data.func_def.body;
+        exec_val.data.function.closure_env = NULL;
+        exec_val.data.function.owner_class = NULL;
+        toad_func_set_meta(&exec_val, fn->data.func_def.arg_count, TOAD_ACCESS_PUBLIC, 0);
+        return toad_call_promise(env, site, TOAD_ASYNC_PROMISE_NAME, 1, &exec_val);
+    }
     size_t argc = 0;
     toad_value_t buffer[TOAD_INLINE_ARGS];
     toad_value_t *args = eval_call_args(site->data.new_expr.args, site->data.new_expr.arg_count,
@@ -357,12 +377,13 @@ toad_value_t eval_class_instantiation(const toad_node_t *site, toad_env_t *env) 
     if (!class_name || !env) return zero;
 
     toad_class_t *klass = NULL;
-    toad_value_t class_value = toad_env_get(env, class_name);
-    if (class_value.type == TOAD_VAL_CLASS) {
+    toad_value_t class_value = zero;
+    int found = toad_env_lookup(env, class_name, &class_value);
+    if (found > 0 && class_value.type == TOAD_VAL_CLASS) {
         klass = class_value.data.class_val.klass;
     }
     if (!klass) {
-        if (!strcmp(class_name, "Promise") && !toad_env_has(env, class_name))
+        if (found == 0 && !strcmp(class_name, "Promise"))
             return construct_promise(site, env);
         return throw_error(env, NULL, "Undefined class '%s'", class_name);
     }
