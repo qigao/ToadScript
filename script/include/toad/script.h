@@ -31,9 +31,9 @@ typedef struct {
 } toad_script_value_map_iterator_t;
 
 #define TOAD_SCRIPT_VERSION_MAJOR 0
-#define TOAD_SCRIPT_VERSION_MINOR 1
-#define TOAD_SCRIPT_VERSION_PATCH 7
-#define TOAD_SCRIPT_VERSION_STRING "0.1.7"
+#define TOAD_SCRIPT_VERSION_MINOR 2
+#define TOAD_SCRIPT_VERSION_PATCH 0
+#define TOAD_SCRIPT_VERSION_STRING "0.2.0"
 #define TOAD_SCRIPT_NATIVE_ABI_VERSION 4
 
 typedef enum {
