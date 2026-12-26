@@ -782,6 +782,31 @@ int toad_env_assign_scalar(toad_env_t *env, const char *name, toad_value_t value
     return toad_env_assign(env, name, value);
 }
 
+int toad_env_move_object(toad_env_t *env, const char *name, toad_value_t *value, toad_value_t *out) {
+    if (!env || !name || !value || !out || env->aborted ||
+        value->ownership != TOAD_VALUE_OWNED || value->storage != NULL ||
+        (value->type != TOAD_VAL_OBJECT && value->type != TOAD_VAL_MAP) ||
+        !value->data.map.htab)
+        return 0;
+    toad_env_t *scope = env;
+    toad_var_entry_t *entry = toad_env_find_binding(env, name, &scope);
+    if (!entry) return 0;
+    toad_var_entry_t *slot = binding_slot(entry);
+    if (slot->uninitialized || slot->is_constant || slot->contract ||
+        slot->revision == UINT64_MAX)
+        return 0;
+    toad_env_t *owner = entry->cell ? entry->cell->owner : scope;
+    if (!slot->is_borrowed && !inline_scalar(slot->value.type))
+        toad_env_release_stored_value(owner, &slot->value);
+    slot->value = *value;
+    slot->value.ownership = TOAD_VALUE_OWNED;
+    slot->is_borrowed = 0;
+    ++slot->revision;
+    *value = (toad_value_t){.type = TOAD_VAL_NULL};
+    *out = toad_value_borrow(slot->value);
+    return 1;
+}
+
 int toad_env_update_scalar(toad_env_t *env, const char *name, int op, toad_value_t rhs,
                            int postfix, toad_value_t *out) {
     if (!env || !name || !out || env->aborted) return 0;

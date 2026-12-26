@@ -89,6 +89,14 @@ int eval_generator_is_async(const toad_coroutine_t *g) {
     return g && ((const generator_t *)g)->is_async;
 }
 
+struct toad_vm_coro_state_s *toad_generator_vm_coro(const toad_coroutine_t *g) {
+    return g ? ((const generator_t *)g)->vm_coro : NULL;
+}
+
+const toad_type_t *toad_generator_contract(const toad_coroutine_t *g) {
+    return g ? ((const generator_t *)g)->contract : NULL;
+}
+
 /* Await only script handles. A return must settle before leaving its try
  * block so rejection can enter the associated catch or finally clause. */
 int eval_await_handle(toad_value_t *value, toad_env_t *env) {
@@ -722,6 +730,10 @@ static void finish_generator(toad_coroutine_t *g) {
     toad_generator_discard(g);
     toad_env_free(env);
     free(env);
+}
+
+void toad_generator_finish(toad_coroutine_t *g) {
+    if (g && g->state != TOAD_CORO_DONE) finish_generator(g);
 }
 
 toad_value_t toad_generator_create(toad_env_t *frame, toad_node_t *body, toad_env_t *definition,

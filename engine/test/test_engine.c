@@ -3685,5 +3685,70 @@ suite("toad_grammar") {
             check_true(fabs(async_ref - 13.0) < 1e-9);
             check_true(fabs(async_vm - async_ref) < 1e-9);
         }
+
+        it("matches AST interpreter for Micro-VM for...of over generators and vectors with break, return, finally, and shadowing") {
+            const char *src =
+                "let closed = 0;\n"
+                "let outer_sum = 1000;\n"
+                "function* range(n: number): Generator<number> {\n"
+                "  for (let i = 0; i < n; i++) { yield i; }\n"
+                "}\n"
+                "function* guarded(): Generator<number> {\n"
+                "  try { yield 10; yield 20; yield 30; closed += 1000; } finally { closed += 1; }\n"
+                "}\n"
+                "function shadow_test(): number {\n"
+                "  let outer_sum = 0;\n"
+                "  for (let x of range(10)) outer_sum += x;\n"
+                "  return outer_sum;\n"
+                "}\n"
+                "function early_return(): number {\n"
+                "  for (const x of guarded()) { if (x == 20) return x + 5; }\n"
+                "  return 0;\n"
+                "}\n"
+                "let s1 = 0;\n"
+                "for (let x of range(50)) { if (x % 2 == 0) continue; s1 += x; }\n"
+                "let s2 = 0;\n"
+                "for (const x of guarded()) { s2 += x; if (x == 10) break; }\n"
+                "let v = [1, 2, 3, 4, 5];\n"
+                "let s3 = 0;\n"
+                "for (let x of v) { s3 += x * 2; }\n"
+                "let s4 = shadow_test();\n"
+                "let s5 = early_return();\n"
+                "let done_gen = range(1);\n"
+                "done_gen.next(); done_gen.next();\n"
+                "let s6 = 7;\n"
+                "for (let x of done_gen) s6 += x;\n"
+                "s1 * 1000000 + s2 * 10000 + s3 * 100 + s4 + s5 + s6 + closed * 10 + outer_sum;\n";
+
+            double ref = 0.0, vm_res = 0.0;
+            for (int mode = 0; mode < 2; ++mode) {
+                toad_vm_set_enabled(mode);
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                if (mode == 1) {
+                    int compiled_for_of = 0;
+                    for (size_t i = 0; i < root->data.block.count; ++i) {
+                        toad_node_t *st = root->data.block.statements[i];
+                        if (st && st->type == TOAD_NODE_FOR_IN && st->data.for_in.bytecode != NULL)
+                            compiled_for_of++;
+                    }
+                    check_equal(compiled_for_of, 4);
+                }
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(env.aborted, 0);
+                double val = value_to_double(r);
+                toad_value_destroy(&r);
+                if (mode == 0) ref = val; else vm_res = val;
+                toad_free(root);
+                toad_env_free(&env);
+            }
+            toad_vm_set_enabled(1);
+            check_true(fabs(vm_res - ref) < 1e-9);
+        }
     }
 }

@@ -271,6 +271,7 @@ toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena) {
             break;
 
         case TOAD_NODE_FOR_IN:
+            dst->data.for_in.bytecode = NULL;
             if (src->data.for_in.var_name)
                 dst->data.for_in.var_name = mem_strdup(dest_arena, src->data.for_in.var_name);
             dst->data.for_in.collection = toad_node_copy(src->data.for_in.collection, dest_arena);

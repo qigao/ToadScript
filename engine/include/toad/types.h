@@ -262,6 +262,7 @@ struct toad_node_s {
       int of_values;
       toad_node_t *collection;
       toad_node_t *body;
+      struct toad_bc_chunk_s *bytecode;
     } for_in;
     struct {
       char *template_str;

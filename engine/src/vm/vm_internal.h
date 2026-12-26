@@ -151,6 +151,7 @@ typedef enum {
     VM_OP_LOOP_JMP,      /* A=nodes(u8), sBx=back_off : tick + unconditional jump */
     VM_OP_FORPREP_I,     /* A=meta, sBx=exit_off : init check + first tick */
     VM_OP_FORLOOP_I,     /* A=meta, sBx=back_off : step + bound + tick + jump */
+    VM_OP_FOR_OF_NEXT,   /* A=dst_reg, sBx=exit_off : step VM generator / vector + tick */
 
     /* Vector fast indexing */
     VM_OP_VEC_GET_F,     /* A=dst, B=vec_idx, C=idx_reg */
@@ -343,6 +344,7 @@ typedef struct toad_bc_chunk_s {
     uint8_t is_method;
     uint8_t is_generator;
     uint8_t is_async_fn;
+    uint8_t is_for_of;
     uint8_t is_generic;
     uint8_t param_count;
     uint8_t has_param_contracts;

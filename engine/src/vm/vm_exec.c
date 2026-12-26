@@ -862,6 +862,24 @@ typedef struct {
     uint8_t has_vec_out;
 } vm_seq_batch_t;
 
+typedef struct {
+    int is_vec;
+    int exhausted;
+    toad_coroutine_t *gen;
+    toad_vm_coro_state_t *vcoro;
+    const toad_type_t *gcontract;
+    int fast_gen;
+    const double *vec_data;
+    size_t vec_len;
+    size_t vec_idx;
+} vm_for_of_state_t;
+
+static int vm_coro_step_core(toad_vm_coro_state_t *coro, toad_generator_action_t action,
+                             toad_value_t input, const toad_type_t *contract,
+                             toad_env_t *caller, toad_value_t *out,
+                             toad_reg_t *out_reg, uint32_t *io_loops_rem,
+                             uint32_t *io_nodes_rem);
+
 /* Shared execution core for compiled loops (entry_is_func == 0), direct
  * function/method invocations (entry_is_func == 1, seq == NULL), and batch
  * vector sequence callbacks (entry_is_func == 1, seq != NULL). */
@@ -958,7 +976,7 @@ typedef struct {
 static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
                                toad_instance_t *root_instance,
                                int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
-                               vm_seq_batch_t *seq,
+                               vm_seq_batch_t *seq, vm_for_of_state_t *for_of,
                                vm_exec_scratch_t *sc,
                                toad_vm_ephemeral_chunk_t **closure_pool_out,
                                toad_env_t *env, toad_value_t *out) {
@@ -1255,6 +1273,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         [VM_OP_LOOP_JMP]       = &&op_LOOP_JMP,
         [VM_OP_FORPREP_I]      = &&op_FORPREP_I,
         [VM_OP_FORLOOP_I]      = &&op_FORLOOP_I,
+        [VM_OP_FOR_OF_NEXT]    = &&op_FOR_OF_NEXT,
         [VM_OP_VEC_GET_F]      = &&op_VEC_GET_F,
         [VM_OP_VEC_SET_F]      = &&op_VEC_SET_F,
         [VM_OP_VEC_ADD_F]      = &&op_VEC_ADD_F,
@@ -1882,6 +1901,90 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                 nodes_rem -= m->tick_nodes;
             }
             pc += VM_SBX(ins);
+        }
+        VM_NEXT();
+    }
+
+    VM_CASE(FOR_OF_NEXT) {
+        if (VM_UNLIKELY(!for_of)) goto fail_aborted;
+        uint8_t dst = VM_A(ins);
+        if (for_of->is_vec) {
+            if (for_of->vec_idx >= for_of->vec_len) {
+                for_of->exhausted = 1;
+                pc += VM_SBX(ins);
+                VM_NEXT();
+            }
+            uint32_t cost = cur_chunk->entry_nodes;
+            if (VM_UNLIKELY(loops_rem == 0)) {
+                if (!vm_slow_loop_tick(env, cost)) goto fail_aborted;
+            } else {
+                --loops_rem;
+                if (VM_UNLIKELY(nodes_rem < cost)) goto fail_node_limit;
+                nodes_rem -= cost;
+            }
+            regs[dst] = vm_reg_num(for_of->vec_data[for_of->vec_idx++]);
+            VM_NEXT();
+        }
+        toad_coroutine_t *g = for_of->gen;
+        if (VM_UNLIKELY(g->state == TOAD_CORO_DONE)) {
+            for_of->exhausted = 1;
+            pc += VM_SBX(ins);
+            VM_NEXT();
+        }
+        if (VM_LIKELY(for_of->fast_gen)) {
+            g->state = TOAD_CORO_RUNNING;
+            int vrc = vm_coro_step_core(for_of->vcoro, TOAD_GEN_NEXT,
+                                        (toad_value_t){.type = TOAD_VAL_NULL},
+                                        for_of->gcontract, env, NULL,
+                                        &regs[dst], &loops_rem, &nodes_rem);
+            if (VM_LIKELY(vrc == 2)) {
+                g->state = TOAD_CORO_SUSPENDED;
+            } else if (vrc == 1) {
+                toad_generator_finish(g);
+                for_of->exhausted = 1;
+                pc += VM_SBX(ins);
+                VM_NEXT();
+            } else {
+                toad_generator_finish(g);
+                for_of->exhausted = 1;
+                goto fail_aborted;
+            }
+        } else {
+            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
+            toad_value_t item = {.type = TOAD_VAL_NULL};
+            toad_coro_step_status_t st = toad_coro_step(
+                g, TOAD_GEN_NEXT, (toad_value_t){.type = TOAD_VAL_NULL}, env, &item);
+            if (!has_safe_point) {
+                loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                                ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
+                nodes_rem = env->curr_nodes <= env->max_nodes
+                                ? env->max_nodes - env->curr_nodes : 0u;
+            }
+            if (st == TOAD_STEP_DONE) {
+                toad_value_destroy(&item);
+                for_of->exhausted = 1;
+                pc += VM_SBX(ins);
+                VM_NEXT();
+            }
+            if (st != TOAD_STEP_YIELDED) {
+                toad_value_destroy(&item);
+                for_of->exhausted = 1;
+                goto fail_aborted;
+            }
+            if (VM_UNLIKELY(!vm_reg_from_value_ptr(&item, &regs[dst]))) {
+                toad_value_destroy(&item);
+                err_msg = "Unexpected non-scalar yielded value";
+                goto fail_error;
+            }
+            toad_value_destroy(&item);
+        }
+        uint32_t cost = cur_chunk->entry_nodes;
+        if (VM_UNLIKELY(loops_rem == 0)) {
+            if (!vm_slow_loop_tick(env, cost)) goto fail_aborted;
+        } else {
+            --loops_rem;
+            if (VM_UNLIKELY(nodes_rem < cost)) goto fail_node_limit;
+            nodes_rem -= cost;
         }
         VM_NEXT();
     }
@@ -2562,7 +2665,7 @@ fail_error: {
 static int vm_run_engine(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
                          toad_instance_t *root_instance,
                          int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
-                         vm_seq_batch_t *seq,
+                         vm_seq_batch_t *seq, vm_for_of_state_t *for_of,
                          toad_env_t *env, toad_value_t *out) {
     toad_env_t *root_env = env;
     while (root_env->parent) root_env = root_env->parent;
@@ -2589,7 +2692,7 @@ static int vm_run_engine(const toad_bc_chunk_t *root_chunk, toad_func_t *root_fu
     toad_vm_ephemeral_chunk_t *closure_pool = NULL;
     int rc = vm_run_engine_inner(root_chunk, root_func, root_instance,
                                  entry_is_func, entry_argc, entry_args,
-                                 seq, sc, &closure_pool, env, out);
+                                 seq, for_of, sc, &closure_pool, env, out);
     if (VM_UNLIKELY(closure_pool != NULL)) free(closure_pool);
     if (VM_UNLIKELY(owned_scratch)) free(sc);
     else sc->in_use = 0;
@@ -2603,7 +2706,62 @@ int toad_vm_exec_loop(const toad_bc_chunk_t *chunk, toad_env_t *env, toad_value_
 #else
     if (!chunk || !env || !g_toad_vm_enabled || env->aborted || env->flow != toad_FLOW_NORMAL)
         return 0;
-    return vm_run_engine(chunk, NULL, NULL, 0, 0, NULL, NULL, env, out);
+    return vm_run_engine(chunk, NULL, NULL, 0, 0, NULL, NULL, NULL, env, out);
+#endif
+}
+
+int toad_vm_exec_for_of(const toad_bc_chunk_t *chunk, toad_value_t *collection,
+                        toad_env_t *env, toad_value_t *out) {
+#if !TOAD_VM_ENABLED
+    (void)chunk; (void)collection; (void)env; (void)out;
+    return 0;
+#else
+    if (!chunk || !chunk->is_for_of || !collection || !env || !out ||
+        !g_toad_vm_enabled || env->aborted || env->flow != toad_FLOW_NORMAL)
+        return 0;
+
+    vm_for_of_state_t state;
+    memset(&state, 0, sizeof(state));
+
+    if (collection->type == TOAD_VAL_COROUTINE) {
+        toad_coroutine_t *g = collection->data.coroutine.coro;
+        if (!g || eval_generator_is_async(g) || g->state == TOAD_CORO_RUNNING ||
+            env->curr_recursion >= env->max_recursion)
+            return 0;
+        toad_vm_coro_state_t *vcoro = toad_generator_vm_coro(g);
+        if (g->state != TOAD_CORO_DONE && !vcoro) return 0;
+        if (!eval_preserve_borrowed(collection, env)) return 0;
+        g = collection->data.coroutine.coro;
+        state.is_vec = 0;
+        state.gen = g;
+        state.vcoro = vcoro;
+        state.gcontract = toad_generator_contract(g);
+        state.exhausted = (g->state == TOAD_CORO_DONE);
+        state.fast_gen = (!state.exhausted && vcoro && !env->safe_point &&
+                          vcoro->chunk->num_ext == 0 && vcoro->chunk->num_try == 0 &&
+                          vcoro->chunk->num_awaits == 0);
+    } else if (collection->type == TOAD_VAL_VECTOR) {
+        if (!eval_preserve_borrowed(collection, env)) return 0;
+        state.is_vec = 1;
+        state.vec_data = collection->data.vector.data;
+        state.vec_len = collection->data.vector.size;
+        state.vec_idx = 0;
+        state.exhausted = (state.vec_len == 0);
+    } else {
+        return 0;
+    }
+
+    int handled = vm_run_engine(chunk, NULL, NULL, 0, 0, NULL, NULL, &state, env, out);
+    if (!handled) return 0;
+
+    toad_iterator_t close_it;
+    memset(&close_it, 0, sizeof(close_it));
+    close_it.collection = *collection;
+    close_it.values = 1;
+    close_it.exhausted = state.exhausted;
+    *collection = (toad_value_t){.type = TOAD_VAL_NULL};
+    eval_iterator_close(&close_it, env);
+    return 1;
 #endif
 }
 
@@ -2622,7 +2780,7 @@ int toad_vm_exec_func(const toad_bc_chunk_t *chunk, toad_func_t *func,
     if (chunk->is_method ? (!receiver || !func->owner_class || func->is_static_method)
                          : (receiver != NULL))
         return 0;
-    return vm_run_engine(chunk, func, receiver, 1, argc, args, NULL, caller_env, out);
+    return vm_run_engine(chunk, func, receiver, 1, argc, args, NULL, NULL, caller_env, out);
 #endif
 }
 
@@ -2748,7 +2906,7 @@ int toad_vm_exec_vector_seq(toad_sequence_op_t op, toad_value_t source,
     fake_func.data.script.body = (toad_node_t *)body;
 
     if (!vm_run_engine(&eph.chunk, &fake_func, NULL, 1, param_count, first_args,
-                       &seq, env, out)) {
+                       &seq, NULL, env, out)) {
         if (seq.has_vec_out) toad_value_destroy(&seq.vec_out);
         return 0;
     }
@@ -3031,19 +3189,23 @@ size_t toad_vm_coro_bytes(const toad_vm_coro_state_t *coro) {
 }
 
 /* Returns: 3 = AWAITING, 2 = YIELDED, 1 = DONE, -1 = ERROR */
-int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action,
-                      toad_value_t input, const toad_type_t *contract,
-                      toad_env_t *caller, toad_value_t *out) {
+static int vm_coro_step_core(toad_vm_coro_state_t *coro, toad_generator_action_t action,
+                             toad_value_t input, const toad_type_t *contract,
+                             toad_env_t *caller, toad_value_t *out,
+                             toad_reg_t *out_reg, uint32_t *io_loops_rem,
+                             uint32_t *io_nodes_rem) {
 #if !TOAD_VM_ENABLED
     (void)coro; (void)action; (void)input; (void)contract; (void)caller; (void)out;
+    (void)out_reg; (void)io_loops_rem; (void)io_nodes_rem;
     return -1;
 #else
-    if (!coro || !coro->chunk || !caller || !out) return -1;
+    if (!coro || !coro->chunk || !caller || (!out && !out_reg)) return -1;
     const toad_bc_chunk_t *const chunk = coro->chunk;
     toad_reg_t *const regs = coro->regs;
     const toad_reg_t *const consts = chunk->consts;
     const uint32_t *pc = chunk->code + coro->pc;
     uint32_t ins;
+    int shared_budget = (io_loops_rem != NULL && io_nodes_rem != NULL);
 
     vm_upval_binding_t upvals[TOAD_VM_MAX_CORO_UPVALS];
     if (VM_UNLIKELY(chunk->num_ext > 0)) {
@@ -3053,7 +3215,7 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action
         }
     }
 
-    int has_safe_point = caller->safe_point != NULL;
+    int has_safe_point = shared_budget ? 0 : (caller->safe_point != NULL);
     uint32_t loops_rem = 0;
     uint32_t nodes_rem = 0;
 
@@ -3068,13 +3230,16 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action
                 return -1;
             }
         } else {
-            loops_rem = caller->curr_loop_iterations <= caller->max_loop_iterations
-                            ? caller->max_loop_iterations - caller->curr_loop_iterations
-                            : 0u;
-            nodes_rem = caller->curr_nodes <= caller->max_nodes
-                            ? caller->max_nodes - caller->curr_nodes
-                            : 0u;
+            loops_rem = shared_budget ? *io_loops_rem
+                      : (caller->curr_loop_iterations <= caller->max_loop_iterations
+                             ? caller->max_loop_iterations - caller->curr_loop_iterations
+                             : 0u);
+            nodes_rem = shared_budget ? *io_nodes_rem
+                      : (caller->curr_nodes <= caller->max_nodes
+                             ? caller->max_nodes - caller->curr_nodes
+                             : 0u);
             if (nodes_rem < init_cost) {
+                if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = 0u; }
                 caller->curr_nodes = caller->max_nodes;
                 caller->aborted = 1;
                 snprintf(caller->error_msg, sizeof(caller->error_msg), "Node limit exceeded");
@@ -3084,12 +3249,14 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action
         }
     } else {
         if (!has_safe_point) {
-            loops_rem = caller->curr_loop_iterations <= caller->max_loop_iterations
-                            ? caller->max_loop_iterations - caller->curr_loop_iterations
-                            : 0u;
-            nodes_rem = caller->curr_nodes <= caller->max_nodes
-                            ? caller->max_nodes - caller->curr_nodes
-                            : 0u;
+            loops_rem = shared_budget ? *io_loops_rem
+                      : (caller->curr_loop_iterations <= caller->max_loop_iterations
+                             ? caller->max_loop_iterations - caller->curr_loop_iterations
+                             : 0u);
+            nodes_rem = shared_budget ? *io_nodes_rem
+                      : (caller->curr_nodes <= caller->max_nodes
+                             ? caller->max_nodes - caller->curr_nodes
+                             : 0u);
         }
         if (action == TOAD_GEN_THROW) {
             coro->resume_dst = 255u;
@@ -3222,6 +3389,7 @@ coro_dispatch_start:;
         [VM_OP_LOOP_JMP]       = &&cop_LOOP_JMP,
         [VM_OP_FORPREP_I]      = &&cop_FORPREP_I,
         [VM_OP_FORLOOP_I]      = &&cop_FORLOOP_I,
+        [VM_OP_FOR_OF_NEXT]    = &&cop_UNSUPPORTED,
         [VM_OP_VEC_GET_F]      = &&cop_UNSUPPORTED,
         [VM_OP_VEC_SET_F]      = &&cop_UNSUPPORTED,
         [VM_OP_VEC_ADD_F]      = &&cop_UNSUPPORTED,
@@ -3635,6 +3803,7 @@ coro_dispatch_start:;
         toad_reg_t yv = regs[VM_B(ins)];
         if (VM_UNLIKELY(chunk->yield_prim != VM_PRIM_ANY &&
                         !vm_reg_matches_prim(chunk->yield_prim, yv))) {
+            if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
             vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
             const toad_type_t *yt = contract ? contract->children : NULL;
             uint32_t err_pc = (uint32_t)(pc - chunk->code - 1);
@@ -3645,6 +3814,11 @@ coro_dispatch_start:;
         }
         coro->pc = (uint32_t)(pc - chunk->code);
         coro->resume_dst = VM_A(ins);
+        if (out_reg) {
+            if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
+            *out_reg = yv;
+            return 2;
+        }
         vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
         *out = vm_reg_to_value(yv);
         return 2;
@@ -3901,11 +4075,16 @@ coro_dispatch_start:;
         }
         toad_value_t rval = vm_reg_to_value(rv);
         if (VM_UNLIKELY(!vm_coro_check_return_value(chunk, contract, &rval, caller))) {
+            if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
             vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
             toad_value_destroy(&rval);
             return -1;
         }
         coro->pc = chunk->code_count;
+        if (out_reg) {
+            if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
+            return 1;
+        }
         vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
         *out = rval;
         return 1;
@@ -3918,6 +4097,7 @@ coro_dispatch_start:;
     CVM_END()
 
 cfail_node_limit:
+    if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = 0u; }
     vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
     caller->curr_nodes = caller->max_nodes;
     caller->aborted = 1;
@@ -3925,6 +4105,7 @@ cfail_node_limit:
     return -1;
 
 cfail_aborted:
+    if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
     vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
     return -1;
 
@@ -3938,6 +4119,7 @@ cfail_error: {
             uint16_t next_pc = 0;
             int urc = vm_coro_unwind_throw(coro, hidx, (uint16_t)err_pc, &err_val, &next_pc);
             if (urc < 0) {
+                if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
                 vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
                 caller->aborted = 1;
                 snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
@@ -3951,6 +4133,7 @@ cfail_error: {
         }
     }
     const toad_node_t *site = vm_find_site(chunk, err_pc);
+    if (shared_budget) { *io_loops_rem = loops_rem; *io_nodes_rem = nodes_rem; }
     vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
     throw_error(caller, site, "%s", err_msg ? err_msg : "VM coroutine runtime error");
     return -1;
@@ -3960,4 +4143,10 @@ cfail_error: {
 #undef CVM_BEGIN
 #undef CVM_END
 #endif
+}
+
+int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action,
+                      toad_value_t input, const toad_type_t *contract,
+                      toad_env_t *caller, toad_value_t *out) {
+    return vm_coro_step_core(coro, action, input, contract, caller, out, NULL, NULL, NULL);
 }

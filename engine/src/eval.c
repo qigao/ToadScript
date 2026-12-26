@@ -1882,12 +1882,18 @@ toad_value_t eval_store_assignment(const toad_node_t *node, toad_env_t *env, toa
     toad_value_t zero = toad_val_num(0);
     const char *name = node->data.assignment.name;
     if (!node->annotation && node->type == TOAD_NODE_ASSIGNMENT &&
-        !node->data.assignment.declaration &&
-        (val.type == TOAD_VAL_INTEGER || val.type == TOAD_VAL_NUMBER ||
-         val.type == TOAD_VAL_BOOL || val.type == TOAD_VAL_NULL)) {
-        if (toad_fast_assign_scalar(env, node, name, val)) return val;
-        if (env->aborted || env->flow != toad_FLOW_NORMAL) return zero;
-        return throw_error(env, node, "Cannot reassign constant '%s'", name);
+        !node->data.assignment.declaration) {
+        if (val.type == TOAD_VAL_INTEGER || val.type == TOAD_VAL_NUMBER ||
+            val.type == TOAD_VAL_BOOL || val.type == TOAD_VAL_NULL) {
+            if (toad_fast_assign_scalar(env, node, name, val)) return val;
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) return zero;
+            return throw_error(env, node, "Cannot reassign constant '%s'", name);
+        }
+        if (!node->type_args && val.ownership == TOAD_VALUE_OWNED && !val.storage &&
+            (val.type == TOAD_VAL_OBJECT || val.type == TOAD_VAL_MAP)) {
+            toad_value_t moved;
+            if (toad_env_move_object(env, name, &val, &moved)) return moved;
+        }
     }
     if (node->annotation && !node->optional_parameter &&
         !toad_check_value(node->annotation,val,env,node,name)) {
@@ -2166,6 +2172,12 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_for(const toad_node_t *node, toad_en
 static TOAD_EVAL_NOINLINE toad_value_t eval_for_in(const toad_node_t *node, toad_env_t *env) {
     toad_value_t collection = toad_eval(node->data.for_in.collection, env);
     if (!env || env->flow != toad_FLOW_NORMAL || env->aborted) return collection;
+    if (node->data.for_in.bytecode) {
+        toad_value_t vm_out;
+        if (toad_vm_exec_for_of(node->data.for_in.bytecode, &collection, env, &vm_out))
+            return vm_out;
+        if (env->flow != toad_FLOW_NORMAL || env->aborted) return toad_val_num(0);
+    }
     toad_iterator_t it;
     if (!eval_iterator_init(&it, collection, node->data.for_in.of_values, node, env)) {
         eval_iterator_close(&it, env);

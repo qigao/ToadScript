@@ -203,8 +203,11 @@ static int vm_get_or_add_ext_var(vm_compiler_t *c, const char *name,
     if (c->ext_count >= limit) { c->failed = 1; return -1; }
     idx = c->ext_count++;
     uint8_t reg = c->allow_upvals ? 0 : (uint8_t)(1 + idx);
+    uint16_t adj_depth = (!c->is_func && slot_depth > (uint16_t)c->scope_depth)
+                             ? (uint16_t)(slot_depth - (uint16_t)c->scope_depth)
+                             : (c->is_func ? slot_depth : 0u);
     c->ext_vars[idx].name = name;
-    c->ext_vars[idx].slot_depth = slot_depth;
+    c->ext_vars[idx].slot_depth = adj_depth;
     c->ext_vars[idx].slot_index = slot_index;
     c->ext_vars[idx].reg = reg;
     c->ext_vars[idx].is_read = (uint8_t)(is_read != 0);
@@ -229,8 +232,11 @@ static int vm_get_or_add_vec_var(vm_compiler_t *c, const char *name,
     }
     if (c->vec_count >= TOAD_VM_MAX_VECS) { c->failed = 1; return -1; }
     idx = c->vec_count++;
+    uint16_t adj_depth = (slot_depth > (uint16_t)c->scope_depth)
+                             ? (uint16_t)(slot_depth - (uint16_t)c->scope_depth)
+                             : 0u;
     c->vec_vars[idx].name = name;
-    c->vec_vars[idx].slot_depth = slot_depth;
+    c->vec_vars[idx].slot_depth = adj_depth;
     c->vec_vars[idx].slot_index = slot_index;
     c->vec_vars[idx].is_written = (uint8_t)(is_written != 0);
     memset(c->vec_vars[idx].pad, 0, sizeof(c->vec_vars[idx].pad));
@@ -253,8 +259,11 @@ static int vm_get_or_add_obj_var(vm_compiler_t *c, const char *name,
     }
     if (c->obj_count >= TOAD_VM_MAX_OBJS) { c->failed = 1; return -1; }
     idx = c->obj_count++;
+    uint16_t adj_depth = (slot_depth > (uint16_t)c->scope_depth)
+                             ? (uint16_t)(slot_depth - (uint16_t)c->scope_depth)
+                             : 0u;
     c->obj_vars[idx].name = name;
-    c->obj_vars[idx].slot_depth = slot_depth;
+    c->obj_vars[idx].slot_depth = adj_depth;
     c->obj_vars[idx].slot_index = slot_index;
     c->obj_vars[idx].is_written = (uint8_t)(is_written != 0);
     memset(c->obj_vars[idx].pad, 0, sizeof(c->obj_vars[idx].pad));
@@ -2173,9 +2182,62 @@ static inline void vm_compiler_init(vm_compiler_t *c, mem_pool_t *arena,
     c->last_reg = 0;
 }
 
+static void vm_compile_for_of(vm_compiler_t *c, const toad_node_t *node,
+                              int want_val, uint8_t dst) {
+    if (c->failed || !node || node->type != TOAD_NODE_FOR_IN || c->loop_depth != 0) {
+        c->failed = 1;
+        return;
+    }
+    int decl = node->data.for_in.declaration;
+    if (node->data.for_in.of_values != 1 ||
+        !node->data.for_in.var_name || !*node->data.for_in.var_name ||
+        (decl != toad_TOKEN_LET && decl != toad_TOKEN_CONST) ||
+        node->annotation != NULL) {
+        c->failed = 1;
+        return;
+    }
+
+    int saved_locals = c->local_count;
+    uint8_t saved_top = c->reg_top;
+    c->scope_depth++;
+    int lidx = vm_reserve_local(c, node->data.for_in.var_name, decl == toad_TOKEN_CONST, NULL);
+    if (lidx < 0 || c->failed) return;
+    c->locals[lidx].is_uninitialized = 0;
+    uint8_t var_reg = c->locals[lidx].reg;
+
+    if (want_val)
+        vm_emit_load_const(c, dst, vm_reg_num(0.0));
+
+    int loop_pc = (int)c->code_count;
+    int next_pc = vm_emit(c, VM_INS_ASBX(VM_OP_FOR_OF_NEXT, var_reg, 0), node);
+
+    vm_loop_ctx_t *lctx = &c->loops[c->loop_depth++];
+    lctx->break_count = 0;
+    lctx->continue_count = 0;
+    lctx->continue_target = loop_pc;
+    lctx->try_idx = c->cur_try_idx;
+
+    vm_compile_stmt(c, node->data.for_in.body, want_val, dst);
+
+    int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_JMP, 0, 0), NULL);
+    vm_patch_sbx(c, back_pc, loop_pc);
+
+    int exit_pc = (int)c->code_count;
+    vm_patch_sbx(c, next_pc, exit_pc);
+    for (int i = 0; i < lctx->break_count; ++i)
+        vm_patch_sbx(c, lctx->break_patches[i], exit_pc);
+
+    c->loop_depth--;
+    c->scope_depth--;
+    c->local_count = saved_locals;
+    c->reg_top = saved_top;
+}
+
 static toad_bc_chunk_t *vm_compile_loop(toad_node_t *loop_node) {
     if (!loop_node || !loop_node->arena) return NULL;
-    if (loop_node->type != TOAD_NODE_FOR && loop_node->type != TOAD_NODE_WHILE) return NULL;
+    if (loop_node->type != TOAD_NODE_FOR && loop_node->type != TOAD_NODE_WHILE &&
+        loop_node->type != TOAD_NODE_FOR_IN)
+        return NULL;
 
     vm_compiler_t c;
     vm_compiler_init(&c, loop_node->arena, 0, 0, 0, NULL);
@@ -2187,8 +2249,10 @@ static toad_bc_chunk_t *vm_compile_loop(toad_node_t *loop_node) {
 
     if (loop_node->type == TOAD_NODE_FOR)
         vm_compile_for(&c, loop_node, 1, c.last_reg);
-    else
+    else if (loop_node->type == TOAD_NODE_WHILE)
         vm_compile_while(&c, loop_node, 1, c.last_reg);
+    else
+        vm_compile_for_of(&c, loop_node, 1, c.last_reg);
 
     vm_emit(&c, VM_INS_ABC(VM_OP_HALT, c.last_reg, 0, 0), NULL);
     if (c.failed || c.code_count == 0) return NULL;
@@ -2278,6 +2342,13 @@ static toad_bc_chunk_t *vm_compile_loop(toad_node_t *loop_node) {
     chunk->init_nodes = (loop_node->type == TOAD_NODE_FOR)
                             ? vm_count_ast_nodes(loop_node->data.for_loop.init)
                             : 0u;
+    if (loop_node->type == TOAD_NODE_FOR_IN) {
+        uint32_t tn = vm_count_ast_nodes(loop_node->data.for_in.body);
+        if (tn == 0) tn = 1;
+        if (tn > UINT16_MAX) tn = UINT16_MAX;
+        chunk->entry_nodes = (uint16_t)tn;
+        chunk->is_for_of = 1;
+    }
     chunk->math_mask = c.math_mask;
     chunk->num_regs = c.max_regs;
     chunk->last_reg = c.last_reg;
@@ -2816,9 +2887,15 @@ static void vm_compile_walk(toad_node_t *node) {
         case TOAD_NODE_DO_WHILE:
             vm_compile_walk(node->data.do_while.body);
             return;
-        case TOAD_NODE_FOR_IN:
+        case TOAD_NODE_FOR_IN: {
+            toad_bc_chunk_t *chunk = vm_compile_loop(node);
+            if (chunk) {
+                node->data.for_in.bytecode = chunk;
+                return;
+            }
             vm_compile_walk(node->data.for_in.body);
             return;
+        }
         case TOAD_NODE_SWITCH:
             for (size_t i = 0; i < node->data.switch_stmt.case_count; ++i)
                 vm_compile_walk(node->data.switch_stmt.cases[i * 2 + 1]);

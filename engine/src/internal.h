@@ -158,6 +158,8 @@ void toad_vm_compile_tree(toad_node_t *root);
 const struct toad_bc_chunk_s *toad_vm_compile_async_body(toad_node_t *body);
 int toad_vm_exec_loop(const struct toad_bc_chunk_s *chunk, toad_env_t *env,
                       toad_value_t *out);
+int toad_vm_exec_for_of(const struct toad_bc_chunk_s *chunk, toad_value_t *collection,
+                        toad_env_t *env, toad_value_t *out);
 int toad_vm_exec_func(const struct toad_bc_chunk_s *chunk, toad_func_t *func,
                       toad_instance_t *receiver,
                       size_t argc, const toad_value_t *args,
@@ -193,6 +195,7 @@ int toad_instance_set_field_at_checked(toad_instance_t *instance, size_t index,
                                        const char *declared_type, toad_value_t value,
                                        char *error_msg, size_t error_msg_len);
 int toad_env_assign_scalar(toad_env_t *env, const char *name, toad_value_t value);
+int toad_env_move_object(toad_env_t *env, const char *name, toad_value_t *value, toad_value_t *out);
 int toad_env_update_scalar(toad_env_t *env, const char *name, int op, toad_value_t rhs,
                            int postfix, toad_value_t *out);
 int toad_env_bind_constant_borrowed_if_absent(toad_env_t *env, const char *name,
@@ -530,6 +533,9 @@ int eval_qualified_call(const toad_node_t *node, toad_env_t *env, char *name, si
 
 
 int eval_generator_is_async(const toad_coroutine_t *generator);
+struct toad_vm_coro_state_s *toad_generator_vm_coro(const toad_coroutine_t *generator);
+const toad_type_t *toad_generator_contract(const toad_coroutine_t *generator);
+void toad_generator_finish(toad_coroutine_t *generator);
 int eval_await_handle(toad_value_t *value, toad_env_t *env);
 toad_value_t toad_generator_create(toad_env_t *frame,
                                    toad_node_t *body, toad_env_t *definition,

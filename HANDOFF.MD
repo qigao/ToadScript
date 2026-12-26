@@ -59,6 +59,16 @@
       - `slate test --preset tests && slate build --preset release`：**63/63 通过**（含新增 `test_engine` 4 个 `try/finally`/上值生成器与 `async` 协程字节码编译断言及 VM 开关等价测试、`test_script_ast` 端到端 `async function`/`async function*` 回归），release 构建 0 告警；
       - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
       - `bench_script_ast`（`exec (compiled)` p50）：`Async Function Loop (64 awaits)` **`53.2 us`**（~0.83 us/await，接近顶层 `Promise Resolve (64 awaits)` `49.4 us`），`Iterator Prefix (100 closes)` **`111.3 us`**，`Async Generator (64 yields)` **`93.6 us`**。
+  - **S5b（Micro-VM `for...of` 直连 VM 生成器/向量 + 自有对象零拷贝移动赋值）**：
+    - `engine/include/toad/types.h` + `engine/src/grammar/parser.c` + `engine/src/vm/{vm_internal.h, vm_compile.c, vm_exec.c}` + `engine/src/{eval.c, generator.c, internal.h}`：
+      - 为 `TOAD_NODE_FOR_IN` 增加 `bytecode` 槽（`toad_node_copy` 清空）并新增 `VM_OP_FOR_OF_NEXT` 指令，将标量 `for (let/const x of ...)` 编译为 Micro-VM 循环，运行期直连同步 Micro-VM 生成器（经 `vm_coro_step_core` 零装箱 `toad_reg_t` 输出 + 共享 `loops_rem`/`nodes_rem` 预算，退出/早退复用 `eval_iterator_close` 完整保留 `finally` 与异常优先级）与 `TOAD_VAL_VECTOR`；同时修正循环块外层变量 `slot_depth` 扣除 VM 消除的词法层数 `c->scope_depth`，避免内层同名遮蔽误命中外层槽位；
+    - `engine/src/runtime.c` + `engine/src/eval.c`：新增 `toad_env_move_object`，在 `eval_store_assignment` 对无注解/无契约的自有 `TOAD_VAL_OBJECT`/`TOAD_VAL_MAP` 覆写直接移动所有权（免去每轮 `item = it.next(...)` 的第二次深拷贝与释放）；
+    - 验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）：
+      - `slate test --preset tests && slate build --preset release`：**63/63 通过**（含新增 `test_engine` 4 个 `for...of` 字节码编译断言与 break/continue/return/finally/遮蔽/已耗尽生成器 VM 开关等价回归）；
+      - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+      - `bench_script_ast`（`exec (compiled)` p50）：
+        - `Generator Iteration (1k yields)`：`115.7 -> 25.0 us`（**4.63× vs S5a / 9.11× vs S2**，`exec_ast` `24.1 us`，~25 ns/yield）
+        - `Generator Expressions (1k resumes)`：`509.0 -> 401.4 us`（**1.27× vs S5a / 6.11× vs M4**，`exec_ast` `394.9 us`）
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径
