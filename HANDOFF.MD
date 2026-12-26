@@ -41,8 +41,14 @@
   - `bench_script_ast`（S2 -> S3 对比，`exec_ast` / `exec (compiled)`）：
     - `Generator Iteration (1k yields)`：`227.7 -> 101.6 us` p50（**2.24×**，均值 `0.267 -> 0.104 ms` **2.58×**）
     - `Generator Expressions (1k resumes)`：`958.4 -> 460.2 us` p50（**2.08×**，均值 `1.048 -> 0.461 ms` **2.27×**，较 M4 提速 **5.33×**）
-    - `Async Generator (64 yields)`：均值 `0.825 -> 0.513 ms`（**1.61×**，零 `minicoro` 栈）
+    - `Async Generator (64 yields)`：均值 `0.825 -> 0.513 ms`（S3）→ **`93.0 us` p50 / `0.108 ms` 均值（S4 宿主微任务直排 + 槽位环境复用，较 S3 再提速 5.89× / 较 S2 提速 7.64×，纯 `async`/`async*` 零后台线程启动）**
+    - `Batched Async Generator (8 x 8 yields)`：`340.5 -> 208.4 us` p50（均值 `587.4 -> 230.6 us`，**2.55×**）
+    - `Typed Promise Chain (64 callbacks)`：`203.7 -> 190.3 us` p50；`Promise Chain (64)`：`145.4 -> 137.2 us` p50；`Promise Resolve (64)`：`49.8 -> 48.5 us` p50
     - `Typed Session Reuse`：`221.9 -> 197.1 ms`（10k 次，`20.07 -> 19.42 us` p50，**1.13×**）
+  - **S4（宿主微任务直排 + 任务槽环境原地复用 + `{value, done}` 直构）**：
+    - `script/src/task.c`：`TS_PROMISE_GENERATOR`、`async function`（负 ID 异步协程）及宿主侧 `awaiter` 唤醒接入宿主 FIFO `ready_head` 微任务直排，无需唤醒后台事件循环线程即可同步推进纯计算异步步进，遇真正异步等待（`task.sleep`/`yield`/worker）再无缝交由事件循环；
+    - `engine/src/runtime.c` + `script/src/task.c`：新增 `toad_env_try_reset_child`（保留清洁的 `toad_var_table_t` 与 `<= 16 KiB` arena slab 并调用 `mem_reset`，超限或销毁/扩容时释放），消除高频 Promise 槽位 `calloc`/`free` 与 4 KiB slab 抖动；
+    - `engine/src/map.c` + `generator.c` + `task.c`：新增 `toad_val_iter_result` 一次构造 2 槽内联 `{value, done}` 小对象。
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径

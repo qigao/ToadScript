@@ -128,11 +128,12 @@ typedef struct ts_task_job_s {
   toad_generator_action_t resume_action;
   toad_value_t resume_input;
   toad_value_t result;
-  toad_env_t env;
   ts_promise_group_t inline_promise;
   ts_task_completion_fn completion;
   void *completion_arg;
   char error[TS_TASK_ERROR_SIZE];
+  int env_cached;
+  toad_env_t env;
 } ts_task_job_t;
 
 struct ts_task_scheduler_s {
@@ -291,14 +292,14 @@ static void retain_callback(ts_task_job_t *j) {
 }
 
 static void reset_job_payloads(ts_task_job_t *j) {
-  /* Destroy coroutine and resume values before freeing j->env, since a
+  /* Destroy coroutine and resume values before resetting j->env, since a
    * coroutine frame may reference j->env as its parent scope. */
   toad_value_destroy(&j->coro_val);
   toad_value_destroy(&j->resume_input);
   if (j->env_initialized) {
     toad_value_destroy(&j->result);
     toad_value_destroy(&j->env.error_value);
-    toad_env_free(&j->env);
+    j->env_cached = toad_env_try_reset_child(&j->env, &j->scheduler->ctx->env);
     j->env_initialized = 0;
   } else {
     toad_value_destroy(&j->result);
@@ -306,10 +307,23 @@ static void reset_job_payloads(ts_task_job_t *j) {
   release_callback(j);
 }
 
+static void destroy_job_payloads(ts_task_job_t *j) {
+  toad_value_destroy(&j->coro_val);
+  toad_value_destroy(&j->resume_input);
+  toad_value_destroy(&j->result);
+  if (j->env_initialized || j->env_cached) {
+    toad_value_destroy(&j->env.error_value);
+    toad_env_free(&j->env);
+    j->env_initialized = 0;
+    j->env_cached = 0;
+  }
+  release_callback(j);
+}
+
 static void clear_job_header_locked(ts_task_job_t *j) {
   ts_task_scheduler_t *s = j->scheduler;
   int wait_slot = j->is_wait_slot;
-  memset(j, 0, sizeof(*j));
+  memset(j, 0, offsetof(ts_task_job_t, env_cached));
   j->magic = TS_TASK_MAGIC;
   j->scheduler = s;
   j->is_wait_slot = wait_slot;
@@ -319,7 +333,11 @@ static void clear_job_header_locked(ts_task_job_t *j) {
 }
 
 static void init_env(ts_task_job_t *j, toad_script_ctx_t *c) {
-  toad_env_init_child(&j->env, &c->env);
+  if (j->env_cached) {
+    j->env_cached = 0;
+  } else {
+    toad_env_init_child(&j->env, &c->env);
+  }
   j->env.eval_node = c->env.eval_node;
   j->env.exec_script_body = c->env.exec_script_body;
   j->env.try_fast_expr = c->env.try_fast_expr;
@@ -644,6 +662,7 @@ static int queue_resume_locked(ts_task_job_t *j) {
  * group transfers unfinished inputs to automatic disposal. */
 static void release_promise(ts_task_job_t *j, int consume) {
   ts_task_scheduler_t *s = j->scheduler;
+  int on_loop = s->ctx->event_loop && ts_event_loop_is_current(s->ctx->event_loop);
   ts_task_job_t *wake_next = NULL;
   sync_mutex_lock(&s->mutex);
   ts_promise_group_t *g = j->promise;
@@ -662,8 +681,12 @@ static void release_promise(ts_task_job_t *j, int consume) {
           !atomic_load_explicit(&s->ctx->closing, memory_order_acquire)) {
         j->next_resume->deferred_wait = 0;
         j->next_resume->state = TS_TASK_SCHEDULED;
-        j->next_resume->in_loop_ready = 1;
-        wake_next = j->next_resume;
+        if (!on_loop) {
+          push_ready_locked(s, j->next_resume);
+        } else {
+          j->next_resume->in_loop_ready = 1;
+          wake_next = j->next_resume;
+        }
       }
     }
   }
@@ -1304,14 +1327,10 @@ static int step_continuation(ts_task_job_t *j, toad_value_t *out) {
 }
 
 static toad_value_t build_iter_result(toad_value_t val, int done, toad_env_t *env) {
-  toad_value_t entry = toad_val_object();
-  int failed = toad_map_set(&entry, "value", val) ||
-               toad_map_set(&entry, "done", toad_val_bool(done));
+  toad_value_t entry = toad_val_iter_result(val, done);
   toad_value_destroy(&val);
-  if (failed) {
-    toad_value_destroy(&entry);
+  if (entry.type != TOAD_VAL_OBJECT)
     return async_throw(env, "Cannot allocate generator result");
-  }
   return entry;
 }
 
@@ -1660,8 +1679,12 @@ static void task_finalize(ts_task_job_t *j) {
         !atomic_load_explicit(&s->ctx->closing, memory_order_acquire)) {
       w->await_target = j;
       w->state = TS_TASK_SCHEDULED;
-      w->in_loop_ready = 1;
-      wake_awaiter = w;
+      if (!on_loop && w->id < 0) {
+        push_ready_locked(s, w);
+      } else {
+        w->in_loop_ready = 1;
+        wake_awaiter = w;
+      }
     } else {
       /* Awaiter was already cancelled; auto-dispose this terminal handle and
        * ensure the awaiter is scheduled to finalize if it was still parked. */
@@ -1906,6 +1929,15 @@ static void on_join_ready(void *arg) {
 /* Plain values and settled handles commit before returning to script. In
  * particular race([p, value]) must respect a resolver called just above it. */
 static void finish_inline(ts_task_job_t *j, int cancelled) {
+  if (cancelled) {
+    ts_task_scheduler_t *s = j->scheduler;
+    sync_mutex_lock(&s->mutex);
+    ts_task_job_t *orphan_target = j->await_target;
+    j->await_target = NULL;
+    if (orphan_target) orphan_target->state = TS_TASK_RELEASING;
+    sync_mutex_unlock(&s->mutex);
+    if (orphan_target) release_terminal_slot(s, orphan_target);
+  }
   if (!cancelled && !j->native_failed) {
     ts_task_job_t *prev_job = ts_task_current_job;
     ts_task_current_job = j;
@@ -1915,10 +1947,17 @@ static void finish_inline(ts_task_job_t *j, int cancelled) {
     j->env.curr_loop_iterations = 0;
     j->env.curr_recursion = 0;
     j->env.error_msg[0] = '\0';
-    int suspended = step_promise(j, &j->result);
+    int suspended = 0;
+    if (j->promise) {
+      suspended = step_promise(j, &j->result);
+    } else if (j->coro_val.type == TOAD_VAL_COROUTINE) {
+      suspended = step_async_coro(j, &j->result);
+    } else {
+      j->result = toad_call_function_value(j->callback, 0, NULL, &j->env);
+    }
     ts_task_current_job = prev_job;
     if (suspended) return;
-    release_promise(j, 1);
+    if (j->promise) release_promise(j, 1);
     check_task_quota(j);
   }
   finish_and_finalize(j, cancelled);
@@ -2046,7 +2085,8 @@ static int spawn_task(toad_script_ctx_t *c, toad_value_t cb, ts_task_completion_
   int deferred_wait =
       (combinator || is_gen || (promise && j->promise->kind == TS_PROMISE_ADOPT)) &&
       !promise_ready_locked(j->promise);
-  int deferred_ready = combinator && !deferred_wait && !on_loop;
+  int is_async_fn = !promise && id < 0 && j->coro_val.type == TOAD_VAL_COROUTINE;
+  int deferred_ready = (combinator || is_gen || is_async_fn) && !deferred_wait && !on_loop;
   int ready = promise && (promise->kind == TS_PROMISE_RESOLVE ||
                           promise->kind == TS_PROMISE_REJECT ||
                           (promise->kind == TS_PROMISE_PENDING && promise_ready_locked(j->promise)));
@@ -2599,7 +2639,7 @@ void ts_task_scheduler_destroy(toad_script_ctx_t *c) {
   if (!c || !c->task_scheduler) return;
   s = c->task_scheduler;
   for (size_t i = 0; i < s->total_capacity; ++i) {
-    reset_job_payloads(&s->jobs[i]);
+    destroy_job_payloads(&s->jobs[i]);
     clear_job_header_locked(&s->jobs[i]);
   }
   sync_cond_destroy(&s->changed);
@@ -2733,7 +2773,7 @@ int toad_script_set_task_capacity(toad_script_ctx_t *c, size_t cap) {
   s->total_capacity = new_total;
   sync_mutex_unlock(&s->mutex);
 
-  for (size_t i = 0; i < old_total; ++i) reset_job_payloads(&old_jobs[i]);
+  for (size_t i = 0; i < old_total; ++i) destroy_job_payloads(&old_jobs[i]);
   free(old_jobs);
   return 0;
 }

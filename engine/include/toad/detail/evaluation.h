@@ -95,6 +95,13 @@ void toad_generator_set_stackless_await(toad_coroutine_t *generator, int enabled
 toad_coro_step_status_t toad_coro_step(toad_coroutine_t *generator, toad_generator_action_t action,
                                        toad_value_t input, toad_env_t *caller, toad_value_t *out);
 
+/* Reset a clean child environment for in-place slot reuse, preserving its
+ * var table and small arena slab (<= 16 KiB). Returns 1 if reused, 0 if freed. */
+int toad_env_try_reset_child(toad_env_t *env, toad_env_t *parent);
+
+/* Fast-path constructor for generator iterator result objects `{value, done}`. */
+toad_value_t toad_val_iter_result(toad_value_t value, int done);
+
 /* Shared engine/script implementation boundary. The initializer has already
  * executed. Consume its ownership exactly as an ordinary AST assignment does.
  * Errors are reported through env->flow or env->aborted. */

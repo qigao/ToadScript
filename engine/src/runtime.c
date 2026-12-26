@@ -1156,6 +1156,43 @@ void toad_env_init_child(toad_env_t *env, toad_env_t *parent) {
     init_child(env, parent, NULL);
 }
 
+int toad_env_try_reset_child(toad_env_t *env, toad_env_t *parent) {
+    if (!env || !parent || !env->vars) {
+        if (env) toad_env_free(env);
+        return 0;
+    }
+    toad_var_table_t *vars = (toad_var_table_t *)env->vars;
+    if (vars->count != 0 || vars->captured || vars->map.initialized ||
+        vars->writes || vars->generator || vars->object || vars->free_frames ||
+        vars->map_cache || vars->call_cache || vars->vm_scratch || vars->owner_class ||
+        vars->type_arguments || vars->promise_site ||
+        env->funcs || env->modules || env->mod_cache || env->regex_ctx ||
+        env->next_closure || env->closure_root || env->ref_count != 0 ||
+        mem_pool_total_allocated(&env->arena) > 16384u) {
+        toad_env_free(env);
+        return 0;
+    }
+    if (env->arena.total_allocated || env->arena.oversize_head || env->arena.recycle_head)
+        mem_reset(&env->arena);
+    env->parent = parent;
+    env->flow = toad_FLOW_NORMAL;
+    env->aborted = 0;
+    env->error_msg[0] = '\0';
+    env->error_line = 0;
+    env->error_column = 0;
+    env->last_line = 0;
+    env->last_column = 0;
+    env->curr_recursion = 0;
+    env->curr_loop_iterations = 0;
+    env->curr_nodes = 0;
+    env->return_value = toad_val_num(0.0);
+    env->error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+    env->current_class = NULL;
+    env->current_method_is_static = 0;
+    env->current_method_is_constructor = 0;
+    return 1;
+}
+
 void toad_env_init_block(toad_env_t *env, toad_env_t *parent) {
     toad_env_init_child(env, parent);
     if (env->vars) ((toad_var_table_t *)env->vars)->block_scope = 1;

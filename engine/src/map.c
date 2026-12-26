@@ -178,6 +178,35 @@ toad_value_t toad_val_object(void) {
   return val;
 }
 
+toad_value_t toad_val_iter_result(toad_value_t value, int done) {
+  toad_map_storage_t *storage = toad_map_storage_create();
+  if (!storage) return (toad_value_t){.type = TOAD_VAL_NULL};
+  toad_value_t value_copy;
+  if (toad_map_copy_value(storage, value, &value_copy) != 0) {
+    if (storage->pool) {
+      mem_destroy(storage->pool);
+      free(storage->pool);
+    }
+    free(storage);
+    return (toad_value_t){.type = TOAD_VAL_NULL};
+  }
+  memcpy(storage->small_keys[0], "value", 6);
+  storage->small_entries[0].key = storage->small_keys[0];
+  storage->small_entries[0].value = value_copy;
+  memcpy(storage->small_keys[1], "done", 5);
+  storage->small_entries[1].key = storage->small_keys[1];
+  storage->small_entries[1].value = toad_val_bool(done != 0);
+  storage->small_count = 2;
+  storage->inline_key_mask = 0x3u;
+
+  toad_value_t val;
+  memset(&val, 0, sizeof(val));
+  val.type = TOAD_VAL_OBJECT;
+  val.ownership = TOAD_VALUE_OWNED;
+  val.data.map.htab = storage;
+  return val;
+}
+
 char *toad_copy_map_key(const toad_node_t *node, toad_env_t *env, vstr text) {
     if (text.len == SIZE_MAX || (text.len && (!text.data || memchr(text.data, 0, text.len)))) {
         throw_error(env, node, "Invalid map key");

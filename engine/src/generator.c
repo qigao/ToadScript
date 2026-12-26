@@ -1759,14 +1759,10 @@ toad_value_t toad_generator_result(toad_coroutine_t *g, toad_generator_action_t 
         toad_value_destroy(&result);
         return empty;
     }
-    toad_value_t entry = toad_val_object();
-    int failed = toad_map_set(&entry, "value", result) ||
-                 toad_map_set(&entry, "done", toad_val_bool(!rc));
+    toad_value_t entry = toad_val_iter_result(result, !rc);
     toad_value_destroy(&result);
-    if (failed) {
-        toad_value_destroy(&entry);
+    if (entry.type != TOAD_VAL_OBJECT)
         return throw_error(env, NULL, "Cannot allocate generator result");
-    }
     return entry;
 }
 
