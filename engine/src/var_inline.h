@@ -111,6 +111,7 @@ typedef struct {
     unsigned free_frame_count;
     toad_var_cache_slot_t *map_cache; /* Lazily allocated only when map is used. */
     toad_call_cache_slot_t *call_cache; /* Lazily allocated only on root table. */
+    void *vm_scratch; /* Lazily allocated reusable VM execution scratch on root table. */
 } toad_var_table_t;
 
 struct toad_call_frame_s {

@@ -391,6 +391,7 @@ typedef struct {
 int eval_iterator_init(toad_iterator_t *it, toad_value_t collection, int values,
                        const toad_node_t *site, toad_env_t *env);
 int eval_iterator_next(toad_iterator_t *it, toad_value_t *out, toad_env_t *env);
+int eval_iterator_next_raw(toad_iterator_t *it, toad_value_t *out, toad_env_t *env);
 void eval_iterator_close(toad_iterator_t *it, toad_env_t *env);
 int eval_iteration_bind(const toad_node_t *node, toad_env_t *env, toad_value_t item);
 int eval_conditional_binding(const toad_node_t *node, toad_env_t *env, toad_value_t *old);

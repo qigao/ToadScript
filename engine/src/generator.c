@@ -20,12 +20,54 @@ typedef struct {
 typedef struct {
     toad_coroutine_t header;
     int is_async;
+    uint8_t is_async_fn;
+    uint8_t stackless_await;
     const toad_type_t *contract; /* Bound in the suspended frame. */
+    mem_buffer_t *syntax_storage; /* Retained AST buffer for standalone async coroutines. */
     size_t count;
     toad_generator_frame_t *frames[SPARE_FRAMES];
     toad_generator_expression_t *expressions[SPARE_OPERANDS];
     yield_cache_entry_t yield_cache[YIELD_CACHE_SIZE];
 } generator_t;
+
+static inline int is_async_handle(toad_value_t value) {
+    return value.type == TOAD_VAL_ENUM &&
+           vstr_eq(toad_enum_type_name(value), vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE));
+}
+
+static inline int is_awaitable_handle(toad_value_t value) {
+    return value.type == TOAD_VAL_ENUM &&
+           (vstr_eq(toad_enum_type_name(value), vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE)) ||
+            vstr_eq(toad_enum_type_name(value), vstr_from_cstr("WorkerHandle")));
+}
+
+static inline int is_await_call(const toad_node_t *node) {
+    return node && node->type == TOAD_NODE_FUNCTION_CALL &&
+           node->data.function.name &&
+           strcmp(node->data.function.name, "await") == 0 &&
+           node->data.function.arg_count == 1;
+}
+
+static inline const toad_node_t *eval_suspend_site(const toad_node_t *statement, int allow_await,
+                                                   int allow_yield) {
+    if (!statement) return NULL;
+    const toad_node_t *value = statement;
+    switch (statement->type) {
+        case TOAD_NODE_ASSIGNMENT:
+        case TOAD_NODE_CONSTANT_DECL: value = statement->data.assignment.value; break;
+        case TOAD_NODE_DESTRUCTURING_ASSIGNMENT: value = statement->data.destructuring.value; break;
+        case TOAD_NODE_FLOW: value = statement->data.flow.value; break;
+        case TOAD_NODE_THROW: value = statement->data.throw_stmt.value; break;
+        default: break;
+    }
+    if (!value) return NULL;
+    if (allow_yield && value->type == TOAD_NODE_YIELD) return value;
+    if (allow_await && is_await_call(value)) return value;
+    return NULL;
+}
+
+static toad_value_t async_request(toad_value_t generator, toad_generator_action_t action,
+                                  toad_value_t input, toad_env_t *env);
 
 static inline int gen_is_inline_scalar(toad_value_type_t type) {
     return type == TOAD_VAL_NUMBER || type == TOAD_VAL_INTEGER ||
@@ -227,7 +269,8 @@ static toad_node_t **input_at(const generator_inputs_t *in, size_t index) {
     return index < in->count ? in->fixed[index] : &(*in->items)[(index - in->count) * in->stride];
 }
 
-static int contains_yield(const toad_node_t *node, const toad_node_t *site, int value) {
+static int contains_suspend(const toad_node_t *node, const toad_node_t *site, int value,
+                            int allow_await, int allow_yield) {
     if (!node) return 0;
     switch (node->type) {
         case TOAD_NODE_NUMBER:
@@ -236,22 +279,35 @@ static int contains_yield(const toad_node_t *node, const toad_node_t *site, int 
         case TOAD_NODE_STRING:
         case TOAD_NODE_NULL:
         case TOAD_NODE_THIS: return 0;
-        case TOAD_NODE_YIELD: if (!site || node == site) return 1; break;
+        case TOAD_NODE_YIELD:
+            if (allow_yield && (!site || node == site)) return 1;
+            break;
+        case TOAD_NODE_FUNCTION_CALL:
+            if (allow_await && is_await_call(node) && (!site || node == site)) return 1;
+            break;
         default: break;
     }
     if (node->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT &&
-        contains_yield(node->data.destructuring.targets, site, 1)) return 1;
+        contains_suspend(node->data.destructuring.targets, site, 1, allow_await, allow_yield))
+        return 1;
     if (node->type == TOAD_NODE_INDEX_SET &&
-        (contains_yield(node->data.index_access.array, site, 1) ||
-         contains_yield(node->data.index_access.index, site, 1))) return 1;
+        (contains_suspend(node->data.index_access.array, site, 1, allow_await, allow_yield) ||
+         contains_suspend(node->data.index_access.index, site, 1, allow_await, allow_yield)))
+        return 1;
     generator_inputs_t in = inputs_of((toad_node_t *)node, value);
     for (size_t i = 0; i < in.count + in.item_count; ++i)
-        if (contains_yield(*input_at(&in, i), site, 1)) return 1;
+        if (contains_suspend(*input_at(&in, i), site, 1, allow_await, allow_yield)) return 1;
     return 0;
+}
+
+static int contains_yield(const toad_node_t *node, const toad_node_t *site, int value) {
+    return contains_suspend(node, site, value, 0, 1);
 }
 
 static int contains_yield_cached(generator_t *state, const toad_node_t *node, int value) {
     if (!node) return 0;
+    int allow_await = state->stackless_await != 0;
+    int allow_yield = !state->is_async_fn;
     switch (node->type) {
         case TOAD_NODE_NUMBER:
         case TOAD_NODE_INTEGER:
@@ -259,16 +315,20 @@ static int contains_yield_cached(generator_t *state, const toad_node_t *node, in
         case TOAD_NODE_STRING:
         case TOAD_NODE_NULL:
         case TOAD_NODE_THIS: return 0;
-        case TOAD_NODE_YIELD: return 1;
+        case TOAD_NODE_YIELD: return allow_yield;
+        case TOAD_NODE_FUNCTION_CALL:
+            if (allow_await && is_await_call(node)) return 1;
+            break;
         default: break;
     }
-    size_t slot = (((uintptr_t)node >> 4) ^ ((uintptr_t)value * 7u)) & (YIELD_CACHE_SIZE - 1);
+    uint8_t mode_key = (uint8_t)((value ? 1u : 0u) | (allow_await ? 2u : 0u) | (allow_yield ? 4u : 0u));
+    size_t slot = (((uintptr_t)node >> 4) ^ ((uintptr_t)mode_key * 7u)) & (YIELD_CACHE_SIZE - 1);
     yield_cache_entry_t *entry = &state->yield_cache[slot];
-    if (entry->node == node && entry->value_mode == (uint8_t)value)
+    if (entry->node == node && entry->value_mode == mode_key)
         return entry->result;
-    int result = contains_yield(node, NULL, value);
+    int result = contains_suspend(node, NULL, value, allow_await, allow_yield);
     entry->node = node;
-    entry->value_mode = (uint8_t)value;
+    entry->value_mode = mode_key;
     entry->result = (uint8_t)result;
     return result;
 }
@@ -324,8 +384,10 @@ static int begin_expression(toad_coroutine_t *g, toad_generator_frame_t *frame) 
      * Select callable values at the same point as the ordinary evaluator. */
     toad_value_t callee = empty;
     int capture = 0;
-    const char *name = view.type == TOAD_NODE_FUNCTION_CALL ? view.data.function.name :
-                       view.type == TOAD_NODE_NEW ? view.data.new_expr.class_name : NULL;
+    const char *name = (view.type == TOAD_NODE_FUNCTION_CALL &&
+                        !(state->stackless_await && is_await_call(&view)))
+                           ? view.data.function.name
+                           : (view.type == TOAD_NODE_NEW ? view.data.new_expr.class_name : NULL);
     if (name) {
         int found = toad_env_lookup(frame->active, name, &callee);
         if (found < 0) {
@@ -597,7 +659,8 @@ static void leave_scope(toad_generator_frame_t *frame) {
 static void pop_frame(toad_coroutine_t *g, int discard) {
     generator_t *state = discard ? NULL : (generator_t *)g;
     toad_generator_frame_t *frame = top(g);
-    if (state && state->is_async && frame->active->flow == toad_FLOW_RETURN)
+    if (state && state->is_async && !state->stackless_await &&
+        frame->active->flow == toad_FLOW_RETURN)
         eval_await_handle(&frame->active->return_value, frame->active);
     release_expression(state, frame);
     if (frame->pattern) {
@@ -635,6 +698,10 @@ void toad_generator_discard(toad_coroutine_t *g) {
     toad_value_destroy(&g->env->error_value);
     if (g->env->flow == toad_FLOW_RETURN) toad_value_destroy(&g->env->return_value);
     toad_env_release(g->env->parent);
+    if (state->syntax_storage) {
+        mem_buffer_release(state->syntax_storage);
+        state->syntax_storage = NULL;
+    }
     g->env = NULL;
     g->body = NULL;
     state->contract = NULL;
@@ -767,7 +834,15 @@ static void step_try(toad_coroutine_t *g, toad_generator_frame_t *frame, const t
     pop_frame(g, 0);
 }
 
-enum { LOOP_BODY = 1, LOOP_AFTER_INIT, LOOP_AFTER_UPDATE, LOOP_AFTER_TEST };
+enum {
+    LOOP_BODY = 1,
+    LOOP_AFTER_INIT,
+    LOOP_AFTER_UPDATE,
+    LOOP_AFTER_TEST,
+    LOOP_FOR_AWAIT_NEXT,
+    LOOP_FOR_AWAIT_ITEM,
+    LOOP_FOR_AWAIT_CLOSE
+};
 enum { SUSPEND_UPDATE = 1, SUSPEND_TEST = 2 };
 
 static int loop_operand(toad_coroutine_t *g, toad_generator_frame_t *frame,
@@ -778,11 +853,35 @@ static int loop_operand(toad_coroutine_t *g, toad_generator_frame_t *frame,
     return 1;
 }
 
-static void step_loop(toad_coroutine_t *g, toad_generator_frame_t *frame, const toad_node_t *node) {
+static int step_loop(toad_coroutine_t *g, toad_generator_frame_t *frame, const toad_node_t *node,
+                     toad_generator_action_t *action_io, toad_value_t *input_io,
+                     toad_env_t *caller, toad_value_t *out) {
+    generator_t *state = (generator_t *)g;
     toad_env_t *env = frame->active;
-    if (env->flow != toad_FLOW_NORMAL && eval_consume_jump(env, 1) != toad_FLOW_CONTINUE) {
+    if (frame->phase == LOOP_FOR_AWAIT_CLOSE) {
+        toad_generator_action_t act = *action_io;
+        toad_value_t inp = *input_io;
+        *action_io = TOAD_GEN_NEXT;
+        *input_io = empty;
+        frame->iterator.exhausted = 1;
+        if (act == TOAD_GEN_THROW && frame->pending_flow != toad_FLOW_THROW) {
+            if (!gen_is_inline_scalar(frame->pending.type)) toad_value_destroy(&frame->pending);
+            frame->pending = empty;
+            frame->pending_flow = toad_FLOW_NORMAL;
+            env->flow = toad_FLOW_THROW;
+            env->error_value = gen_clone_value(inp, env);
+            env->error_line = node->line;
+            env->error_column = node->column;
+        } else {
+            restore_completion(frame);
+        }
         pop_frame(g, 0);
-        return;
+        return 0;
+    }
+
+    if (frame->phase != LOOP_FOR_AWAIT_NEXT && frame->phase != LOOP_FOR_AWAIT_ITEM &&
+        env->flow != toad_FLOW_NORMAL && eval_consume_jump(env, 1) != toad_FLOW_CONTINUE) {
+        goto close_and_pop;
     }
 
     const toad_node_t *body = NULL, *condition = NULL;
@@ -790,25 +889,112 @@ static void step_loop(toad_coroutine_t *g, toad_generator_frame_t *frame, const 
         if (!frame->phase) {
             toad_value_t source = toad_eval(node->data.for_in.collection, env);
             if (!eval_iterator_init(&frame->iterator, source, node->data.for_in.of_values, node, env))
-                goto done;
+                goto close_and_pop;
             int decl = node->data.for_in.declaration;
             if (decl == toad_TOKEN_LET || decl == toad_TOKEN_CONST) {
-                if (!enter_scope(frame)) goto done;
+                if (!enter_scope(frame)) goto close_and_pop;
                 env = frame->active;
             }
         }
-        toad_value_t item;
-        int ready = eval_iterator_next(&frame->iterator, &item, env) > 0 &&
-                    eval_loop_tick(env) && eval_iteration_bind(node, env, item);
-        toad_value_destroy(&item);
-        if (!ready) goto done;
-        body = node->data.for_in.body;
+        if (state->stackless_await && node->data.for_in.of_values == TOAD_FOR_AWAIT) {
+            toad_iterator_t *it = &frame->iterator;
+            if (frame->phase == LOOP_FOR_AWAIT_NEXT) {
+                toad_generator_action_t act = *action_io;
+                toad_value_t inp = *input_io;
+                *action_io = TOAD_GEN_NEXT;
+                *input_io = empty;
+                if (act == TOAD_GEN_THROW) {
+                    it->exhausted = 1;
+                    env->flow = toad_FLOW_THROW;
+                    env->error_value = gen_clone_value(inp, env);
+                    env->error_line = node->line;
+                    env->error_column = node->column;
+                    goto close_and_pop;
+                }
+                if (act == TOAD_GEN_RETURN) {
+                    env->flow = toad_FLOW_RETURN;
+                    env->return_value = gen_clone_value(inp, env);
+                    goto close_and_pop;
+                }
+                const toad_value_t *done = toad_map_get_ptr(&inp, "done");
+                const toad_value_t *val = toad_map_get_ptr(&inp, "value");
+                if (!done || done->type != TOAD_VAL_BOOL || !val) {
+                    it->exhausted = 1;
+                    throw_error(env, node, "Invalid async generator result");
+                    goto close_and_pop;
+                }
+                if (done->data.boolean) {
+                    it->exhausted = 1;
+                    goto close_and_pop;
+                }
+                int ready = eval_loop_tick(env) && eval_iteration_bind(node, env, *val);
+                if (!ready) goto close_and_pop;
+                body = node->data.for_in.body;
+            } else if (frame->phase == LOOP_FOR_AWAIT_ITEM) {
+                toad_generator_action_t act = *action_io;
+                toad_value_t inp = *input_io;
+                *action_io = TOAD_GEN_NEXT;
+                *input_io = empty;
+                if (act == TOAD_GEN_THROW) {
+                    env->flow = toad_FLOW_THROW;
+                    env->error_value = gen_clone_value(inp, env);
+                    env->error_line = node->line;
+                    env->error_column = node->column;
+                    goto close_and_pop;
+                }
+                if (act == TOAD_GEN_RETURN) {
+                    env->flow = toad_FLOW_RETURN;
+                    env->return_value = gen_clone_value(inp, env);
+                    goto close_and_pop;
+                }
+                int ready = eval_loop_tick(env) && eval_iteration_bind(node, env, inp);
+                if (!ready) goto close_and_pop;
+                body = node->data.for_in.body;
+            } else if (it->collection.type == TOAD_VAL_COROUTINE &&
+                       eval_generator_is_async(it->collection.data.coroutine.coro)) {
+                toad_value_t req = async_request(it->collection, TOAD_GEN_NEXT, empty, env);
+                if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+                    toad_value_destroy(&req);
+                    goto close_and_pop;
+                }
+                frame->phase = LOOP_FOR_AWAIT_NEXT;
+                *out = gen_clone_value(req, caller);
+                toad_value_destroy(&req);
+                if (caller->aborted) { env->aborted = 1; return 0; }
+                return TOAD_STEP_AWAITING;
+            } else {
+                toad_value_t item;
+                int rc = eval_iterator_next_raw(it, &item, env);
+                if (rc <= 0) {
+                    toad_value_destroy(&item);
+                    goto close_and_pop;
+                }
+                if (is_awaitable_handle(item)) {
+                    frame->phase = LOOP_FOR_AWAIT_ITEM;
+                    *out = gen_clone_value(item, caller);
+                    toad_value_destroy(&item);
+                    if (caller->aborted) { env->aborted = 1; return 0; }
+                    return TOAD_STEP_AWAITING;
+                }
+                int ready = eval_loop_tick(env) && eval_iteration_bind(node, env, item);
+                toad_value_destroy(&item);
+                if (!ready) goto close_and_pop;
+                body = node->data.for_in.body;
+            }
+        } else {
+            toad_value_t item;
+            int ready = eval_iterator_next(&frame->iterator, &item, env) > 0 &&
+                        eval_loop_tick(env) && eval_iteration_bind(node, env, item);
+            toad_value_destroy(&item);
+            if (!ready) goto close_and_pop;
+            body = node->data.for_in.body;
+        }
     } else {
         int first = !frame->phase;
         if (node->type == TOAD_NODE_FOR) {
             body = node->data.for_loop.body;
             condition = node->data.for_loop.condition;
-            if (first && contains_yield(node->data.for_loop.post, NULL, 1))
+            if (first && contains_yield_cached(state, node->data.for_loop.post, 1))
                 frame->loop_inputs |= SUSPEND_UPDATE;
         } else if (node->type == TOAD_NODE_DO_WHILE) {
             body = node->data.do_while.body;
@@ -817,7 +1003,7 @@ static void step_loop(toad_coroutine_t *g, toad_generator_frame_t *frame, const 
             body = node->data.while_loop.body;
             condition = node->data.while_loop.condition;
         }
-        if (first && contains_yield(condition, NULL, 1)) frame->loop_inputs |= SUSPEND_TEST;
+        if (first && contains_yield_cached(state, condition, 1)) frame->loop_inputs |= SUSPEND_TEST;
         if (node->type == TOAD_NODE_DO_WHILE && first) condition = NULL;
 
         /* init and post complete before the condition. A resumed test must
@@ -826,43 +1012,60 @@ static void step_loop(toad_coroutine_t *g, toad_generator_frame_t *frame, const 
             const toad_node_t *init = node->data.for_loop.init;
             const toad_node_t *step = first ? init : node->data.for_loop.post;
             if (first && eval_for_lexical(init)) {
-                if (!enter_scope(frame)) goto done;
+                if (!enter_scope(frame)) goto close_and_pop;
                 env = frame->active;
-                if (!eval_for_bindings(init, env, 1)) goto done;
-            } else if (!first && frame->scope && !eval_for_bindings(init, env, 0)) goto done;
+                if (!eval_for_bindings(init, env, 1)) goto close_and_pop;
+            } else if (!first && frame->scope && !eval_for_bindings(init, env, 0)) goto close_and_pop;
             if (step && step->type == TOAD_NODE_BLOCK) {
                 /* The child block owns the statement cursor. Resuming a later
                  * expression must not replay the earlier initializers. */
                 frame->phase = first ? LOOP_AFTER_INIT : LOOP_AFTER_UPDATE;
-                if (push_frame(g, step, env)) return;
-                goto done;
+                if (push_frame(g, step, env)) return 0;
+                goto close_and_pop;
             }
-            if (first ? contains_yield(step, NULL, 1) : (frame->loop_inputs & SUSPEND_UPDATE)) {
-                if (loop_operand(g, frame, step, first ? LOOP_AFTER_INIT : LOOP_AFTER_UPDATE)) return;
-                goto done;
+            if (first ? contains_yield_cached(state, step, 1) : (frame->loop_inputs & SUSPEND_UPDATE)) {
+                if (loop_operand(g, frame, step, first ? LOOP_AFTER_INIT : LOOP_AFTER_UPDATE)) return 0;
+                goto close_and_pop;
             }
             discard_expression(step, env);
-            if (env->aborted || env->flow != toad_FLOW_NORMAL) goto done;
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) goto close_and_pop;
         }
         if (frame->phase == LOOP_AFTER_INIT || frame->phase == LOOP_AFTER_UPDATE)
             toad_value_destroy(&frame->pending);
         if (node->type == TOAD_NODE_FOR && frame->scope &&
             (first || frame->phase == LOOP_AFTER_INIT) &&
-            !eval_for_bindings(node->data.for_loop.init, env, 0)) goto done;
+            !eval_for_bindings(node->data.for_loop.init, env, 0)) goto close_and_pop;
         if (frame->phase == LOOP_AFTER_TEST) {
             int keep = eval_value_truthy(frame->pending);
             toad_value_destroy(&frame->pending);
-            if (!keep) goto done;
+            if (!keep) goto close_and_pop;
         } else if (condition && (frame->loop_inputs & SUSPEND_TEST)) {
-            if (loop_operand(g, frame, condition, LOOP_AFTER_TEST)) return;
-            goto done;
-        } else if (condition && !eval_condition(condition, env)) goto done;
-        if (!eval_loop_tick(env)) goto done;
+            if (loop_operand(g, frame, condition, LOOP_AFTER_TEST)) return 0;
+            goto close_and_pop;
+        } else if (condition && !eval_condition(condition, env)) goto close_and_pop;
+        if (!eval_loop_tick(env)) goto close_and_pop;
     }
     frame->phase = LOOP_BODY;
-    if (push_frame(g, body, env)) return;
-done:
+    if (push_frame(g, body, env)) return 0;
+close_and_pop:
+    if (state->stackless_await && !env->aborted && !frame->iterator.exhausted &&
+        frame->iterator.values && frame->iterator.collection.type == TOAD_VAL_COROUTINE &&
+        eval_generator_is_async(frame->iterator.collection.data.coroutine.coro)) {
+        save_completion(frame);
+        toad_value_t req = async_request(frame->iterator.collection, TOAD_GEN_RETURN, empty, env);
+        if (!env->aborted && env->flow == toad_FLOW_NORMAL && is_awaitable_handle(req)) {
+            frame->phase = LOOP_FOR_AWAIT_CLOSE;
+            *out = gen_clone_value(req, caller);
+            toad_value_destroy(&req);
+            if (caller->aborted) { env->aborted = 1; return 0; }
+            return TOAD_STEP_AWAITING;
+        }
+        toad_value_destroy(&req);
+        restore_completion(frame);
+        frame->iterator.exhausted = 1;
+    }
     pop_frame(g, 0);
+    return 0;
 }
 
 static void complete_yield(toad_generator_frame_t *frame, toad_value_t value,
@@ -887,13 +1090,88 @@ static void complete_yield(toad_generator_frame_t *frame, toad_value_t value,
     }
 }
 
+static int step_await(toad_coroutine_t *g, toad_generator_frame_t *frame, const toad_node_t *site,
+                      toad_generator_action_t action, toad_value_t input,
+                      toad_env_t *caller, toad_value_t *out) {
+    toad_env_t *env = frame->active;
+    if (!frame->phase) {
+        toad_value_t value = toad_eval(site->data.function.args[0], env);
+        if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+            toad_value_destroy(&value);
+            pop_frame(g, 0);
+            return 0;
+        }
+        if (!is_awaitable_handle(value)) {
+            complete_yield(frame, value, TOAD_GEN_NEXT, env);
+            toad_value_destroy(&value);
+            pop_frame(g, 0);
+            return 0;
+        }
+        frame->phase = 1;
+        *out = gen_clone_value(value, caller);
+        toad_value_destroy(&value);
+        if (caller->aborted) {
+            env->aborted = 1;
+            pop_frame(g, 0);
+            return 0;
+        }
+        return TOAD_STEP_AWAITING;
+    }
+    complete_yield(frame, input, action, env);
+    pop_frame(g, 0);
+    return 0;
+}
+
 /* A delegated iterator receives subsequent input and abrupt completions.
  * The delegate's final return value completes the enclosing yield* expression. */
 static int step_yield(toad_coroutine_t *g, toad_generator_frame_t *frame, const toad_node_t *site,
                       toad_generator_action_t action, toad_value_t input,
                       toad_env_t *caller, toad_value_t *out) {
+    generator_t *state = (generator_t *)g;
     toad_env_t *env = frame->active;
     toad_value_t value = empty;
+    if (frame->phase == 2) {
+        /* Resumed after awaiting an AsyncHandle passed to `yield expr`. */
+        if (action == TOAD_GEN_THROW) {
+            complete_yield(frame, input, TOAD_GEN_THROW, env);
+            goto done;
+        }
+        if (action == TOAD_GEN_RETURN) {
+            complete_yield(frame, input, TOAD_GEN_RETURN, env);
+            goto done;
+        }
+        frame->phase = 1;
+        value = gen_clone_value(input, env);
+        goto emit_yield;
+    }
+    if (frame->phase == 3) {
+        /* Resumed after awaiting a delegated async generator step `{value, done}`. */
+        toad_iterator_t *it = &frame->iterator;
+        if (action == TOAD_GEN_THROW) {
+            it->exhausted = 1;
+            complete_yield(frame, input, TOAD_GEN_THROW, env);
+            goto done;
+        }
+        if (action == TOAD_GEN_RETURN) {
+            complete_yield(frame, input, TOAD_GEN_RETURN, env);
+            goto done;
+        }
+        const toad_value_t *done = toad_map_get_ptr(&input, "done");
+        const toad_value_t *val = toad_map_get_ptr(&input, "value");
+        if (!done || done->type != TOAD_VAL_BOOL || !val) {
+            it->exhausted = 1;
+            throw_error(env, site, "Invalid async generator result");
+            goto done;
+        }
+        if (!done->data.boolean) {
+            frame->phase = 1;
+            value = gen_clone_value(*val, env);
+            goto emit_yield;
+        }
+        it->exhausted = 1;
+        complete_yield(frame, *val, TOAD_GEN_NEXT, env);
+        goto done;
+    }
     if (!frame->phase) {
         if (site->data.yield_expr.value) value = toad_eval(site->data.yield_expr.value, env);
         if (env->aborted || env->flow != toad_FLOW_NORMAL) goto done;
@@ -912,17 +1190,40 @@ static int step_yield(toad_coroutine_t *g, toad_generator_frame_t *frame, const 
 
     toad_iterator_t *it = &frame->iterator;
     if (it->collection.type == TOAD_VAL_COROUTINE) {
+        if (state->stackless_await && eval_generator_is_async(it->collection.data.coroutine.coro)) {
+            toad_value_t req = async_request(it->collection, action, input, env);
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+                toad_value_destroy(&req);
+                goto done;
+            }
+            frame->phase = 3;
+            *out = gen_clone_value(req, caller);
+            toad_value_destroy(&req);
+            if (caller->aborted) { env->aborted = 1; return 0; }
+            return TOAD_STEP_AWAITING;
+        }
         int rc = eval_generator_advance(it->collection, action, input, env, &value);
         it->exhausted = rc <= 0;
         if (rc < 0) goto done;
         if (rc > 0) goto suspend;
-        if (eval_generator_is_async(g) && !eval_await_handle(&value, env)) goto done;
+        if (eval_generator_is_async(g)) {
+            if (state->stackless_await && is_async_handle(value)) {
+                frame->phase = 2;
+                /* Note: delegate finished with an AsyncHandle; await it before completing yield*. */
+                *out = gen_clone_value(value, caller);
+                toad_value_destroy(&value);
+                if (caller->aborted) { env->aborted = 1; return 0; }
+                return TOAD_STEP_AWAITING;
+            }
+            if (!state->stackless_await && !eval_await_handle(&value, env)) goto done;
+        }
         if (action == TOAD_GEN_THROW) action = TOAD_GEN_NEXT;
     } else if (action != TOAD_GEN_NEXT) {
         complete_yield(frame, input, action, env);
         goto done;
     } else {
-        int rc = eval_iterator_next(it, &value, env);
+        int rc = state->stackless_await ? eval_iterator_next_raw(it, &value, env)
+                                        : eval_iterator_next(it, &value, env);
         if (rc < 0) goto done;
         if (rc > 0) goto suspend;
     }
@@ -933,7 +1234,20 @@ done:
     return 0;
 
 suspend:
-    if (eval_generator_is_async(g) && !eval_await_handle(&value, env)) goto done;
+    if (eval_generator_is_async(g)) {
+        if (state->stackless_await) {
+            if (is_async_handle(value)) {
+                frame->phase = 2;
+                *out = gen_clone_value(value, caller);
+                toad_value_destroy(&value);
+                if (caller->aborted) { env->aborted = 1; return 0; }
+                return TOAD_STEP_AWAITING;
+            }
+        } else if (!eval_await_handle(&value, env)) {
+            goto done;
+        }
+    }
+emit_yield:
     if (site->data.yield_expr.delegate && !eval_loop_tick(env)) goto done;
     const toad_type_t *type = ((generator_t *)g)->contract;
     if (type && type->children &&
@@ -947,7 +1261,7 @@ suspend:
         env->aborted = 1;
         return 0;
     }
-    return 1;
+    return TOAD_STEP_YIELDED;
 }
 
 /* The RHS is evaluated once. Subsequent children are selected lazily by
@@ -978,6 +1292,9 @@ static void step_pattern(toad_coroutine_t *g, toad_generator_frame_t *frame) {
 
 static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, toad_value_t input,
                          toad_env_t *caller, toad_value_t *out) {
+    generator_t *state = (generator_t *)g;
+    int allow_await = state->stackless_await != 0;
+    int allow_yield = !state->is_async_fn;
     toad_gc_window_t window = toad_gc_begin(g->env);
     while (g->frames) {
         toad_generator_frame_t *frame = top(g);
@@ -987,16 +1304,38 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
             pop_frame(g, 0);
             continue;
         }
+        /* Resuming a stackless `return <AsyncHandle>` suspension. */
+        if (node->type == TOAD_NODE_FLOW && frame->phase == 2) {
+            if (action == TOAD_GEN_THROW) {
+                env->flow = toad_FLOW_THROW;
+                env->error_value = gen_clone_value(input, env);
+                env->error_line = node->line;
+                env->error_column = node->column;
+            } else {
+                env->flow = toad_FLOW_RETURN;
+                env->return_value = gen_clone_value(input, env);
+            }
+            action = TOAD_GEN_NEXT;
+            input = empty;
+            pop_frame(g, 0);
+            continue;
+        }
         if (node->type == TOAD_NODE_DESTRUCTURING_ASSIGNMENT &&
-            (frame->phase || contains_yield_cached((generator_t *)g, node->data.destructuring.targets, 1))) {
+            (frame->phase || contains_yield_cached(state, node->data.destructuring.targets, 1))) {
             step_pattern(g, frame);
             continue;
         }
-        const toad_node_t *site = frame->destination && node->type != TOAD_NODE_YIELD
-                                    ? NULL : eval_yield_site(node);
+        const toad_node_t *site = (frame->destination && node->type != TOAD_NODE_YIELD &&
+                                   !(allow_await && is_await_call(node)))
+                                    ? NULL : eval_suspend_site(node, allow_await, allow_yield);
         if (!frame->phase && !frame->expression) {
             if (!tick(env, node)) continue;
-            int direct = site && !contains_yield_cached((generator_t *)g, site->data.yield_expr.value, 1);
+            const toad_node_t *site_arg = NULL;
+            if (site) {
+                site_arg = site->type == TOAD_NODE_YIELD ? site->data.yield_expr.value
+                                                         : site->data.function.args[0];
+            }
+            int direct = site && !contains_yield_cached(state, site_arg, 1);
             if (!direct && !begin_expression(g, frame)) {
                 pop_frame(g, 0);
                 continue;
@@ -1034,10 +1373,15 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
                 pop_frame(g, 0);
                 continue;
             }
-            site = node->type == TOAD_NODE_YIELD ? node : NULL;
+            if (allow_yield && node->type == TOAD_NODE_YIELD) site = node;
+            else if (allow_await && is_await_call(node)) site = node;
+            else site = NULL;
         }
         if (site) {
-            if (step_yield(g, frame, site, action, input, caller, out)) return 1;
+            int st = site->type == TOAD_NODE_YIELD
+                         ? step_yield(g, frame, site, action, input, caller, out)
+                         : step_await(g, frame, site, action, input, caller, out);
+            if (st) return st;
             action = TOAD_GEN_NEXT;
             input = empty;
             continue;
@@ -1089,17 +1433,48 @@ static int run_generator(toad_coroutine_t *g, toad_generator_action_t action, to
             case TOAD_NODE_FOR:
             case TOAD_NODE_FOR_IN:
             case TOAD_NODE_WHILE:
-            case TOAD_NODE_DO_WHILE:
+            case TOAD_NODE_DO_WHILE: {
                 toad_gc_iteration(&window);
-                step_loop(g, frame, node);
+                int lrc = step_loop(g, frame, node, &action, &input, caller, out);
+                if (lrc) return lrc;
                 break;
+            }
             case TOAD_NODE_TRY_CATCH:
                 step_try(g, frame, node);
                 break;
+            case TOAD_NODE_FLOW:
+                if (allow_await && node->data.flow.type == toad_TOKEN_RETURN) {
+                    toad_value_t val = node->data.flow.value
+                                           ? toad_eval(node->data.flow.value, env)
+                                           : (state->is_async_fn ? toad_val_num(0.0) : empty);
+                    if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+                        toad_value_destroy(&val);
+                        pop_frame(g, 0);
+                        break;
+                    }
+                    if (is_async_handle(val)) {
+                        frame->phase = 2;
+                        *out = gen_clone_value(val, caller);
+                        toad_value_destroy(&val);
+                        if (caller->aborted) {
+                            env->aborted = 1;
+                            pop_frame(g, 0);
+                            break;
+                        }
+                        return TOAD_STEP_AWAITING;
+                    }
+                    env->return_value = val;
+                    env->flow = toad_FLOW_RETURN;
+                    pop_frame(g, 0);
+                    break;
+                }
+                discard_expression(node, env);
+                if (!node->data.flow.value && env->flow == toad_FLOW_RETURN)
+                    env->return_value = state->is_async_fn ? toad_val_num(0.0) : empty;
+                pop_frame(g, 0);
+                break;
             default:
                 discard_expression(node, env);
-                if (node->type == TOAD_NODE_FLOW && !node->data.flow.value &&
-                    env->flow == toad_FLOW_RETURN) env->return_value = empty;
                 pop_frame(g, 0);
                 break;
         }
@@ -1141,12 +1516,13 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
         snprintf(caller->error_msg, sizeof(caller->error_msg), "Generator recursion limit exceeded");
         return -1;
     }
-    const toad_type_t *annotation = ((generator_t *)g)->contract;
-    const toad_type_t *contract = annotation ? annotation->children : NULL;
-    const toad_type_t *returned = contract ? contract->next : NULL;
+    generator_t *state = (generator_t *)g;
+    const toad_type_t *annotation = state->contract;
+    const toad_type_t *contract = (!state->is_async_fn && annotation) ? annotation->children : NULL;
+    const toad_type_t *returned = state->is_async_fn ? annotation : (contract ? contract->next : NULL);
     toad_value_t sent = empty;
-    if (g->state == TOAD_CORO_SUSPENDED && action == TOAD_GEN_NEXT && returned && returned->next &&
-        input.type != TOAD_VAL_NULL) {
+    if (!state->is_async_fn && g->state == TOAD_CORO_SUSPENDED && action == TOAD_GEN_NEXT &&
+        returned && returned->next && input.type != TOAD_VAL_NULL) {
         const toad_type_t *type = returned->next;
         if (!toad_check_value(type, input, caller, g->body, "Generator input")) return -1;
         if (input.type == TOAD_VAL_VECTOR || input.type == TOAD_VAL_LIST ||
@@ -1175,11 +1551,28 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
     caller->curr_nodes = env->curr_nodes;
     if (suspended) g->state = TOAD_CORO_SUSPENDED;
     else {
-        toad_value_t result = env->flow == toad_FLOW_RETURN ? env->return_value : empty;
-        const toad_type_t *type = ((generator_t *)g)->contract;
-        if (!env->aborted && env->flow != toad_FLOW_THROW && type && type->children &&
-            type->children->next && !(action == TOAD_GEN_RETURN && result.type == TOAD_VAL_NULL))
-            toad_check_value(type->children->next, result, env, g->body, "Generator return value");
+        toad_value_t result = env->flow == toad_FLOW_RETURN
+                                  ? env->return_value
+                                  : (state->is_async_fn ? toad_val_num(0.0) : empty);
+        if (state->is_async_fn) {
+            if (!env->aborted && env->flow != toad_FLOW_THROW && returned) {
+                if (returned->kind == TOAD_TYPE_NAME && returned->name &&
+                    strcmp(returned->name, "void") == 0) {
+                    if (env->flow == toad_FLOW_RETURN) {
+                        toad_value_destroy(&env->return_value);
+                        env->return_value = empty;
+                    }
+                    result = empty;
+                } else {
+                    toad_check_value(returned, result, env, g->body, "Return value");
+                }
+            }
+        } else {
+            const toad_type_t *type = state->contract;
+            if (!env->aborted && env->flow != toad_FLOW_THROW && type && type->children &&
+                type->children->next && !(action == TOAD_GEN_RETURN && result.type == TOAD_VAL_NULL))
+                toad_check_value(type->children->next, result, env, g->body, "Generator return value");
+        }
         if (env->aborted || env->flow == toad_FLOW_THROW) {
             caller->aborted |= env->aborted;
             caller->error_line = env->error_line;
@@ -1192,13 +1585,111 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
             }
         } else {
             *out = toad_value_clone_to_env(result, caller);
-            if (!caller->aborted && !toad_materialize_elements(returned, out, caller))
+            if (!caller->aborted && returned &&
+                !(state->is_async_fn && returned->kind == TOAD_TYPE_NAME && returned->name &&
+                  strcmp(returned->name, "void") == 0) &&
+                !toad_materialize_elements(returned, out, caller))
                 toad_value_destroy(out);
         }
         finish_generator(g);
     }
     toad_generator_release(g);
     return caller->aborted || caller->flow != toad_FLOW_NORMAL ? -1 : suspended;
+}
+
+toad_value_t toad_async_coro_create(toad_value_t fn, toad_env_t *caller_env) {
+    if (!caller_env || fn.type != TOAD_VAL_FUNCTION || !fn.data.function.body ||
+        (fn.flags & TOAD_FUNC_FLAG_PROMISE_SETTLER) || toad_func_arg_count(fn) != 0)
+        return empty;
+    toad_node_t *body = fn.data.function.body;
+    toad_env_t *definition = fn.data.function.closure_env ? fn.data.function.closure_env : caller_env;
+    toad_env_t *frame = malloc(sizeof(*frame));
+    if (!frame) return throw_error(caller_env, body, "Cannot allocate async coroutine frame");
+    toad_env_init(frame);
+    frame->parent = definition;
+    frame->max_recursion = caller_env->max_recursion;
+    frame->max_loop_iterations = caller_env->max_loop_iterations;
+    frame->max_nodes = caller_env->max_nodes;
+    frame->max_external_value_bytes = caller_env->max_external_value_bytes;
+    frame->eval_node = caller_env->eval_node;
+    frame->exec_script_body = caller_env->exec_script_body;
+    frame->try_fast_expr = caller_env->try_fast_expr;
+    frame->try_fast_expr_user_data = caller_env->try_fast_expr_user_data;
+    frame->safe_point = caller_env->safe_point;
+    frame->safe_point_user_data = caller_env->safe_point_user_data;
+    frame->current_class = definition->current_class;
+    frame->current_method_is_static = definition->current_method_is_static;
+    frame->current_method_is_constructor = definition->current_method_is_constructor;
+    toad_env_retain(definition);
+
+    if (body->type == TOAD_NODE_BLOCK && body->data.block.has_var && !eval_hoist_vars(body, frame)) {
+        toad_env_release(definition);
+        toad_env_free(frame);
+        free(frame);
+        return throw_error(caller_env, body, "Cannot hoist async coroutine variables");
+    }
+
+    const toad_type_t *expected = NULL;
+    if (body->annotation) {
+        const toad_type_t *raw = body->data.block.is_async_body ? body->annotation->children
+                                                                : body->annotation;
+        if (raw) {
+            toad_type_t view = {0};
+            const toad_type_t *bound = toad_bind_contract(raw, frame, &frame->arena, &view);
+            if (bound == &view) bound = toad_type_copy(bound, &frame->arena);
+            expected = bound;
+        }
+    }
+
+    generator_t *state = calloc(1, sizeof(*state));
+    if (!state) {
+        toad_env_release(definition);
+        toad_env_free(frame);
+        free(frame);
+        return throw_error(caller_env, body, "Cannot allocate async coroutine");
+    }
+    state->is_async = 0;
+    state->is_async_fn = 1;
+    state->stackless_await = 1;
+    state->contract = expected;
+    if (fn.storage) {
+        mem_buffer_retain(fn.storage);
+        state->syntax_storage = fn.storage;
+    }
+    toad_coroutine_t *g = &state->header;
+    g->env = frame;
+    g->body = body;
+    g->ref_count = 1;
+    g->state = TOAD_CORO_CREATED;
+    if (!push_frame(g, body, frame)) {
+        if (state->syntax_storage) mem_buffer_release(state->syntax_storage);
+        toad_env_release(definition);
+        toad_env_free(frame);
+        free(frame);
+        free(g);
+        return empty;
+    }
+    if (!toad_env_track_generator(g)) {
+        pop_frame(g, 1);
+        if (state->syntax_storage) mem_buffer_release(state->syntax_storage);
+        toad_env_release(definition);
+        toad_env_free(frame);
+        free(frame);
+        free(g);
+        return throw_error(caller_env, body, "Cannot track async coroutine frame");
+    }
+    return (toad_value_t){.type = TOAD_VAL_COROUTINE, .ownership = TOAD_VALUE_OWNED,
+                          .data.coroutine.coro = g};
+}
+
+void toad_generator_set_stackless_await(toad_coroutine_t *g, int enabled) {
+    if (!g) return;
+    ((generator_t *)g)->stackless_await = enabled ? 1u : 0u;
+}
+
+toad_coro_step_status_t toad_coro_step(toad_coroutine_t *g, toad_generator_action_t action,
+                                       toad_value_t input, toad_env_t *caller, toad_value_t *out) {
+    return (toad_coro_step_status_t)generator_step(g, action, input, caller, out);
 }
 
 toad_value_t toad_generator_result(toad_coroutine_t *g, toad_generator_action_t action,

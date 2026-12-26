@@ -82,8 +82,18 @@ toad_value_t toad_promise_settler(toad_env_t *env, int64_t ticket, int reject);
 /* The scheduler owns the request and serializes it with prior resumes.
  * The engine borrows both inputs and returns an owned iterator result. */
 typedef enum { TOAD_GEN_NEXT, TOAD_GEN_RETURN, TOAD_GEN_THROW } toad_generator_action_t;
+typedef enum {
+    TOAD_STEP_ERROR = -1,
+    TOAD_STEP_DONE = 0,
+    TOAD_STEP_YIELDED = 1,
+    TOAD_STEP_AWAITING = 2
+} toad_coro_step_status_t;
 toad_value_t toad_generator_result(toad_coroutine_t *generator, toad_generator_action_t action,
                                    toad_value_t input, toad_env_t *env);
+toad_value_t toad_async_coro_create(toad_value_t fn, toad_env_t *caller_env);
+void toad_generator_set_stackless_await(toad_coroutine_t *generator, int enabled);
+toad_coro_step_status_t toad_coro_step(toad_coroutine_t *generator, toad_generator_action_t action,
+                                       toad_value_t input, toad_env_t *caller, toad_value_t *out);
 
 /* Shared engine/script implementation boundary. The initializer has already
  * executed. Consume its ownership exactly as an ordinary AST assignment does.

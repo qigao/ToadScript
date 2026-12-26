@@ -132,6 +132,7 @@ static int init_var_table(toad_var_table_t *vars, toad_frame_slot_t *slots) {
         vars->free_frame_count = 0;
         vars->map_cache = NULL;
         vars->call_cache = NULL;
+        vars->vm_scratch = NULL;
         return 1;
     }
     memset(vars, 0, sizeof(*vars));
@@ -1102,7 +1103,7 @@ int toad_seq_fast_call(toad_seq_fast_frame_t *sf, const toad_value_t *args, toad
     toad_var_table_t *vars = &sf->frame.vars;
     if (vars->count != sf->param_count || vars->captured || vars->map.initialized ||
         vars->writes || vars->generator || vars->object || vars->free_frames ||
-        vars->map_cache || vars->call_cache || local->funcs || local->modules ||
+        vars->map_cache || vars->call_cache || vars->vm_scratch || local->funcs || local->modules ||
         local->mod_cache || local->regex_ctx || local->next_closure ||
         !arena_empty ||
         (sf->param_count >= 1 && (sf->frame.slots[0].entry.cell ||
@@ -1135,7 +1136,7 @@ void toad_seq_fast_end(toad_seq_fast_frame_t *sf) {
         toad_var_table_t *vars = &sf->frame.vars;
         if (vars->count != sf->param_count || vars->captured || vars->map.initialized ||
             vars->writes || vars->generator || vars->object || vars->free_frames ||
-            vars->map_cache || vars->call_cache || local->funcs || local->modules ||
+            vars->map_cache || vars->call_cache || vars->vm_scratch || local->funcs || local->modules ||
             local->mod_cache || local->regex_ctx || local->next_closure ||
             local->arena.total_allocated || local->arena.oversize_head ||
             local->arena.recycle_head) {
@@ -1634,6 +1635,8 @@ static void toad_var_table_free(toad_var_table_t *vars, toad_release_state_t *st
     vars->map_cache = NULL;
     free(vars->call_cache);
     vars->call_cache = NULL;
+    free(vars->vm_scratch);
+    vars->vm_scratch = NULL;
     while (vars->free_frames) {
         toad_call_frame_t *next = (toad_call_frame_t *)vars->free_frames->env.parent;
         free(vars->free_frames);
@@ -2151,7 +2154,7 @@ static void release_frame_env(toad_env_t *parent, toad_call_frame_t *frame) {
     toad_var_table_t *vars = env->vars;
     if (vars && !vars->captured && !vars->map.initialized && !vars->writes &&
         !vars->generator && !vars->object && !vars->free_frames && !vars->map_cache &&
-        !vars->call_cache && !env->funcs && !env->modules && !env->mod_cache && !env->regex_ctx &&
+        !vars->call_cache && !vars->vm_scratch && !env->funcs && !env->modules && !env->mod_cache && !env->regex_ctx &&
         !env->next_closure &&
         !env->arena.total_allocated && !env->arena.oversize_head && !env->arena.recycle_head) {
         int fast = 1;

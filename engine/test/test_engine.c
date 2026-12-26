@@ -5,6 +5,7 @@
  */
 
 #include <toad/engine.h>
+#include <toad/detail/evaluation.h>
 #include <toad/module.h>
 #include "tinytest.h"
 #include <math.h>
@@ -3387,6 +3388,85 @@ suite("toad_grammar") {
                 toad_free(root);
                 toad_env_free(&env);
             }
+        }
+
+        it("steps stackless async coroutines across await, reject, finally, and return adoption") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_value_t h1 = toad_val_enum(vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE), vstr_from_cstr("h1"), 101, 0);
+            toad_value_t h2 = toad_val_enum(vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE), vstr_from_cstr("h2"), 202, 0);
+            toad_value_t h3 = toad_val_enum(vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE), vstr_from_cstr("h3"), 303, 0);
+            toad_env_set(&env, "h1", h1);
+            toad_env_set(&env, "h2", h2);
+            toad_env_set(&env, "h3", h3);
+            toad_env_set(&env, "log", toad_val_int(0));
+
+            const char *src =
+                "let fn = () => {\n"
+                "  let a = (await h1) + (await 2);\n"
+                "  try {\n"
+                "    await h2;\n"
+                "    log = 999;\n"
+                "  } catch (e) {\n"
+                "    log = e;\n"
+                "  } finally {\n"
+                "    log = log + 1;\n"
+                "  }\n"
+                "  if (a > 0) return h3;\n"
+                "  return 0;\n"
+                "};\n"
+                "fn;\n";
+            char err[256] = {0};
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t fn = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            check_equal(fn.type, TOAD_VAL_FUNCTION);
+
+            toad_value_t coro_val = toad_async_coro_create(fn, &env);
+            check_equal(coro_val.type, TOAD_VAL_COROUTINE);
+            toad_coroutine_t *co = coro_val.data.coroutine.coro;
+            toad_value_destroy(&fn);
+
+            toad_value_t out = { .type = TOAD_VAL_NULL };
+            toad_value_t nul = { .type = TOAD_VAL_NULL };
+            /* Step 1: suspends at await h1 */
+            check_equal((int)toad_coro_step(co, TOAD_GEN_NEXT, nul, &env, &out), (int)TOAD_STEP_AWAITING);
+            check_equal(out.type, TOAD_VAL_ENUM);
+            check_equal(out.data.enum_val.value, (int64_t)101);
+            toad_value_destroy(&out);
+
+            /* Step 2: resume h1 -> 40; await 2 resolves inline; suspends at await h2 */
+            check_equal((int)toad_coro_step(co, TOAD_GEN_NEXT, toad_val_int(40), &env, &out), (int)TOAD_STEP_AWAITING);
+            check_equal(out.type, TOAD_VAL_ENUM);
+            check_equal(out.data.enum_val.value, (int64_t)202);
+            toad_value_destroy(&out);
+
+            /* Step 3: reject h2 with 7 -> catch sets log=7, finally sets log=8; suspends at return h3 */
+            check_equal((int)toad_coro_step(co, TOAD_GEN_THROW, toad_val_int(7), &env, &out), (int)TOAD_STEP_AWAITING);
+            check_equal(out.type, TOAD_VAL_ENUM);
+            check_equal(out.data.enum_val.value, (int64_t)303);
+            toad_value_destroy(&out);
+
+            /* Step 4: resolve h3 -> 55 -> completes with 55 */
+            check_equal((int)toad_coro_step(co, TOAD_GEN_NEXT, toad_val_int(55), &env, &out), (int)TOAD_STEP_DONE);
+            check_equal(value_to_double(out), 55.0);
+            check_equal(value_to_double(toad_env_get(&env, "log")), 8.0);
+            toad_value_destroy(&out);
+            toad_value_destroy(&coro_val);
+
+            /* Also verify mid-suspension discard does not leak */
+            fn = toad_eval(root, &env);
+            coro_val = toad_async_coro_create(fn, &env);
+            toad_value_destroy(&fn);
+            check_equal((int)toad_coro_step(coro_val.data.coroutine.coro, TOAD_GEN_NEXT, nul, &env, &out),
+                        (int)TOAD_STEP_AWAITING);
+            toad_value_destroy(&out);
+            toad_value_destroy(&coro_val);
+
+            toad_free(root);
+            toad_env_free(&env);
         }
     }
 }

@@ -85,6 +85,10 @@ static int iterator_value(toad_iterator_t *it, toad_value_t *out, toad_env_t *en
     return 0;
 }
 
+int eval_iterator_next_raw(toad_iterator_t *it, toad_value_t *out, toad_env_t *env) {
+    return iterator_value(it, out, env);
+}
+
 int eval_iterator_next(toad_iterator_t *it, toad_value_t *out, toad_env_t *env) {
     int rc = iterator_value(it, out, env);
     if (rc > 0 && it->values == TOAD_FOR_AWAIT && !eval_await_handle(out, env)) return -1;

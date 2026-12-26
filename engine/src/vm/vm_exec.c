@@ -936,15 +936,35 @@ static VM_NOINLINE void vm_report_call_param_error(
     }
 }
 
+typedef struct {
+    toad_reg_t reg_stack[TOAD_VM_STACK_REGS];
+    vm_call_info_t call_stack[TOAD_VM_MAX_CALL_DEPTH];
+    vm_resolved_fn_t resolved[TOAD_VM_MAX_CALLS];
+    toad_vm_field_binding_t field_pool[TOAD_VM_FIELD_POOL_CAP];
+    toad_instance_t *field_inst_pool[TOAD_VM_FIELD_POOL_CAP];
+    uint8_t prop_getter_pool[TOAD_VM_FIELD_POOL_CAP];
+    uint8_t prop_setter_pool[TOAD_VM_FIELD_POOL_CAP];
+    vm_upval_binding_t upval_pool[TOAD_VM_UPVAL_POOL_CAP];
+    toad_func_t closure_funcs[TOAD_VM_CLOSURE_POOL_CAP];
+    toad_var_entry_t *ext_slots[TOAD_VM_MAX_EXT_VARS];
+    toad_reg_t init_vals[TOAD_VM_MAX_EXT_VARS];
+    uint8_t ext_prim[TOAD_VM_MAX_EXT_VARS];
+    toad_instance_t *objs[TOAD_VM_MAX_OBJS];
+    uint8_t obj_has_contract[TOAD_VM_MAX_OBJS];
+    vm_vec_view_t vecs[TOAD_VM_MAX_VECS];
+    uint8_t in_use;
+} vm_exec_scratch_t;
+
 static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
                                toad_instance_t *root_instance,
                                int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
                                vm_seq_batch_t *seq,
+                               vm_exec_scratch_t *sc,
                                toad_vm_ephemeral_chunk_t **closure_pool_out,
                                toad_env_t *env, toad_value_t *out) {
     /* 0. Hoist outer OOP instance variables (loop chunks only) before call graph binding. */
-    toad_instance_t *objs[TOAD_VM_MAX_OBJS];
-    uint8_t obj_has_contract[TOAD_VM_MAX_OBJS];
+    toad_instance_t **objs = sc->objs;
+    uint8_t *obj_has_contract = sc->obj_has_contract;
     if (root_chunk->num_objs > 0) {
         toad_env_t *cap_root = toad_capture_root(env);
         const toad_var_table_t *root_vars = cap_root ? (const toad_var_table_t *)cap_root->vars : NULL;
@@ -970,13 +990,13 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         }
     }
 
-    vm_resolved_fn_t resolved[TOAD_VM_MAX_CALLS];
-    toad_vm_field_binding_t field_pool[TOAD_VM_FIELD_POOL_CAP];
-    toad_instance_t *field_inst_pool[TOAD_VM_FIELD_POOL_CAP];
-    uint8_t prop_getter_pool[TOAD_VM_FIELD_POOL_CAP];
-    uint8_t prop_setter_pool[TOAD_VM_FIELD_POOL_CAP];
-    vm_upval_binding_t upval_pool[TOAD_VM_UPVAL_POOL_CAP];
-    toad_func_t closure_funcs[TOAD_VM_CLOSURE_POOL_CAP];
+    vm_resolved_fn_t *resolved = sc->resolved;
+    toad_vm_field_binding_t *field_pool = sc->field_pool;
+    toad_instance_t **field_inst_pool = sc->field_inst_pool;
+    uint8_t *prop_getter_pool = sc->prop_getter_pool;
+    uint8_t *prop_setter_pool = sc->prop_setter_pool;
+    vm_upval_binding_t *upval_pool = sc->upval_pool;
+    toad_func_t *closure_funcs = sc->closure_funcs;
     uint8_t upval_used = 0;
     uint8_t resolved_count = 0;
     if (!vm_resolve_call_graph(root_chunk, root_func, root_instance, objs, obj_has_contract, env,
@@ -986,7 +1006,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         return 0;
 
     /* 1. Validate & hoist vector bindings (loop chunks only). */
-    vm_vec_view_t vecs[TOAD_VM_MAX_VECS];
+    vm_vec_view_t *vecs = sc->vecs;
     if (root_chunk->num_vecs > 0) {
         toad_env_t *cap_root = toad_capture_root(env);
         const toad_var_table_t *root_vars = cap_root ? (const toad_var_table_t *)cap_root->vars : NULL;
@@ -1010,10 +1030,10 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
     }
 
     /* 2. Prepare flat register stack and hoist outer scalar bindings or function args. */
-    toad_reg_t reg_stack[TOAD_VM_STACK_REGS];
-    toad_var_entry_t *ext_slots[TOAD_VM_MAX_EXT_VARS];
-    toad_reg_t init_vals[TOAD_VM_MAX_EXT_VARS];
-    uint8_t ext_prim[TOAD_VM_MAX_EXT_VARS];
+    toad_reg_t *const reg_stack = sc->reg_stack;
+    toad_var_entry_t **ext_slots = sc->ext_slots;
+    toad_reg_t *init_vals = sc->init_vals;
+    uint8_t *ext_prim = sc->ext_prim;
 
     if (entry_is_func) {
         if (entry_argc != root_chunk->param_count) return 0;
@@ -1172,7 +1192,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         }
     }
 
-    vm_call_info_t call_stack[TOAD_VM_MAX_CALL_DEPTH];
+    vm_call_info_t *const call_stack = sc->call_stack;
     uint32_t call_depth = 0;
 
     uint8_t cur_fn_id = 0;
@@ -2535,11 +2555,35 @@ static int vm_run_engine(const toad_bc_chunk_t *root_chunk, toad_func_t *root_fu
                          int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
                          vm_seq_batch_t *seq,
                          toad_env_t *env, toad_value_t *out) {
+    toad_env_t *root_env = env;
+    while (root_env->parent) root_env = root_env->parent;
+    toad_var_table_t *rvars = (toad_var_table_t *)root_env->vars;
+
+    vm_exec_scratch_t *sc = NULL;
+    int owned_scratch = 0;
+    if (rvars) {
+        sc = (vm_exec_scratch_t *)rvars->vm_scratch;
+        if (!sc) {
+            sc = (vm_exec_scratch_t *)malloc(sizeof(*sc));
+            if (!sc) return 0;
+            sc->in_use = 0;
+            rvars->vm_scratch = sc;
+        }
+    }
+    if (!sc || sc->in_use) {
+        sc = (vm_exec_scratch_t *)malloc(sizeof(*sc));
+        if (!sc) return 0;
+        owned_scratch = 1;
+    }
+    sc->in_use = 1;
+
     toad_vm_ephemeral_chunk_t *closure_pool = NULL;
     int rc = vm_run_engine_inner(root_chunk, root_func, root_instance,
                                  entry_is_func, entry_argc, entry_args,
-                                 seq, &closure_pool, env, out);
+                                 seq, sc, &closure_pool, env, out);
     if (VM_UNLIKELY(closure_pool != NULL)) free(closure_pool);
+    if (VM_UNLIKELY(owned_scratch)) free(sc);
+    else sc->in_use = 0;
     return rc;
 }
 
