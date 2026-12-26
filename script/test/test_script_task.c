@@ -282,4 +282,112 @@ suite("Toad Executor tasks") {
     check_true(toad_script_task_failed_count(ctx) >= (size_t)1);
     toad_script_free(ctx);
   }
+
+  it("preserves deferred combinator microtask order, cancellation, and host flush") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "ran = 0; log = 0;"
+            "p1 = Promise.resolve(1).then(x => { ran = ran + 1; log = log * 10 + x; return x; });"
+            "before_await = ran;"
+            "p2 = Promise.resolve(2).then(x => { ran = ran + 1; log = log * 10 + x; return x + 10; });"
+            "v2 = await p2;"
+            "after_p2_log = log;"
+            "v1 = await p1;"
+            "cancel_ready = Promise.resolve(9).then(x => { ran = ran + 100; return x; });"
+            "cancelled_ready = task.cancel(cancel_ready);"
+            "ready_err = 0;"
+            "try { await cancel_ready; } catch (e) { ready_err = 1; }"
+            "let finish = null;"
+            "pending = new Promise(r => { finish = r; });"
+            "chained = pending.then(x => { ran = ran + 100; return x; });"
+            "cancelled_wait = task.cancel(chained);"
+            "finish(7);"
+            "wait_err = 0;"
+            "try { await chained; } catch (e) { wait_err = 1; }"
+            "bg = 0;"
+            "bg_promise = Promise.resolve(5).then(x => { bg = x; return x; });"),
+        0);
+    check_equal(toad_script_get_num(ctx, "before_await"), 0.0);
+    check_equal(toad_script_get_num(ctx, "v2"), 12.0);
+    check_equal(toad_script_get_num(ctx, "after_p2_log"), 12.0);
+    check_equal(toad_script_get_num(ctx, "v1"), 1.0);
+    check_equal(toad_script_get_num(ctx, "ran"), 2.0);
+    check_equal(toad_script_get_num(ctx, "cancelled_ready"), 1.0);
+    check_equal(toad_script_get_num(ctx, "ready_err"), 1.0);
+    check_equal(toad_script_get_num(ctx, "cancelled_wait"), 1.0);
+    check_equal(toad_script_get_num(ctx, "wait_err"), 1.0);
+    wait_for_tasks(ctx);
+    check_equal(toad_script_task_active_count(ctx), (size_t)0);
+    check_equal(toad_script_get_num(ctx, "bg"), 5.0);
+    toad_script_free(ctx);
+  }
+
+  it("preserves escaped zero-alloc Promise resolvers across separate runs") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "let res_fn = null; let rej_fn = null;"
+            "p_ok = new Promise((r, j) => { res_fn = r; });"
+            "p_err = new Promise((r, j) => { rej_fn = j; });"
+            "p_empty = new Promise(r => { r(); });"
+            "is_fn = typeof(res_fn) == 'function' && typeof(rej_fn) == 'function';"),
+        0);
+    check_equal(
+        toad_script_run(
+            ctx,
+            "res_fn(42); rej_fn('boom');"
+            "ok_val = await p_ok;"
+            "empty_is_null = (await p_empty) == null;"
+            "err_caught = 0;"
+            "try { await p_err; } catch (e) { err_caught = e == 'boom'; }"),
+        0);
+    check_equal(toad_script_get_num(ctx, "is_fn"), 1.0);
+    check_equal(toad_script_get_num(ctx, "ok_val"), 42.0);
+    check_equal(toad_script_get_num(ctx, "empty_is_null"), 1.0);
+    check_equal(toad_script_get_num(ctx, "err_caught"), 1.0);
+    toad_script_free(ctx);
+  }
+
+  it("rejects self-await and task errors inside inline continuations and distinguishes settlers") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "class Box { constructor(v) { this.v = v; } }"
+            "let eq1 = 0; let eq2 = 0; let eq3 = 0; let r1 = null; let r2 = null;"
+            "let pa = new Promise((res, rej) => { eq1 = (res === rej) ? 1 : 0; eq3 = (res === res) ? 1 : 0; r1 = res; res(1); });"
+            "let pb = new Promise((res, rej) => { r2 = res; res(2); });"
+            "eq2 = (r1 === r2) ? 1 : 0;"
+            "await pa; await pb;"
+            "let p1 = null;"
+            "p1 = Promise.resolve(1).then(() => p1);"
+            "let p2 = Promise.resolve(2).then(() => 2);"
+            "v2 = await p2;"
+            "self_err = 0;"
+            "try { await p1; } catch (e) { self_err = 1; }"
+            "task_err = 0;"
+            "try { await Promise.resolve(1).then(() => task.status(0)); } catch (e) { task_err = 1; }"
+            "let p3 = Promise.resolve(1).then(x => x + 1);"
+            "mid_eq = (new Box(40) === await p3) ? 1 : 0;"
+            "after_ok = 1;"),
+        0);
+    check_equal(toad_script_get_num(ctx, "eq1"), 0.0);
+    check_equal(toad_script_get_num(ctx, "eq2"), 0.0);
+    check_equal(toad_script_get_num(ctx, "eq3"), 1.0);
+    check_equal(toad_script_get_num(ctx, "v2"), 2.0);
+    check_equal(toad_script_get_num(ctx, "self_err"), 1.0);
+    check_equal(toad_script_get_num(ctx, "task_err"), 1.0);
+    check_equal(toad_script_get_num(ctx, "mid_eq"), 0.0);
+    check_equal(toad_script_get_num(ctx, "after_ok"), 1.0);
+    toad_script_free(ctx);
+  }
 }

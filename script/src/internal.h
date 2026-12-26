@@ -191,6 +191,7 @@ int ts_context_is_owner_thread(const toad_script_ctx_t *ctx);
 void ts_env_lock(toad_script_ctx_t *ctx);
 void ts_env_unlock(toad_script_ctx_t *ctx);
 size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx);
+size_t ts_env_suspend_unlock_no_flush(toad_script_ctx_t *ctx);
 void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth);
 int ts_executor_ensure_capacity(toad_script_ctx_t *ctx, size_t required_capacity);
 

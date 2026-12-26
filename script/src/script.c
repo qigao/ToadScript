@@ -55,13 +55,14 @@ void ts_env_unlock(toad_script_ctx_t *ctx) {
   if (atomic_load_explicit(&ctx->env_lock_owner, memory_order_relaxed) != self ||
       ctx->env_lock_depth == 0)
     return;
+  if (ctx->env_lock_depth == 1) ts_task_flush_ready(ctx);
   if (--ctx->env_lock_depth == 0) {
     atomic_store_explicit(&ctx->env_lock_owner, NULL, memory_order_relaxed);
     sync_mutex_unlock(&ctx->env_mutex);
   }
 }
 
-size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx) {
+size_t ts_env_suspend_unlock_no_flush(toad_script_ctx_t *ctx) {
   const void *self;
   size_t depth;
   if (!ctx || !ctx->env_mutex_initialized) return 0;
@@ -73,6 +74,17 @@ size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx) {
   atomic_store_explicit(&ctx->env_lock_owner, NULL, memory_order_relaxed);
   sync_mutex_unlock(&ctx->env_mutex);
   return depth;
+}
+
+size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx) {
+  const void *self;
+  if (!ctx || !ctx->env_mutex_initialized) return 0;
+  self = ts_context_current_thread_token();
+  if (atomic_load_explicit(&ctx->env_lock_owner, memory_order_relaxed) != self ||
+      ctx->env_lock_depth == 0)
+    return 0;
+  ts_task_flush_ready(ctx);
+  return ts_env_suspend_unlock_no_flush(ctx);
 }
 
 void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth) {

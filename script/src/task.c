@@ -66,10 +66,13 @@ typedef struct ts_promise_group_s {
   size_t pending;
   size_t winner;
   int waiting;
+  int inline_alloc;
   coro_executor_await_t wakeup;
   toad_value_t input;
   toad_node_t *site; /* Constructor result or per-branch callback types, owned by env. */
-  struct ts_task_job_s *sources[];
+  struct ts_task_job_s *owner;
+  struct ts_task_job_s *inline_source;
+  struct ts_task_job_s **sources;
 } ts_promise_group_t;
 
 typedef struct ts_task_job_s {
@@ -84,6 +87,8 @@ typedef struct ts_task_job_s {
   int native_failed;
   int auto_release;
   int async_claimed;
+  int deferred_wait;
+  int deferred_ready;
   int64_t executor_for; /* Ticket of the constructor owning this async body. */
   ts_promise_group_t *promise;
   ts_promise_group_t *subscriber;
@@ -91,6 +96,7 @@ typedef struct ts_task_job_s {
    * waits for its predecessor. Only the head may await a nested task. */
   struct ts_task_job_s *previous_resume, *next_resume;
   struct ts_task_job_s *waiting_on, *scan_next;
+  struct ts_task_job_s *ready_next;
   size_t subscription_index;
   int env_initialized;
   size_t readers;
@@ -99,6 +105,7 @@ typedef struct ts_task_job_s {
   toad_value_t callback;
   toad_value_t result;
   toad_env_t env;
+  ts_promise_group_t inline_promise;
   ts_task_completion_fn completion;
   void *completion_arg;
   char error[TS_TASK_ERROR_SIZE];
@@ -109,10 +116,14 @@ struct ts_task_scheduler_s {
   sync_mutex_t mutex;
   sync_cond_t changed;
   ts_task_job_t *jobs;
+  ts_task_job_t *ready_head;
+  ts_task_job_t *ready_tail;
   size_t capacity;
   size_t active_count;
+  size_t cond_waiters;
   int64_t next_id;
   int closing;
+  atomic_int has_ready;
 };
 
 static SALTS_THREAD_LOCAL ts_task_job_t *ts_task_current_job;
@@ -166,6 +177,10 @@ static ts_task_job_t *current_job(toad_script_ctx_t *ctx) {
 toad_env_t *ts_task_execution_env(toad_script_ctx_t *ctx) {
   ts_task_job_t *job = current_job(ctx);
   return job && job->env_initialized ? &job->env : &ctx->env;
+}
+
+const void *toad_script_current_task_token(void) {
+  return (const void *)ts_task_current_job;
 }
 
 static toad_value_t fail_task(toad_script_ctx_t *ctx, toad_script_error_code_t code,
@@ -298,11 +313,63 @@ typedef struct {
   ts_task_job_t *deferred;
 } ts_task_cancel_t;
 
+static void push_ready_locked(ts_task_scheduler_t *s, ts_task_job_t *j) {
+  j->deferred_ready = 1;
+  j->ready_next = NULL;
+  if (s->ready_tail) s->ready_tail->ready_next = j;
+  else s->ready_head = j;
+  s->ready_tail = j;
+  atomic_store_explicit(&s->has_ready, 1, memory_order_release);
+}
+
+static ts_task_job_t *pop_ready_locked(ts_task_scheduler_t *s) {
+  ts_task_job_t *j = s->ready_head;
+  if (!j) return NULL;
+  s->ready_head = j->ready_next;
+  if (!s->ready_head) {
+    s->ready_tail = NULL;
+    atomic_store_explicit(&s->has_ready, 0, memory_order_release);
+  }
+  j->ready_next = NULL;
+  j->deferred_ready = 0;
+  return j;
+}
+
+static void unlink_ready_locked(ts_task_scheduler_t *s, ts_task_job_t *target) {
+  ts_task_job_t *prev = NULL;
+  ts_task_job_t *cur = s->ready_head;
+  while (cur) {
+    if (cur == target) {
+      if (prev) prev->ready_next = cur->ready_next;
+      else s->ready_head = cur->ready_next;
+      if (s->ready_tail == cur) s->ready_tail = prev;
+      cur->ready_next = NULL;
+      cur->deferred_ready = 0;
+      if (!s->ready_head) atomic_store_explicit(&s->has_ready, 0, memory_order_release);
+      return;
+    }
+    prev = cur;
+    cur = cur->ready_next;
+  }
+}
+
+static int promise_is_combinator(ts_promise_kind_t kind) {
+  return kind == TS_PROMISE_THEN || kind == TS_PROMISE_CATCH || kind == TS_PROMISE_FINALLY ||
+         kind == TS_PROMISE_ALL || kind == TS_PROMISE_SETTLED || kind == TS_PROMISE_RACE ||
+         kind == TS_PROMISE_ANY;
+}
+
 static int request_cancel_locked(ts_task_job_t *j, ts_task_cancel_t *signal) {
   if (!j || j->state == TS_TASK_EMPTY || j->state == TS_TASK_RELEASING || terminal(j->state) ||
       j->cancelled) return SALTS_EALREADY;
   j->cancelled = 1;
-  if (j->state == TS_TASK_DEFERRED) signal->deferred = j;
+  if (j->deferred_ready) {
+    unlink_ready_locked(j->scheduler, j);
+    signal->deferred = j;
+  } else if (j->state == TS_TASK_DEFERRED) {
+    j->deferred_wait = 0;
+    signal->deferred = j;
+  }
   if (j->state != TS_TASK_RESERVED) j->state = TS_TASK_CANCELLING;
   if (j->await_active) {
     signal->handle = j->await_handle;
@@ -444,7 +511,7 @@ static void release_promise(ts_task_job_t *j, int consume) {
   sync_mutex_unlock(&s->mutex);
   if (wake) (void)coro_executor_await_complete(s->ctx->executor, wakeup, SALTS_OK);
   toad_value_destroy(&g->input);
-  free(g);
+  if (!g->inline_alloc) free(g);
 }
 
 /* A resolver outlives the call frame and may outlive its task. Only the
@@ -607,12 +674,22 @@ static int prepare_promise(ts_task_job_t *j, const ts_promise_spec_t *spec) {
     return -1;
   }
   size_t bytes = sizeof(ts_promise_group_t) + count * sizeof(ts_task_job_t *);
-  ts_promise_group_t *g = calloc(1, bytes);
-  if (!g) {
-    async_throw(spec->caller, "Promise: cannot allocate aggregate");
-    return -1;
+  ts_promise_group_t *g;
+  if (count <= 1) {
+    g = &j->inline_promise;
+    memset(g, 0, sizeof(*g));
+    g->inline_alloc = 1;
+    g->sources = &g->inline_source;
+  } else {
+    g = calloc(1, bytes);
+    if (!g) {
+      async_throw(spec->caller, "Promise: cannot allocate aggregate");
+      return -1;
+    }
+    g->sources = (ts_task_job_t **)(g + 1);
   }
   j->promise = g;
+  g->owner = j;
   g->kind = spec->kind;
   g->bytes = bytes + retained;
   g->count = count;
@@ -969,11 +1046,15 @@ static void cancel_task(void *arg, int status) {
   ts_task_current_job = NULL;
 }
 
+static int enqueue_task(ts_task_job_t *j);
+
 static void task_finalize(void *arg) {
   ts_task_job_t *j = (ts_task_job_t *)arg;
   if (!j || !j->scheduler) return;
   ts_task_scheduler_t *s = j->scheduler;
+  int on_executor = s->ctx->executor && coro_executor_current() == s->ctx->executor;
   coro_executor_await_t wakeup = {0};
+  ts_task_job_t *enqueue_owner = NULL;
   int wake = 0;
 
   sync_mutex_lock(&s->mutex);
@@ -996,15 +1077,29 @@ static void task_finalize(void *arg) {
   if (g) {
     --g->pending;
     promise_observe_locked(g, j->subscription_index, j->state == TS_TASK_COMPLETED);
-    if (g->waiting && promise_ready_locked(g)) {
-      g->waiting = 0;
-      wakeup = g->wakeup;
-      wake = 1;
+    if (promise_ready_locked(g)) {
+      if (g->waiting) {
+        g->waiting = 0;
+        wakeup = g->wakeup;
+        wake = 1;
+      } else if (g->owner && g->owner->deferred_wait && !g->owner->cancelled && !s->closing &&
+                 !atomic_load_explicit(&s->ctx->closing, memory_order_acquire)) {
+        g->owner->deferred_wait = 0;
+        g->owner->state = TS_TASK_SCHEDULED;
+        if (!on_executor) push_ready_locked(s, g->owner);
+        else enqueue_owner = g->owner;
+      }
     }
   }
-  if (j->id < 0) sync_cond_broadcast(&s->changed);
+  if (j->id < 0 && s->cond_waiters > 0) sync_cond_broadcast(&s->changed);
   sync_mutex_unlock(&s->mutex);
   if (wake) (void)coro_executor_await_complete(s->ctx->executor, wakeup, SALTS_OK);
+  if (enqueue_owner && enqueue_task(enqueue_owner) != SALTS_OK) {
+    enqueue_owner->native_failed = 1;
+    copy_error(enqueue_owner->error, sizeof(enqueue_owner->error),
+               "Promise: executor rejected continuation");
+    finish_inline(enqueue_owner, 0);
+  }
 }
 
 static int enqueue_task(ts_task_job_t *j) {
@@ -1016,12 +1111,41 @@ static int enqueue_task(ts_task_job_t *j) {
  * particular race([p, value]) must respect a resolver called just above it. */
 static void finish_inline(ts_task_job_t *j, int cancelled) {
   if (!cancelled && !j->native_failed) {
+    ts_task_job_t *prev_job = ts_task_current_job;
+    ts_task_current_job = j;
+    j->env.aborted = 0;
+    j->env.flow = toad_FLOW_NORMAL;
+    j->env.curr_nodes = 0;
+    j->env.curr_loop_iterations = 0;
+    j->env.curr_recursion = 0;
+    j->env.error_msg[0] = '\0';
     j->result = run_promise(j);
+    ts_task_current_job = prev_job;
     release_promise(j, 1);
     check_task_quota(j);
   }
   finish(j, cancelled);
   task_finalize(j);
+}
+
+void ts_task_flush_ready(toad_script_ctx_t *c) {
+  ts_task_scheduler_t *s = c ? c->task_scheduler : NULL;
+  if (!s || !atomic_load_explicit(&s->has_ready, memory_order_acquire)) return;
+  for (;;) {
+    sync_mutex_lock(&s->mutex);
+    if (s->closing || atomic_load_explicit(&c->closing, memory_order_acquire)) {
+      sync_mutex_unlock(&s->mutex);
+      return;
+    }
+    ts_task_job_t *j = pop_ready_locked(s);
+    sync_mutex_unlock(&s->mutex);
+    if (!j) return;
+    if (enqueue_task(j) != SALTS_OK) {
+      j->native_failed = 1;
+      copy_error(j->error, sizeof(j->error), "Promise: executor rejected continuation");
+      finish_inline(j, 0);
+    }
+  }
 }
 
 static void publish_settlement(ts_task_job_t *j, int wait) {
@@ -1102,17 +1226,29 @@ static int spawn_task(toad_script_ctx_t *c, toad_value_t cb, ts_task_completion_
     goto rollback;
   }
 
+  int on_executor = c->executor && coro_executor_current() == c->executor;
   sync_mutex_lock(&s->mutex);
   j->env_initialized = 1;
-  int deferred = promise && j->promise->kind == TS_PROMISE_PENDING;
+  int combinator = promise && promise_is_combinator(j->promise->kind);
+  int deferred_pending = promise && j->promise->kind == TS_PROMISE_PENDING;
+  int deferred_wait = combinator && !promise_ready_locked(j->promise);
+  int deferred_ready = combinator && !deferred_wait && !on_executor;
   int ready = promise && (promise->kind == TS_PROMISE_RESOLVE ||
                            promise->kind == TS_PROMISE_REJECT ||
                            (promise->kind == TS_PROMISE_PENDING && promise_ready_locked(j->promise)));
   int cancelled = j->cancelled;
-  if (!cancelled) j->state = deferred ? TS_TASK_DEFERRED : TS_TASK_SCHEDULED;
+  if (!cancelled) {
+    if (deferred_pending || deferred_wait) {
+      j->state = TS_TASK_DEFERRED;
+      j->deferred_wait = deferred_wait;
+    } else {
+      j->state = TS_TASK_SCHEDULED;
+      if (deferred_ready) push_ready_locked(s, j);
+    }
+  }
   sync_mutex_unlock(&s->mutex);
 
-  if (cancelled || ready || deferred) {
+  if (cancelled || ready || deferred_pending || deferred_wait || deferred_ready) {
     if (cancelled || ready) finish_inline(j, cancelled);
     return 0;
   }
@@ -1326,7 +1462,7 @@ static toad_value_t fn_yield(size_t n, toad_value_t *a, toad_env_t *e, void *d) 
   (void)a;
   (void)e;
   if (n) return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.yield: expected no arguments");
-  if (!j)
+  if (!j || !c->executor || coro_executor_current() != c->executor)
     return fail_task(c, TOAD_SCRIPT_ERROR_STATE,
                      "task.yield: may only be called from task.spawn callback");
   if (is_cancelled(j)) return fail_task(c, TOAD_SCRIPT_ERROR_CANCELLED, "task was cancelled");
@@ -1350,7 +1486,7 @@ static toad_value_t fn_sleep(size_t n, toad_value_t *a, toad_env_t *e, void *d) 
   if (n != 1 || as_u64(a[0], &ms) || ms > TS_TASK_MAX_SLEEP_MS)
     return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT,
                      "task.sleep: expected milliseconds between 0 and 4294967294");
-  if (!j)
+  if (!j || !c->executor || coro_executor_current() != c->executor)
     return fail_task(c, TOAD_SCRIPT_ERROR_STATE,
                      "task.sleep: may only be called from task.spawn callback");
   rc = wait_for(j, (uint32_t)ms);
@@ -1454,13 +1590,33 @@ toad_value_t ts_async_await(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_
       return async_throw(env, "await: task wait interrupted");
     }
   } else if (target->in_flight) {
-    ctx->waiting_for_async = 1;
-    size_t depth = ts_env_suspend_unlock(ctx);
-    while (target->in_flight) sync_cond_wait(&s->changed, &s->mutex);
-    sync_mutex_unlock(&s->mutex);
-    ts_env_resume_lock(ctx, depth);
-    ctx->waiting_for_async = 0;
-    sync_mutex_lock(&s->mutex);
+    while (target->in_flight && s->ready_head) {
+      ts_task_job_t *ready_job = pop_ready_locked(s);
+      int cancelled = ready_job->cancelled || s->closing ||
+                      atomic_load_explicit(&ctx->closing, memory_order_acquire);
+      if (cancelled) ready_job->cancelled = 1;
+      else ready_job->state = TS_TASK_RUNNING;
+      sync_mutex_unlock(&s->mutex);
+      finish_inline(ready_job, cancelled);
+      sync_mutex_lock(&s->mutex);
+    }
+    if (target->in_flight) {
+      int prev_waiting = ctx->waiting_for_async;
+      ts_task_job_t *prev_job = ts_task_current_job;
+      if (self) self->waiting_on = target;
+      ctx->waiting_for_async = 1;
+      s->cond_waiters++;
+      ts_task_current_job = NULL;
+      size_t depth = ts_env_suspend_unlock_no_flush(ctx);
+      while (target->in_flight) sync_cond_wait(&s->changed, &s->mutex);
+      s->cond_waiters--;
+      if (self) self->waiting_on = NULL;
+      sync_mutex_unlock(&s->mutex);
+      ts_task_current_job = prev_job;
+      ts_env_resume_lock(ctx, depth);
+      ctx->waiting_for_async = prev_waiting;
+      sync_mutex_lock(&s->mutex);
+    }
   }
 
   ts_task_state_t state = target->state;
@@ -1495,7 +1651,7 @@ static toad_value_t fn_join(size_t n, toad_value_t *a, toad_env_t *e, void *d) {
   (void)e;
   if (n != 1 || as_id(a[0], &id))
     return fail_task(c, TOAD_SCRIPT_ERROR_ARGUMENT, "task.join: expected a positive task id");
-  if (!self)
+  if (!self || !c->executor || coro_executor_current() != c->executor)
     return fail_task(c, TOAD_SCRIPT_ERROR_STATE,
                      "task.join: may only be called from task.spawn callback");
 
@@ -1631,6 +1787,7 @@ int ts_task_scheduler_init(toad_script_ctx_t *c, size_t cap) {
   }
   s->ctx = c;
   s->capacity = cap;
+  atomic_init(&s->has_ready, 0);
   sync_mutex_init(&s->mutex);
   sync_cond_init(&s->changed);
   for (size_t i = 0; i < cap; ++i) {

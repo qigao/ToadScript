@@ -11,6 +11,7 @@ typedef void (*ts_task_completion_fn)(toad_script_ctx_t *ctx, int cancelled,
 int ts_task_scheduler_init(toad_script_ctx_t *ctx, size_t capacity);
 void ts_task_scheduler_shutdown(toad_script_ctx_t *ctx);
 void ts_task_scheduler_destroy(toad_script_ctx_t *ctx);
+void ts_task_flush_ready(toad_script_ctx_t *ctx);
 int ts_task_register_functions(toad_script_ctx_t *ctx);
 int ts_async_is_handle(toad_value_t value);
 toad_value_t ts_async_await(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_t handle);

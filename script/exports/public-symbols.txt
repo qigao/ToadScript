@@ -11,6 +11,7 @@ toad_script_timer_failed_count
 toad_script_set_task_capacity
 toad_script_task_active_count
 toad_script_task_failed_count
+toad_script_current_task_token
 toad_script_free
 toad_script_run
 toad_script_run_jit

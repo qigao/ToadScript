@@ -200,6 +200,14 @@ TOAD_SCRIPT_C_API size_t toad_script_task_active_count(toad_script_ctx_t *ctx);
 TOAD_SCRIPT_C_API size_t toad_script_task_failed_count(toad_script_ctx_t *ctx);
 
 /**
+ * @brief Return an opaque owner token for the currently executing managed task.
+ *
+ * Returns NULL when called outside a managed task on the current thread. Native
+ * modules (such as WebSocket clients) use this token to isolate per-task state.
+ */
+TOAD_SCRIPT_C_API const void *toad_script_current_task_token(void);
+
+/**
  * @brief Free a Turbo Script context.
  */
 TOAD_SCRIPT_C_API void toad_script_free(toad_script_ctx_t *ctx);
