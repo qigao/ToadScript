@@ -177,70 +177,12 @@ TOAD_C_API toad_builtin_fn toad_find_builtin(const char *name, toad_env_t *env);
 TOAD_C_API int toad_find_builtin_reflection(
     const char *name, toad_env_t *env, toad_function_reflection_t *out);
 
-/* OOP runtime entry points used by JIT lowering. These operate on already-lowered
- * names and numeric arguments instead of evaluating arbitrary AST expressions. */
+/* OOP and callable runtime entry points. */
 TOAD_C_API toad_value_t toad_oop_define_class(const toad_node_t *node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_alias_class(const char *target_name, const char *source_name,
-                                                toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_instantiate_numeric(const char *class_name, size_t argc,
-                                                        const double *argv, toad_env_t *env);
 TOAD_C_API toad_value_t toad_oop_instantiate_class_value(toad_value_t class_value,
                                                             const char *class_name, size_t argc,
                                                             toad_value_t *args,
                                                             toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_numeric(const char *object_name,
-                                                        const char *method_name, size_t argc,
-                                                        const double *argv, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_checked_numeric(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    size_t argc, const double *argv, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_checked_values(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    size_t argc, toad_value_t *args, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_checked_value_nodes(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    const toad_node_t *call_node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_member_call_checked_values(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    size_t argc, toad_value_t *args, toad_env_t *env);
-TOAD_C_API toad_value_t toad_member_call_checked_numeric(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    size_t argc, const double *argv, toad_env_t *env);
-TOAD_C_API toad_value_t toad_member_call_checked_value_nodes(
-    const char *object_name, const char *method_name, const toad_node_t *object_node,
-    const toad_node_t *call_node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_mono_numeric(const char *object_name,
-                                                             const char *expected_class_name,
-                                                             const char *method_name, size_t argc,
-                                                             const double *argv,
-                                                             toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_mono_checked_numeric(
-    const char *object_name, const char *expected_class_name, const char *method_name,
-    const toad_node_t *object_node, size_t argc, const double *argv, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_mono_checked_value_nodes(
-    const char *object_name, const char *expected_class_name, const char *method_name,
-    const toad_node_t *object_node, const toad_node_t *call_node, toad_env_t *env);
-typedef struct toad_oop_method_cache_s {
-  struct toad_class_s *last_class;
-  toad_func_t *method;
-  uint64_t arg_signature;
-  size_t argc;
-  int is_static;
-} toad_oop_method_cache_t;
-typedef struct toad_oop_field_cache_s {
-  void *owner;
-  struct toad_class_s *field_owner;
-  uint64_t version;
-  toad_value_t *slot;
-  int access_level;
-  int is_static;
-} toad_oop_field_cache_t;
-TOAD_C_API toad_value_t toad_oop_call_method_cached_numeric(
-    const char *object_name, const char *method_name, toad_oop_method_cache_t *cache,
-    size_t argc, const double *argv, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_call_method_cached_checked_numeric(
-    const char *object_name, const char *method_name, toad_oop_method_cache_t *cache,
-    const toad_node_t *object_node, size_t argc, const double *argv, toad_env_t *env);
 TOAD_C_API toad_value_t toad_oop_call_bound_method(toad_value_t bound_method, size_t argc,
                                                       toad_value_t *args, toad_env_t *env);
 TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, size_t argc,
@@ -248,25 +190,6 @@ TOAD_C_API toad_value_t toad_call_function_value(toad_value_t function_value, si
 /* Invoke one script function entry directly in the caller's environment. */
 TOAD_C_API toad_value_t toad_call_script_function(toad_func_t *func, size_t argc,
                                                   toad_value_t *args, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_get_member(const char *object_name, const char *member_name,
-                                               toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_get_member_checked(
-    const char *object_name, const char *member_name, const toad_node_t *object_node,
-    toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_get_member_cached_checked(
-    const char *object_name, const char *member_name, toad_oop_field_cache_t *cache,
-    const toad_node_t *object_node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_set_member_numeric(const char *object_name,
-                                                       const char *member_name, double value,
-                                                       toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_set_member_checked_numeric(
-    const char *object_name, const char *member_name, double value,
-    const toad_node_t *object_node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_set_member_cached_checked_numeric(
-    const char *object_name, const char *member_name, double value,
-    toad_oop_field_cache_t *cache, const toad_node_t *object_node, toad_env_t *env);
-TOAD_C_API toad_value_t toad_oop_instanceof_name(const char *object_name,
-                                                    const char *class_name, toad_env_t *env);
 
 TOAD_C_API toad_node_t *toad_node_copy(const toad_node_t *src, mem_pool_t *dest_arena);
 TOAD_C_API toad_node_t *toad_node_create(mem_pool_t *arena, toad_node_type_t type);

@@ -132,9 +132,9 @@ static int64_t async_id(void) {
 
 int ts_async_is_handle(toad_value_t value) {
   return value.type == TOAD_VAL_ENUM && value.data.enum_val.value < 0 &&
-         value.data.enum_val.type_name.len == sizeof(async_handle_type) - 1 &&
-         value.data.enum_val.type_name.data &&
-         memcmp(value.data.enum_val.type_name.data, async_handle_type,
+         value.data.enum_val.type_name_len == sizeof(async_handle_type) - 1 &&
+         value.data.enum_val.type_name &&
+         memcmp(value.data.enum_val.type_name, async_handle_type,
                 sizeof(async_handle_type) - 1) == 0;
 }
 
@@ -526,7 +526,7 @@ static int call_promise_executor(ts_task_job_t *j, const ts_promise_spec_t *spec
     return -1;
   }
   int asynchronous = toad_async_wrapper(body);
-  size_t count = method ? bound->data.script.arg_count : cb.data.function.arg_count;
+  size_t count = method ? bound->data.script.arg_count : toad_func_arg_count(cb);
   toad_node_t **params = method ? bound->data.script.arg_params : cb.data.function.arg_params;
   if (count > 2 || (count && params[count - 1]->type == TOAD_NODE_SPREAD)) count = 2;
   toad_value_t resolvers[2] = {0};
@@ -726,7 +726,7 @@ static toad_value_t run_continuation(ts_task_job_t *j) {
   toad_value_t cb = toad_list_get(&g->input, slot);
   if (cb.type == TOAD_VAL_FUNCTION || cb.type == TOAD_VAL_BOUND_METHOD) {
     size_t arity = cb.type == TOAD_VAL_FUNCTION
-                       ? cb.data.function.arg_count
+                       ? toad_func_arg_count(cb)
                        : cb.data.bound_method_val.method->data.script.arg_count;
     size_t argc = arity && g->kind != TS_PROMISE_FINALLY ? 1 : 0;
     toad_value_t arg = toad_value_borrow(outcome);

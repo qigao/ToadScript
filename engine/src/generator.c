@@ -29,7 +29,7 @@ int eval_generator_is_async(const toad_coroutine_t *g) {
 int eval_await_handle(toad_value_t *value, toad_env_t *env) {
     if (env->aborted || (env->flow != toad_FLOW_NORMAL && env->flow != toad_FLOW_RETURN)) return 0;
     if (value->type != TOAD_VAL_ENUM ||
-        !vstr_eq(value->data.enum_val.type_name, vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE))) return 1;
+        !vstr_eq(toad_enum_type_name(*value), vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE))) return 1;
     toad_flow_t pending = env->flow;
     toad_value_t handle = *value;
     *value = empty;

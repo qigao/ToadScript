@@ -43,9 +43,9 @@ int ts_worker_named_target(toad_env_t *env, const toad_node_t *call, const toad_
         if (!func->is_script || !func->data.script.body || func->owner_class) return 0;
         toad_value_t target = {.type = TOAD_VAL_FUNCTION};
         target.data.function.arg_params = func->data.script.arg_params;
-        target.data.function.arg_count = func->data.script.arg_count;
         target.data.function.body = func->data.script.body;
         target.data.function.closure_env = func->closure_env;
+        toad_func_set_meta(&target, func->data.script.arg_count, func->access_level, 0);
         *out = toad_value_retain(target);
         return 1;
       }
@@ -66,9 +66,9 @@ static toad_value_t worker_error(toad_env_t *env, const char *message) {
 }
 
 int ts_worker_is_handle(toad_value_t value) {
-  return value.type == TOAD_VAL_ENUM && value.data.enum_val.type_name.data &&
-         value.data.enum_val.type_name.len == sizeof(worker_handle_type) - 1 &&
-         memcmp(value.data.enum_val.type_name.data, worker_handle_type,
+  return value.type == TOAD_VAL_ENUM && value.data.enum_val.type_name &&
+         value.data.enum_val.type_name_len == sizeof(worker_handle_type) - 1 &&
+         memcmp(value.data.enum_val.type_name, worker_handle_type,
                 sizeof(worker_handle_type) - 1) == 0;
 }
 
@@ -213,10 +213,11 @@ static const char *worker_function_request(toad_script_ctx_t *ctx, toad_env_t *e
                                           toad_value_t target, worker_function_ast_t *ast,
                                           const ts_host_value_limits_t *limits,
                                           ts_worker_request_t *request) {
-  if (!target.data.function.body || target.data.function.owner_class ||
-      target.data.function.arg_count > 16)
+  size_t arg_count = toad_func_arg_count(target);
+  if (!target.data.function.body || (target.flags & TOAD_FUNC_FLAG_PROMISE_SETTLER) ||
+      target.data.function.owner_class || arg_count > 16)
     return "worker.spawn: expected an unbound script function with at most 16 arguments";
-  for (size_t i = 0; i < target.data.function.arg_count; ++i) {
+  for (size_t i = 0; i < arg_count; ++i) {
     const toad_node_t *param = target.data.function.arg_params[i];
     if (!param || param->type != TOAD_NODE_VARIABLE)
       return "worker.spawn: function parameters must be identifiers";
@@ -226,7 +227,7 @@ static const char *worker_function_request(toad_script_ctx_t *ctx, toad_env_t *e
   ast->function.type = TOAD_NODE_FUNCTION_DEFINITION;
   ast->function.data.func_def.name = (char *)name;
   ast->function.data.func_def.arg_params = target.data.function.arg_params;
-  ast->function.data.func_def.arg_count = target.data.function.arg_count;
+  ast->function.data.func_def.arg_count = arg_count;
   ast->function.data.func_def.body = target.data.function.body;
   ast->name.type = TOAD_NODE_STRING;
   ast->name.data.string.value = vstr_from_cstr(name);
@@ -245,7 +246,7 @@ static const char *worker_function_request(toad_script_ctx_t *ctx, toad_env_t *e
 
   ts_closure_analysis_t *analysis =
       ts_analyze_closure(target.data.function.body, target.data.function.arg_params,
-                          target.data.function.arg_count, target.data.function.closure_env,
+                          arg_count, target.data.function.closure_env,
                           ctx->active_program ? ctx->active_program->root : NULL);
   if (!analysis) return "worker.spawn: unable to analyze function captures";
   int eligible = analysis->can_jit && !analysis->captured_count;
@@ -318,7 +319,7 @@ static toad_value_t fn_worker_map(size_t count, toad_value_t *args, toad_env_t *
   ts_worker_map_options_t map = {0};
   if (count < 2 || count > 3 ||
       (args[0].type != TOAD_VAL_LIST && args[0].type != TOAD_VAL_VECTOR) ||
-      args[1].type != TOAD_VAL_FUNCTION || args[1].data.function.arg_count != 1)
+      args[1].type != TOAD_VAL_FUNCTION || toad_func_arg_count(args[1]) != 1)
     return worker_error(env, "worker.map: expected a list or vector and a single-argument script function");
   if (count == 3 && !worker_options(args[2], &request, &map.chunk_size))
     return worker_error(env, "worker.map: invalid mode, timeout_ms or chunk_size");

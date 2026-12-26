@@ -704,10 +704,9 @@ static int ts_lookup_named_script_function(toad_env_t *env, const char *name, to
         toad_value_t val = {0};
         val.type = TOAD_VAL_FUNCTION;
         val.data.function.arg_params = fn->data.script.arg_params;
-        val.data.function.arg_count = fn->data.script.arg_count;
         val.data.function.body = fn->data.script.body;
         val.data.function.closure_env = fn->closure_env;
-        val.data.function.access_level = fn->access_level;
+        toad_func_set_meta(&val, fn->data.script.arg_count, fn->access_level, 0);
         *value_out = val;
         return 0;
       }
@@ -1044,7 +1043,8 @@ static void ts_print_value(const toad_value_t *val, int repl_mode) {
   }
   case TOAD_VAL_DATETIME: {
     char text[64];
-    time_t ts = datetime_to_time(&val->data.datetime);
+    datetime_t dt = toad_datetime_to_c(val->data.datetime);
+    time_t ts = datetime_to_time(&dt);
     if (ts != (time_t)-1 && datetime_format_rfc822(ts, text, sizeof(text)) >= 0)
       printf("%s", text);
     else
@@ -1123,7 +1123,7 @@ static void ts_print_value(const toad_value_t *val, int repl_mode) {
     break;
   case TOAD_VAL_LIST:
     if (repl_mode) printf("[list]");
-    else printf("[list:%zu]", val->data.list.count);
+    else printf("[list:%u]", val->data.list.count);
     break;
   case TOAD_VAL_NULL:
     printf("null");

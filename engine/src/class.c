@@ -73,11 +73,24 @@ static uint64_t class_cmeta_hash_string(uint64_t hash, const char *text) {
  * the class/instance arena; values are byte-copied by HashMap.  No pointer
  * returned by a map is kept across a put/remove operation.
  */
+static atomic_uint_fast64_t toad_class_method_epoch = 1;
+static atomic_uint_fast64_t toad_class_field_epoch = 1;
+
+enum { TOAD_METHOD_CACHE_SIZE = 4 };
+typedef struct {
+    const char *key;
+    toad_func_t *method;
+    uint64_t epoch;
+    uint16_t argc;
+    unsigned char typed;
+} method_cache_slot_t;
+
 typedef struct {
     hash_map_t map;
     int has_overloads;
     /* The class arena owns both the index and the referenced methods. */
     toad_property_t *properties;
+    method_cache_slot_t cache[TOAD_METHOD_CACHE_SIZE];
 } method_table_t;
 
 /* A derived instance holds one projection for each generic class in
@@ -104,6 +117,11 @@ typedef struct {
     instance_types_t *specializations;
     toad_func_t *initializers;
     int may_have_callables;
+    uint64_t field_sync_epoch;
+    /* Lazily allocated direct pointers into map entries by class field index;
+     * zeroed whenever hash_map_put inserts a new field and may rehash map. */
+    field_entry_t **slot_entries;
+    size_t slot_entry_cap;
 } field_table_t;
 
 /* Receiver-dependent fields borrow their declaring method scope. Wrap
@@ -1042,8 +1060,10 @@ static int class_find_instance_field_index(toad_class_t *klass, const char *name
                                            size_t *out_index) {
     if (!klass || !name) return 0;
 
+    const char c0 = name[0];
     for (size_t i = 0; i < klass->instance_field_count; ++i) {
         if (klass->instance_field_names[i] &&
+            klass->instance_field_names[i][0] == c0 &&
             strcmp(klass->instance_field_names[i], name) == 0) {
             if (out_index) *out_index = i;
             return 1;
@@ -1062,18 +1082,23 @@ static int class_append_instance_field(toad_class_t *klass, const char *name,
                                        size_t *out_index) {
     size_t index = 0;
     if (!klass || !name) return 0;
-    class_invalidate_cmeta(klass);
     if (class_find_instance_field_index(klass, name, &index)) {
-        if (update_existing && klass->instance_field_access_levels)
+        if (!update_existing) {
+            if (out_index) *out_index = index;
+            return 1;
+        }
+        class_invalidate_cmeta(klass);
+        atomic_fetch_add_explicit(&toad_class_field_epoch, 1, memory_order_release);
+        if (klass->instance_field_access_levels)
             klass->instance_field_access_levels[index] = access_level;
-        if (update_existing && klass->instance_field_owners)
+        if (klass->instance_field_owners)
             klass->instance_field_owners[index] = owner_class ? owner_class : klass;
-        if (update_existing && klass->instance_field_types) {
+        if (klass->instance_field_types) {
             klass->instance_field_types[index] = declared_type
                 ? class_copy_string(klass->arena, declared_type)
                 : NULL;
         }
-        if (update_existing && klass->instance_field_defaults && klass->instance_field_has_default) {
+        if (klass->instance_field_defaults && klass->instance_field_has_default) {
             toad_value_t stored_default = { .type = TOAD_VAL_NULL };
             if (has_default && toad_value_copy_to_pool(
                                    toad_value_borrow(default_value), klass->arena,
@@ -1087,6 +1112,7 @@ static int class_append_instance_field(toad_class_t *klass, const char *name,
         if (out_index) *out_index = index;
         return 1;
     }
+    class_invalidate_cmeta(klass);
 
     if (klass->instance_field_count >= klass->instance_field_capacity) {
         if (klass->instance_field_capacity > SIZE_MAX / 2 / sizeof(toad_value_t)) return 0;
@@ -1172,6 +1198,7 @@ static int class_append_instance_field(toad_class_t *klass, const char *name,
         : NULL;
     klass->instance_field_defaults[index] = stored_default;
     klass->instance_field_has_default[index] = has_default ? 1 : 0;
+    atomic_fetch_add_explicit(&toad_class_field_epoch, 1, memory_order_release);
     if (out_index) *out_index = index;
     return 1;
 }
@@ -1207,7 +1234,14 @@ static int class_import_instance_fields(toad_class_t *klass, toad_class_t *sourc
 
 static int class_sync_prototype_instance_fields(toad_class_t *klass) {
     if (!klass) return 0;
-    return class_import_instance_fields(klass, klass->prototype);
+    if (!klass->prototype) return 1;
+    field_table_t *meta = klass->static_fields;
+    uint64_t epoch = atomic_load_explicit(&toad_class_field_epoch, memory_order_acquire);
+    if (meta && meta->field_sync_epoch == epoch) return 1;
+    if (!class_import_instance_fields(klass, klass->prototype)) return 0;
+    if (meta)
+        meta->field_sync_epoch = atomic_load_explicit(&toad_class_field_epoch, memory_order_acquire);
+    return 1;
 }
 
 static int class_ensure_instance_field(toad_class_t *klass, const char *name,
@@ -1545,6 +1579,8 @@ void toad_class_set_prototype(toad_class_t *klass, toad_class_t *parent) {
     if (!klass) return;
     class_invalidate_cmeta(klass);
     klass->prototype = parent;
+    atomic_fetch_add_explicit(&toad_class_method_epoch, 1, memory_order_release);
+    atomic_fetch_add_explicit(&toad_class_field_epoch, 1, memory_order_release);
     class_sync_prototype_instance_fields(klass);
 }
 
@@ -1672,6 +1708,7 @@ int toad_class_register_method(toad_class_t *klass, const char *name, toad_func_
     }
     free(signature);
     if (!ok || !index_accessor(klass, table, method)) return 0;
+    atomic_fetch_add_explicit(&toad_class_method_epoch, 1, memory_order_release);
     class_remove_satisfied_abstract_methods(klass, method);
     return 1;
 }
@@ -1987,6 +2024,51 @@ toad_func_t *toad_class_lookup_method_signature(
     return NULL;
 }
 
+static toad_func_t *class_lookup_method_typed_uncached(
+    toad_class_t *klass,
+    const char *name,
+    int is_static,
+    size_t argc,
+    const toad_value_t *args,
+    int *cacheable)
+{
+    if (!klass || !name) return NULL;
+
+    method_table_t *htab =
+        (is_static ? klass->static_methods : klass->methods);
+    if (!htab) return NULL;
+
+    /* A single candidate needs neither a temporary string key nor a scan
+     * of the whole table. Keep all type, arity and inherited dispatch rules. */
+    if (!htab->has_overloads) {
+        method_entry_t entry;
+        if (!method_table_find(htab, name, &entry))
+            return class_lookup_method_typed_uncached(klass->prototype, name, is_static,
+                                                      argc, args, cacheable);
+        toad_func_t *single = entry.func;
+        if (single && single->is_script && single->data.script.arg_count == argc &&
+            (!method_has_full_type_signature(single) ||
+             method_match_type_score(single, name, argc, args) > 0)) return single;
+        /* A same-name candidate exists on this class but did not match; do not
+         * cache a prototype hit that could shadow it for other argument types. */
+        *cacheable = 0;
+    } else {
+        *cacheable = 0;
+    }
+
+    toad_func_t *match = method_table_resolve(htab, name, argc, args);
+    if (match) return match;
+
+    if (klass->prototype) {
+        toad_func_t *parent_method =
+            class_lookup_method_typed_uncached(klass->prototype, name, is_static,
+                                               argc, args, cacheable);
+        if (parent_method) return parent_method;
+    }
+
+    return NULL;
+}
+
 toad_func_t *toad_class_lookup_method_typed(
     toad_class_t *klass,
     const char *name,
@@ -2000,28 +2082,26 @@ toad_func_t *toad_class_lookup_method_typed(
         (is_static ? klass->static_methods : klass->methods);
     if (!htab) return NULL;
 
-    /* A single candidate needs neither a temporary string key nor a scan
-     * of the whole table. Keep all type, arity and inherited dispatch rules. */
-    if (!htab->has_overloads) {
-        method_entry_t entry;
-        if (!method_table_find(htab, name, &entry))
-            return toad_class_lookup_method_typed(klass->prototype, name, is_static, argc, args);
-        toad_func_t *single = entry.func;
-        if (single && single->is_script && single->data.script.arg_count == argc &&
-            (!method_has_full_type_signature(single) ||
-             method_match_type_score(single, name, argc, args) > 0)) return single;
+    uint64_t epoch = atomic_load_explicit(&toad_class_method_epoch, memory_order_acquire);
+    size_t idx = (((uintptr_t)name >> 3) ^ ((uintptr_t)name >> 11)) & (TOAD_METHOD_CACHE_SIZE - 1);
+    method_cache_slot_t *c = &htab->cache[idx];
+    if (c->key == name && c->epoch == epoch && c->argc == argc &&
+        c->method->name[0] == name[0] && strcmp(c->method->name, name) == 0) {
+        if (!c->typed || method_match_type_score(c->method, name, argc, args) > 0)
+            return c->method;
     }
 
-    toad_func_t *match = method_table_resolve(htab, name, argc, args);
-    if (match) return match;
-
-    if (klass->prototype) {
-        toad_func_t *parent_method =
-            toad_class_lookup_method_typed(klass->prototype, name, is_static, argc, args);
-        if (parent_method) return parent_method;
+    int cacheable = 1;
+    toad_func_t *found = class_lookup_method_typed_uncached(klass, name, is_static,
+                                                            argc, args, &cacheable);
+    if (found && cacheable && found->name && argc <= UINT16_MAX) {
+        c->key = name;
+        c->method = found;
+        c->epoch = epoch;
+        c->argc = (uint16_t)argc;
+        c->typed = (unsigned char)method_has_full_type_signature(found);
     }
-
-    return NULL;
+    return found;
 }
 
 /* Read both pieces from the owning table. An inherited static field
@@ -2274,6 +2354,41 @@ int toad_class_get_instance_field_access(
     return klass->instance_field_access_levels
         ? klass->instance_field_access_levels[index]
         : TOAD_ACCESS_PUBLIC;
+}
+
+int toad_class_get_instance_field_meta(
+    toad_class_t *klass,
+    const char *name,
+    size_t *out_index,
+    int *out_access,
+    toad_class_t **out_owner,
+    const char **out_declared_type)
+{
+    size_t index = 0;
+    if (out_access) *out_access = TOAD_ACCESS_PUBLIC;
+    if (out_owner) *out_owner = NULL;
+    if (out_declared_type) *out_declared_type = NULL;
+    if (!klass || !name) return 0;
+    if (!class_sync_prototype_instance_fields(klass)) return 0;
+    if (!class_find_instance_field_index(klass, name, &index)) return 0;
+
+    if (out_index) *out_index = index;
+    if (out_access) {
+        *out_access = klass->instance_field_access_levels
+                          ? klass->instance_field_access_levels[index]
+                          : TOAD_ACCESS_PUBLIC;
+    }
+    if (out_owner) {
+        *out_owner = klass->instance_field_owners && klass->instance_field_owners[index]
+                         ? klass->instance_field_owners[index]
+                         : klass;
+    }
+    if (out_declared_type) {
+        *out_declared_type = klass->instance_field_types
+                                 ? klass->instance_field_types[index]
+                                 : NULL;
+    }
+    return 1;
 }
 
 void toad_class_finalize_abstract_methods(toad_class_t *klass) {
@@ -2628,6 +2743,43 @@ int toad_instance_get_field(
     return 0;
 }
 
+int toad_instance_get_field_with_access(
+    toad_instance_t *instance,
+    const char *name,
+    toad_value_t *out_value,
+    int *out_access,
+    toad_class_t **out_owner)
+{
+    if (!instance || !name || !out_value) return 0;
+
+    toad_class_t *klass = instance->klass;
+    size_t index = 0;
+    if (klass && class_sync_prototype_instance_fields(klass) &&
+        class_find_instance_field_index(klass, name, &index) &&
+        index < instance->field_slot_count &&
+        instance->field_slot_used && instance->field_slot_used[index]) {
+        *out_value = toad_value_borrow(instance->field_slots[index]);
+        if (out_access) {
+            *out_access = klass->instance_field_access_levels
+                              ? klass->instance_field_access_levels[index]
+                              : TOAD_ACCESS_PUBLIC;
+        }
+        if (out_owner) {
+            *out_owner = klass->instance_field_owners && klass->instance_field_owners[index]
+                             ? klass->instance_field_owners[index]
+                             : klass;
+        }
+        return 1;
+    }
+
+    if (!toad_instance_get_field(instance, name, out_value)) return 0;
+    if (out_access || out_owner) {
+        int access = toad_class_get_instance_field_access(klass, name, out_owner);
+        if (out_access) *out_access = access;
+    }
+    return 1;
+}
+
 toad_value_t *toad_instance_get_field_slot(
     toad_instance_t *instance,
     const char *name)
@@ -2645,23 +2797,48 @@ toad_value_t *toad_instance_get_field_slot(
     return field_table_find_slot(instance->fields, name);
 }
 
-static int store_instance_field(toad_instance_t *instance, const char *name, toad_value_t value,
-                                const char *declared_type) {
+static int store_instance_field_at(toad_instance_t *instance, size_t index, int has_index,
+                                   const char *name, toad_value_t value,
+                                   const char *declared_type) {
     if (!instance->fields || !instance->klass) return 0;
-    toad_value_t stored = instance_clone_stored_value(instance, value);
+    int is_scalar = value.type == TOAD_VAL_INTEGER || value.type == TOAD_VAL_NUMBER ||
+                    value.type == TOAD_VAL_BOOL || value.type == TOAD_VAL_NULL;
+    toad_value_t stored = is_scalar ? value : instance_clone_stored_value(instance, value);
     if (stored.type != value.type) return 0;
-    size_t index;
-    if (!class_ensure_instance_field(instance->klass, name, &index) || index == SIZE_MAX ||
-        !instance_ensure_slot_capacity(instance, index + 1)) goto fail;
+    if (!has_index) {
+        if (!class_ensure_instance_field(instance->klass, name, &index) || index == SIZE_MAX)
+            goto fail;
+    }
+    if (!instance_ensure_slot_capacity(instance, index + 1)) goto fail;
 
     field_table_t *fields = instance->fields;
-    field_entry_t *slot = hash_map_get(&fields->map, &name);
+    field_entry_t *slot = (index < fields->slot_entry_cap) ? fields->slot_entries[index] : NULL;
+    int cache_hit = slot != NULL;
+    if (!slot) slot = hash_map_get(&fields->map, &name);
     if (slot) {
         if (slot->revision == UINT64_MAX) goto fail;
         toad_value_t old = slot->value;
         slot->value = stored;
         ++slot->revision;
-        toad_value_destroy(&old);
+        if (old.type != TOAD_VAL_INTEGER && old.type != TOAD_VAL_NUMBER &&
+            old.type != TOAD_VAL_BOOL && old.type != TOAD_VAL_NULL)
+            toad_value_destroy(&old);
+        if (!cache_hit) {
+            if (index >= fields->slot_entry_cap) {
+                size_t new_cap = instance->field_slot_capacity > index
+                                     ? instance->field_slot_capacity
+                                     : index + 1;
+                field_entry_t **grown = (field_entry_t **)realloc(
+                    fields->slot_entries, new_cap * sizeof(*grown));
+                if (grown) {
+                    memset(grown + fields->slot_entry_cap, 0,
+                           (new_cap - fields->slot_entry_cap) * sizeof(*grown));
+                    fields->slot_entries = grown;
+                    fields->slot_entry_cap = new_cap;
+                }
+            }
+            if (index < fields->slot_entry_cap) fields->slot_entries[index] = slot;
+        }
     } else {
         if (instance->field_version == UINT64_MAX) goto fail;
         field_entry_t entry = {
@@ -2670,27 +2847,39 @@ static int store_instance_field(toad_instance_t *instance, const char *name, toa
             .value = stored, .access_level = TOAD_ACCESS_PUBLIC, .owner_class = instance->klass
         };
         if (!entry.name || hash_map_put(&fields->map, &entry.name, &entry) != STL_OK) goto fail;
+        if (fields->slot_entries)
+            memset(fields->slot_entries, 0,
+                   fields->slot_entry_cap * sizeof(*fields->slot_entries));
         ++instance->field_version;
     }
     /* Commit projections only once the owning field is installed. No
      * fallible operations may follow this point. */
-    if (callable_field_type(stored.type)) fields->may_have_callables = 1;
+    if (!is_scalar && callable_field_type(stored.type)) fields->may_have_callables = 1;
     instance->field_slots[index] = stored;
     instance->field_slot_used[index] = 1;
     if (index >= instance->field_slot_count) instance->field_slot_count = index + 1;
     instance->cmeta_bool_slots[index] = stored.type == TOAD_VAL_BOOL && stored.data.boolean &&
         declared_type && (!strcmp(declared_type, "bool") || !strcmp(declared_type, "boolean"));
     toad_cmeta_string_slot_t *projection = &instance->cmeta_string_slots[index];
-    if (projection->owned) free(projection->data);
-    *projection = (toad_cmeta_string_slot_t){0};
+    if (projection->owned) {
+        free(projection->data);
+        *projection = (toad_cmeta_string_slot_t){0};
+    } else if (projection->data) {
+        *projection = (toad_cmeta_string_slot_t){0};
+    }
     if (stored.type == TOAD_VAL_STRING && declared_type && !strcmp(declared_type, "string")) {
         projection->data = (char *)stored.data.string.data;
         projection->length = stored.data.string.len;
     }
     return 1;
 fail:
-    toad_value_destroy(&stored);
+    if (!is_scalar) toad_value_destroy(&stored);
     return 0;
+}
+
+static int store_instance_field(toad_instance_t *instance, const char *name, toad_value_t value,
+                                const char *declared_type) {
+    return store_instance_field_at(instance, 0, 0, name, value, declared_type);
 }
 
 void toad_instance_set_field(toad_instance_t *instance, const char *name, toad_value_t value) {
@@ -2733,16 +2922,17 @@ static int instance_value_matches_field_type(toad_class_t *klass,
     return value_class && class_name_match_depth(value_class, declared_type) >= 0;
 }
 
-int toad_instance_set_field_checked(
+int toad_instance_set_field_at_checked(
     toad_instance_t *instance,
+    size_t index,
+    int has_index,
     const char *name,
+    const char *declared_type,
     toad_value_t value,
     char *error_msg,
     size_t error_msg_len)
 {
-    const char *declared_type;
     if (!instance || !name) return 0;
-    declared_type = toad_class_get_instance_field_type(instance->klass, name);
     if (declared_type && !instance_value_matches_field_type(
             instance->klass, value, declared_type)) {
         if (error_msg && error_msg_len > 0) {
@@ -2753,10 +2943,27 @@ int toad_instance_set_field_checked(
         }
         return 0;
     }
-    if (store_instance_field(instance, name, value, declared_type)) return 1;
+    if (store_instance_field_at(instance, index, has_index, name, value, declared_type)) return 1;
     if (error_msg && error_msg_len)
         snprintf(error_msg, error_msg_len, "Cannot store instance field '%s'", name);
     return 0;
+}
+
+int toad_instance_set_field_checked(
+    toad_instance_t *instance,
+    const char *name,
+    toad_value_t value,
+    char *error_msg,
+    size_t error_msg_len)
+{
+    const char *declared_type = NULL;
+    size_t index = 0;
+    int has_index = 0;
+    if (!instance || !name) return 0;
+    has_index = toad_class_get_instance_field_meta(instance->klass, name, &index,
+                                                   NULL, NULL, &declared_type);
+    return toad_instance_set_field_at_checked(instance, index, has_index, name,
+                                              declared_type, value, error_msg, error_msg_len);
 }
 
 void toad_instance_foreach_field(
@@ -2869,6 +3076,9 @@ void toad_instance_destroy(toad_instance_t *instance) {
             if (item)
                 toad_value_destroy(&item->value);
         }
+        free(fields_htab->slot_entries);
+        fields_htab->slot_entries = NULL;
+        fields_htab->slot_entry_cap = 0;
         field_table_destroy(&fields_htab);
     }
     if (instance->cmeta_string_slots) {

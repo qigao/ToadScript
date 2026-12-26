@@ -13,6 +13,7 @@
 #include <string.h>
 
 const toad_module_t *toad_module_string(void);
+const toad_module_t *toad_module_math(void);
 
 /* Helper to convert toad_value_t to double (handles INTEGER, NUMBER and BOOL) */
 static double value_to_double(toad_value_t val) {
@@ -2317,6 +2318,265 @@ suite("toad_grammar") {
             toad_node_t *root = toad_parse(input, 0);
             check_not_null(root);
             check(fabs((double)(value_to_double(toad_eval(root, &env))) - (double)(2.0)) <= (double)(0.0001));
+            toad_free(root);
+            toad_env_free(&env);
+        }
+    }
+
+    group("ABI v4 and O(1) Map Delete") {
+        it("keeps compact 48-byte toad_value_t layout on 64-bit") {
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+            check_equal(sizeof(toad_value_t), (size_t)48u);
+#endif
+            toad_value_t e = toad_val_enum(vstr_from_cstr("Kind"), vstr_from_cstr("Ok"), 7, 0);
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_value_t owned = {0};
+            check_equal(toad_value_copy_to_env(e, &env, &owned), 0);
+            check_not_null(owned.storage);
+            check(vstr_eq(toad_enum_type_name(owned), vstr_from_cstr("Kind")));
+            check(vstr_eq(toad_enum_symbol(owned), vstr_from_cstr("Ok")));
+            check_equal(owned.data.enum_val.value, (int64_t)7);
+            toad_value_destroy(&owned);
+            toad_env_free(&env);
+        }
+
+        it("deletes and reinserts map keys cleanly without linear scans") {
+            toad_value_t map = toad_val_map();
+            char key[32];
+            for (int i = 0; i < 256; ++i) {
+                snprintf(key, sizeof(key), "k_%d", i);
+                check_equal(toad_map_set(&map, key, toad_val_int(i)), 0);
+            }
+            check_equal(toad_map_count(&map), (size_t)256u);
+            for (int i = 0; i < 256; i += 2) {
+                snprintf(key, sizeof(key), "k_%d", i);
+                check_equal(toad_map_delete(&map, key), 1);
+                check_equal(toad_map_delete(&map, key), 0);
+            }
+            check_equal(toad_map_count(&map), (size_t)128u);
+            for (int i = 0; i < 256; ++i) {
+                snprintf(key, sizeof(key), "k_%d", i);
+                if (i % 2 == 0) {
+                    check_equal(toad_map_has(&map, key), 0);
+                } else {
+                    check_equal(toad_map_has(&map, key), 1);
+                    check_equal(toad_map_get(&map, key).data.integer, (int64_t)i);
+                }
+            }
+            toad_value_destroy(&map);
+        }
+    }
+
+    group("Static Lexical Slot Resolution") {
+        it("resolves function params, nested blocks, and lexical for-loops to inline slots") {
+            toad_env_t env;
+            toad_env_init(&env);
+            const char *src =
+                "function compute(a, b) {\n"
+                "  let acc = a + b;\n"
+                "  for (let i = 0, j = 4; i < j; i++, j--) {\n"
+                "    acc += a + i + j;\n"
+                "  }\n"
+                "  return acc;\n"
+                "}\n"
+                "compute(3, 5);\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            char err[256] = {0};
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+
+            /* Verify function body's 'a + b' resolved params from outer function frame (depth 2) */
+            const toad_node_t *fn = root->data.block.statements[0];
+            check_equal(fn->type, TOAD_NODE_FUNCTION_DEFINITION);
+            const toad_node_t *let_acc = fn->data.func_def.body->data.block.statements[0];
+            const toad_node_t *add_ab = let_acc->data.assignment.value;
+            check_equal(add_ab->data.binary.left->slot_depth, (uint16_t)2);
+            check_equal(add_ab->data.binary.left->slot_index, (uint16_t)0);
+            check_equal(add_ab->data.binary.right->slot_depth, (uint16_t)2);
+            check_equal(add_ab->data.binary.right->slot_index, (uint16_t)1);
+
+            /* acc = 8; i=0,j=4 -> +7=15; i=1,j=3 -> +7=22 */
+            toad_value_t res = toad_eval(root, &env);
+            check_equal(res.type, TOAD_VAL_INTEGER);
+            check_equal(res.data.integer, (int64_t)22);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+
+        it("preserves exact shadowing across slot overflow, catch blocks, and closures") {
+            toad_env_t env;
+            toad_env_init(&env);
+            const char *src =
+                "function test_shadow(g) {\n"
+                "  let out = 0;\n"
+                "  {\n"
+                "    let v0 = 1, v1 = 2, v2 = 3, v3 = 4, v4 = 5, v5 = 6, g = 100;\n"
+                "    out += g + v0 + v5;\n"
+                "  }\n"
+                "  try { throw 50; } catch (g) { out += g; }\n"
+                "  let inc = () => { g += 7; return g; };\n"
+                "  out += inc() + g;\n"
+                "  return out;\n"
+                "}\n"
+                "test_shadow(10);\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            char err[256] = {0};
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+
+            /* 100+1+6=107; catch +50=157; inc()=17, g=17 -> +34=191 */
+            toad_value_t res = toad_eval(root, &env);
+            check_equal(res.type, TOAD_VAL_INTEGER);
+            check_equal(res.data.integer, (int64_t)191);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+    }
+
+    context("Call Cache and Sequence Fast Frame Invalidation") {
+        it("invalidates cached builtins and functions on root or local shadowing") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_env_add_module(&env, toad_module_math());
+            const char *src1 =
+                "function helper(x) { return x + 1; }\n"
+                "let a = helper(4) + abs(-3) + len('xy');\n"
+                "function scoped() {\n"
+                "  let abs = (v) => v + 100;\n"
+                "  return abs(5);\n"
+                "}\n"
+                "let b = scoped();\n"
+                "a + b;\n";
+            toad_node_t *root1 = toad_parse(src1, 0);
+            check_not_null(root1);
+            char err[256] = {0};
+            check_equal(toad_validate(root1, &env, err, sizeof(err)), 0);
+            toad_value_t r1 = toad_eval(root1, &env);
+            /* a=5+3+2=10, b=105 => 115 */
+            check_equal(r1.type, TOAD_VAL_NUMBER);
+            check_equal(r1.data.number, 115.0);
+
+            const char *src2 =
+                "function helper(x) { return x * 10; }\n"
+                "let abs = (v) => v + 200;\n"
+                "let len = (v) => 50;\n"
+                "helper(4) + abs(5) + len('xy');\n";
+            toad_node_t *root2 = toad_parse(src2, 0);
+            check_not_null(root2);
+            check_equal(toad_validate(root2, &env, err, sizeof(err)), 0);
+            toad_value_t r2 = toad_eval(root2, &env);
+            /* 40 + 205 + 50 => 295 */
+            check_equal(r2.type, TOAD_VAL_INTEGER);
+            check_equal(r2.data.integer, (int64_t)295);
+
+            toad_free(root2);
+            toad_free(root1);
+            toad_env_free(&env);
+        }
+
+        it("preserves closure capture, throw propagation, and mixed elements in sequence fast frame") {
+            toad_env_t env;
+            toad_env_init(&env);
+            const char *src =
+                "let nums = [1, 2, 3, 4];\n"
+                "let fns = nums.map((x: number) => () => x * 10);\n"
+                "let captured = fns[0]() + fns[3]();\n"
+                "let caught = 0;\n"
+                "try {\n"
+                "  nums.reduce((s: number, x: number) => { if (x === 3) throw 77; return s + x; }, 0);\n"
+                "} catch (e) {\n"
+                "  caught = e;\n"
+                "}\n"
+                "let mixed = [1, 'hi', 3];\n"
+                "let mlen = mixed.map((v) => typeof(v) === 'string' ? 10 : v).reduce((a, b) => a + b, 0);\n"
+                "captured + caught + mlen;\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            char err[256] = {0};
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t res = toad_eval(root, &env);
+            /* captured=10+40=50, caught=77, mlen=1+10+3=14 => 141 */
+            check_equal(res.type == TOAD_VAL_INTEGER ? (double)res.data.integer : res.data.number,
+                        141.0);
+            toad_free(root);
+            toad_env_free(&env);
+        }
+
+        it("preserves value semantics on readonly-body borrowing, aliasing, and redefinition") {
+            toad_env_t env;
+            toad_env_init(&env);
+            const char *src1 =
+                "function read_val(o, k) { return o[k]; }\n"
+                "function total(n) { if (!n.next) return n.v; return n.v + total(n.next); }\n"
+                "function copy_ret(o) { return o; }\n"
+                "let obj = { x: 1, v: 10, next: { v: 20 } };\n"
+                "function mutator(p) { obj.x = 99; return p.x; }\n"
+                "let a = read_val(obj, 'x');\n"
+                "let b = total(obj);\n"
+                "let c = copy_ret(obj);\n"
+                "c.x = 77;\n"
+                "let d = mutator(obj);\n"
+                "let saved = total;\n"
+                "a * 1000 + b * 10 + d;\n";
+            toad_node_t *root1 = toad_parse(src1, 0);
+            check_not_null(root1);
+            char err[256] = {0};
+            check_equal(toad_validate(root1, &env, err, sizeof(err)), 0);
+            check_equal(root1->data.block.statements[0]->data.func_def.body->data.block.is_readonly_body, 1);
+            check_equal(root1->data.block.statements[1]->data.func_def.body->data.block.is_readonly_body, 2);
+            check_equal(root1->data.block.statements[4]->data.func_def.body->data.block.is_readonly_body, 0);
+
+            toad_value_t r1 = toad_eval(root1, &env);
+            /* a=1, b=30, d=1 (mutator must not observe obj.x=99 on p) => 1301 */
+            check_equal(r1.type, TOAD_VAL_INTEGER);
+            check_equal(r1.data.integer, (int64_t)1301);
+
+            /* Redefine total to mutate obj.v; saved(obj) must still see original obj.v=10 */
+            const char *src2 =
+                "function total(n) { obj.v = 500; return 0; }\n"
+                "saved(obj);\n";
+            toad_node_t *root2 = toad_parse(src2, 0);
+            check_not_null(root2);
+            check_equal(toad_validate(root2, &env, err, sizeof(err)), 0);
+            toad_value_t r2 = toad_eval(root2, &env);
+            check_equal(r2.type, TOAD_VAL_INTEGER);
+            check_equal(r2.data.integer, (int64_t)10);
+
+            toad_free(root2);
+            toad_free(root1);
+            toad_env_free(&env);
+        }
+
+        it("blocks readonly borrowing with class-instance getters, preserves static private map callbacks, and resolves cold root module builtins") {
+            toad_env_t env;
+            toad_env_init(&env);
+            toad_env_add_module(&env, toad_module_math());
+            const char *src =
+                "function cold_abs() { return abs(-7); }\n"
+                "let cold_val = cold_abs();\n"
+                "let g: any = { a: 10 };\n"
+                "class Evil {\n"
+                "  get x(): number { g = { other: 99 }; return 1; }\n"
+                "}\n"
+                "function f(obj: any, ev: Evil): number { return ev.x + obj.a; }\n"
+                "let safe_sum = f(g, new Evil());\n"
+                "class Counter {\n"
+                "  private static k: number = 5;\n"
+                "  static addK(x: number): number { return x + Counter.k; }\n"
+                "}\n"
+                "let mapped = [1, 2].map(Counter.addK);\n"
+                "let ints = [3].map((x: any): int64[] => [x]);\n"
+                "let is_i64 = is_int64(ints[0][0]) ? 1 : 0;\n"
+                "cold_val * 1000 + safe_sum * 10 + mapped[0] + mapped[1] + is_i64;\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            char err[256] = {0};
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t res = toad_eval(root, &env);
+            /* cold_val=7 -> 7000; safe_sum=11 -> 110; mapped=6+7=13; is_i64=1 => 7124 */
+            check_equal(res.type == TOAD_VAL_INTEGER ? (double)res.data.integer : res.data.number,
+                        7124.0);
             toad_free(root);
             toad_env_free(&env);
         }

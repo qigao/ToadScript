@@ -706,6 +706,7 @@ int toad_validate(toad_node_t *root, toad_env_t *env, char *error_msg, size_t ms
         }
         root->data.block.types_checked = 1;
     }
+    toad_resolve_slots(root);
     mem_destroy(&ctx.scratch);
     return 0;
 }

@@ -125,6 +125,8 @@ typedef enum {
 
 struct toad_node_s {
   toad_node_type_t type;
+  uint16_t slot_depth; // 0 = unresolved; >= 1 = walk (slot_depth - 1) parent scopes
+  uint16_t slot_index; // index into target scope's inline slot array
   mem_pool_t *arena;
   int line;
   int column;
@@ -188,6 +190,7 @@ struct toad_node_s {
       int is_async_body;
       int is_generator;
       int bind_receiver;
+      int is_readonly_body;
     } block;
     struct {
       int type;             // toad_TOKEN_BREAK, _CONTINUE, _RETURN
@@ -348,6 +351,20 @@ typedef struct {
 } toad_vector_t;
 
 typedef struct {
+  int32_t year;
+  int16_t millisecond;
+  int16_t tz_offset;
+  int8_t month;
+  int8_t day;
+  int8_t hour;
+  int8_t minute;
+  int8_t second;
+  int8_t has_tz;
+  int8_t day_of_week;
+  int8_t reserved;
+} toad_datetime_t;
+
+typedef struct {
   int year;
   int month;
   int day;
@@ -375,15 +392,16 @@ typedef struct {
 } toad_money_t;
 
 typedef struct {
-  vstr type_name;
-  vstr symbol;
+  const char *type_name;
+  const char *symbol;
+  uint32_t type_name_len;
+  uint32_t symbol_len;
   int64_t value;
-  int is_flags;
 } toad_enum_value_t;
 
 typedef struct {
-  datetime_t datetime;
-  int offset_minutes;
+  toad_datetime_t datetime;
+  int32_t offset_minutes;
 } toad_offset_datetime_t;
 
 typedef enum {
@@ -394,9 +412,9 @@ typedef enum {
 } toad_typed_array_kind_t;
 
 typedef struct {
-  toad_typed_array_kind_t kind;
   void *data;
   size_t count;
+  toad_typed_array_kind_t kind;
   int heap_owned;
 } toad_typed_array_t;
 
@@ -447,18 +465,26 @@ typedef enum {
   TOAD_ACCESS_PRIVATE = 2
 } toad_access_level_t;
 
-// Evaluation result type
+enum {
+  TOAD_FUNC_FLAG_ACCESS_MASK = 0x03u,
+  TOAD_FUNC_FLAG_STATIC = 0x04u,
+  TOAD_FUNC_FLAG_PROMISE_SETTLER = 0x08u,
+  TOAD_FUNC_FLAG_PROMISE_REJECT = 0x10u
+};
+
+// Evaluation result type (ABI v4: compact 48-byte layout on 64-bit)
 typedef struct toad_value_s {
   toad_value_type_t type;
+  uint8_t ownership;
+  uint8_t flags;
+  uint16_t aux16;
   /*
-   * Optional retained storage for strings, bytes, bigint, enum/flags, vectors,
-   * and typed arrays. A non-empty payload with a NULL handle is borrowed and
-   * must not cross an owner boundary without being copied. storage_aux is used
-   * by enum/flags values whose type and symbol are independent views.
+   * Optional retained storage for strings, bytes, bigint, enum/flags (packed
+   * type_name + symbol), vectors, typed arrays, and OOP objects. A non-empty
+   * payload with a NULL handle is borrowed and must not cross an owner
+   * boundary without being copied.
    */
   mem_buffer_t *storage;
-  mem_buffer_t *storage_aux;
-  toad_value_ownership_t ownership;
   union {
     double number;
     vstr string;
@@ -466,7 +492,7 @@ typedef struct toad_value_s {
     int boolean;
     vstr bytes;
     uuid_t uuid;
-    datetime_t datetime;
+    toad_datetime_t datetime;
     toad_date_t date;
     toad_time_t time;
     int64_t duration_ms;
@@ -482,21 +508,19 @@ typedef struct toad_value_s {
     } map;
     struct {
       struct toad_value_s *items;
-      size_t count;
-      size_t capacity;
-      int heap_owned;
       mem_pool_t *value_pool;
+      uint32_t count;
+      uint32_t capacity : 31;
+      uint32_t heap_owned : 1;
     } list;
     struct {
       toad_node_t **arg_params; // parameter nodes
-      size_t arg_count;
       toad_node_t *body;
       struct toad_env_s *closure_env; // captured scope
-      struct toad_class_s *owner_class;
-      int is_static_method;
-      int access_level;
-      int is_override;
-      int is_final;
+      union {
+        struct toad_class_s *owner_class;
+        int64_t promise_ticket;
+      };
     } function;
     struct {
       struct toad_coroutine_s *coro; // 协程实例指针
@@ -514,6 +538,73 @@ typedef struct toad_value_s {
     } bound_method_val;
   } data;
 } toad_value_t;
+
+#if defined(__SIZEOF_POINTER__) && __SIZEOF_POINTER__ == 8
+#ifdef __cplusplus
+static_assert(sizeof(toad_value_t) == 48, "toad_value_t ABI v4 must stay 48 bytes on 64-bit");
+#else
+_Static_assert(sizeof(toad_value_t) == 48, "toad_value_t ABI v4 must stay 48 bytes on 64-bit");
+#endif
+#endif
+
+static inline size_t toad_func_arg_count(toad_value_t value) {
+  return (size_t)value.aux16;
+}
+
+static inline int toad_func_access_level(toad_value_t value) {
+  return (int)(value.flags & TOAD_FUNC_FLAG_ACCESS_MASK);
+}
+
+static inline int toad_func_is_static(toad_value_t value) {
+  return (int)((value.flags & TOAD_FUNC_FLAG_STATIC) != 0);
+}
+
+static inline void toad_func_set_meta(toad_value_t *value, size_t arg_count,
+                                      int access_level, int is_static) {
+  value->aux16 = arg_count <= UINT16_MAX ? (uint16_t)arg_count : UINT16_MAX;
+  value->flags = (uint8_t)(((unsigned)access_level & TOAD_FUNC_FLAG_ACCESS_MASK) |
+                           (is_static ? TOAD_FUNC_FLAG_STATIC : 0u));
+}
+
+static inline vstr toad_enum_type_name(toad_value_t value) {
+  return vstr_from_buf(value.data.enum_val.type_name ? value.data.enum_val.type_name : "",
+                       value.data.enum_val.type_name_len);
+}
+
+static inline vstr toad_enum_symbol(toad_value_t value) {
+  return vstr_from_buf(value.data.enum_val.symbol ? value.data.enum_val.symbol : "",
+                       value.data.enum_val.symbol_len);
+}
+
+static inline toad_datetime_t toad_datetime_from_c(datetime_t dt) {
+  toad_datetime_t out = {0};
+  out.year = (int32_t)dt.year;
+  out.millisecond = (int16_t)dt.millisecond;
+  out.tz_offset = (int16_t)dt.tz_offset;
+  out.month = (int8_t)dt.month;
+  out.day = (int8_t)dt.day;
+  out.hour = (int8_t)dt.hour;
+  out.minute = (int8_t)dt.minute;
+  out.second = (int8_t)dt.second;
+  out.has_tz = (int8_t)(dt.has_tz != 0);
+  out.day_of_week = (int8_t)dt.day_of_week;
+  return out;
+}
+
+static inline datetime_t toad_datetime_to_c(toad_datetime_t dt) {
+  datetime_t out;
+  out.year = (int)dt.year;
+  out.month = (int)dt.month;
+  out.day = (int)dt.day;
+  out.hour = (int)dt.hour;
+  out.minute = (int)dt.minute;
+  out.second = (int)dt.second;
+  out.millisecond = (int)dt.millisecond;
+  out.tz_offset = (int)dt.tz_offset;
+  out.has_tz = (int)dt.has_tz;
+  out.day_of_week = (int)dt.day_of_week;
+  return out;
+}
 
 // Map entry (key-value pair) — defined after toad_value_t
 typedef struct toad_map_entry_s {

@@ -131,10 +131,9 @@ static inline toad_value_t toad_val_uuid(const uuid_t v) {
 }
 
 static inline toad_value_t toad_val_datetime(datetime_t v) {
-    toad_value_t val;
-    memset(&val, 0, sizeof(val));
+    toad_value_t val = {0};
     val.type = TOAD_VAL_DATETIME;
-    val.data.datetime = v;
+    val.data.datetime = toad_datetime_from_c(v);
     return val;
 }
 
@@ -187,23 +186,22 @@ static inline toad_value_t toad_val_money(toad_money_t v) {
 }
 
 static inline toad_value_t toad_val_enum(vstr type_name, vstr symbol, int64_t value, int is_flags) {
-    toad_value_t val;
-    memset(&val, 0, sizeof(val));
+    toad_value_t val = {0};
     val.type = is_flags ? TOAD_VAL_FLAGS : TOAD_VAL_ENUM;
-    val.data.enum_val.type_name = type_name;
-    val.data.enum_val.symbol = symbol;
+    val.data.enum_val.type_name = type_name.data;
+    val.data.enum_val.type_name_len = type_name.len <= UINT32_MAX ? (uint32_t)type_name.len : UINT32_MAX;
+    val.data.enum_val.symbol = symbol.data;
+    val.data.enum_val.symbol_len = symbol.len <= UINT32_MAX ? (uint32_t)symbol.len : UINT32_MAX;
     val.data.enum_val.value = value;
-    val.data.enum_val.is_flags = is_flags ? 1 : 0;
     return val;
 }
 
 static inline toad_value_t toad_val_offset_datetime(datetime_t datetime,
                                                         int offset_minutes) {
-    toad_value_t val;
-    memset(&val, 0, sizeof(val));
+    toad_value_t val = {0};
     val.type = TOAD_VAL_OFFSET_DATETIME;
-    val.data.offset_datetime.datetime = datetime;
-    val.data.offset_datetime.offset_minutes = offset_minutes;
+    val.data.offset_datetime.datetime = toad_datetime_from_c(datetime);
+    val.data.offset_datetime.offset_minutes = (int32_t)offset_minutes;
     return val;
 }
 
@@ -308,14 +306,13 @@ static inline toad_value_t toad_val_set_empty(void) {
 }
 
 static inline toad_value_t toad_val_list_ex(toad_value_t *items, size_t n, int heap_owned) {
-    toad_value_t val;
-    memset(&val, 0, sizeof(val));
+    toad_value_t val = {0};
     val.type = TOAD_VAL_LIST;
     val.ownership = heap_owned ? TOAD_VALUE_OWNED : TOAD_VALUE_BORROWED;
     val.data.list.items = items;
-    val.data.list.count = n;
-    val.data.list.capacity = n;
-    val.data.list.heap_owned = heap_owned;
+    val.data.list.count = n <= UINT32_C(0x7fffffff) ? (uint32_t)n : UINT32_C(0x7fffffff);
+    val.data.list.capacity = val.data.list.count;
+    val.data.list.heap_owned = heap_owned ? 1u : 0u;
     val.data.list.value_pool = NULL;
     return val;
 }

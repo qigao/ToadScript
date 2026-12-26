@@ -6,8 +6,15 @@
 #include "internal.h"
 #include <toad/module.h>
 #include <cstl.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+
+static atomic_int toad_any_stream_map = 0;
+
+int toad_has_any_stream_map(void) {
+  return atomic_load_explicit(&toad_any_stream_map, memory_order_relaxed) != 0;
+}
 
 typedef struct {
   hash_map_t entries;
@@ -15,7 +22,7 @@ typedef struct {
   int enum_members;
 } toad_map_storage_t;
 
-#define TOAD_MAP_ENTRY_LIMIT (SIZE_MAX / sizeof(toad_value_t))
+#define TOAD_MAP_ENTRY_LIMIT (SIZE_MAX / sizeof(toad_map_entry_t))
 
 static size_t toad_map_key_hash(const void *key, size_t key_size, void *ctx) {
   const char *text;
@@ -56,7 +63,7 @@ static toad_map_storage_t *toad_map_storage_create(void) {
   }
   if (hash_map_init_bytes(&storage->entries,
                           sizeof(char *), _Alignof(char *),
-                          sizeof(toad_value_t), _Alignof(toad_value_t),
+                          sizeof(toad_map_entry_t), _Alignof(toad_map_entry_t),
                           TOAD_MAP_ENTRY_LIMIT,
                           toad_map_key_hash, toad_map_key_equal, NULL) != STL_OK) {
     mem_destroy(&storage->pool);
@@ -70,20 +77,6 @@ static toad_map_storage_t *toad_map_storage_create(void) {
     return NULL;
   }
   return storage;
-}
-
-static char **toad_map_find_key_slot(const toad_map_storage_t *storage, const char *key) {
-  size_t capacity;
-
-  if (!storage || !key) return NULL;
-  capacity = hash_map_capacity(&storage->entries);
-  for (size_t i = 0; i < capacity; ++i) {
-    const void *slot = hash_map_key_at(&storage->entries, i);
-    char *const *stored_key = (char *const *)slot;
-    if (stored_key && *stored_key && strcmp(*stored_key, key) == 0)
-      return (char **)stored_key;
-  }
-  return NULL;
 }
 
 toad_value_t toad_val_map(void) {
@@ -133,13 +126,13 @@ void toad_map_freeze_enum(toad_value_t *map) {
 toad_value_t toad_map_get(const toad_value_t *map, const char *key) {
   char *lookup = (char *)key;
   toad_map_storage_t *storage;
-  toad_value_t *value;
+  toad_map_entry_t *entry;
 
   if (!toad_value_is_object_like(map) || !map->data.map.htab || !key)
     return toad_val_num(0);
   storage = (toad_map_storage_t *)map->data.map.htab;
-  value = (toad_value_t *)hash_map_get(&storage->entries, &lookup);
-  return value ? toad_value_borrow(*value) : toad_val_num(0);
+  entry = (toad_map_entry_t *)hash_map_get(&storage->entries, &lookup);
+  return entry ? toad_value_borrow(entry->value) : toad_val_num(0);
 }
 
 int toad_map_set(toad_value_t *map, const char *key, toad_value_t value) {
@@ -147,7 +140,7 @@ int toad_map_set(toad_value_t *map, const char *key, toad_value_t value) {
   char *owned_key;
   toad_map_storage_t *storage;
   toad_value_t value_copy;
-  toad_value_t *slot;
+  toad_map_entry_t *slot;
 
   if (!toad_value_is_object_like(map) || !key)
     return -1;
@@ -161,11 +154,13 @@ int toad_map_set(toad_value_t *map, const char *key, toad_value_t value) {
 
   storage = (toad_map_storage_t *)map->data.map.htab;
   if (storage->enum_members) return -1;
+  if (key[0] == '_' && key[1] == '_' && strcmp(key, "__ts_stream_kind") == 0)
+    atomic_store_explicit(&toad_any_stream_map, 1, memory_order_relaxed);
   if (toad_value_copy_to_pool(value, &storage->pool, &value_copy) != 0) return -1;
-  slot = (toad_value_t *)hash_map_get(&storage->entries, &lookup);
+  slot = (toad_map_entry_t *)hash_map_get(&storage->entries, &lookup);
   if (slot) {
-    toad_value_destroy(slot);
-    *slot = value_copy;
+    toad_value_destroy(&slot->value);
+    slot->value = value_copy;
     return 0;
   }
 
@@ -174,7 +169,8 @@ int toad_map_set(toad_value_t *map, const char *key, toad_value_t value) {
     toad_value_destroy(&value_copy);
     return -1;
   }
-  if (hash_map_put(&storage->entries, &owned_key, &value_copy) != STL_OK) {
+  toad_map_entry_t entry = { .key = owned_key, .value = value_copy };
+  if (hash_map_put(&storage->entries, &owned_key, &entry) != STL_OK) {
     mem_free(&storage->pool, owned_key);
     toad_value_destroy(&value_copy);
     return -1;
@@ -194,23 +190,19 @@ int toad_map_has(const toad_value_t *map, const char *key) {
 
 int toad_map_delete(toad_value_t *map, const char *key) {
   char *lookup = (char *)key;
-  char **key_slot;
-  char *owned_key;
   toad_map_storage_t *storage;
-  toad_value_t removed;
+  toad_map_entry_t removed;
 
   if (!toad_value_is_object_like(map) || !map->data.map.htab || !key)
     return 0;
 
   storage = (toad_map_storage_t *)map->data.map.htab;
   if (storage->enum_members) return 0;
-  key_slot = toad_map_find_key_slot(storage, key);
-  owned_key = key_slot ? *key_slot : NULL;
   if (hash_map_remove(&storage->entries, &lookup, &removed) != STL_OK)
     return 0;
 
-  mem_free(&storage->pool, owned_key);
-  toad_value_destroy(&removed);
+  mem_free(&storage->pool, removed.key);
+  toad_value_destroy(&removed.value);
   return 1;
 }
 
@@ -249,11 +241,13 @@ size_t toad_map_storage_bytes(const toad_value_t *map) {
 toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {
   char *lookup = (char *)key;
   toad_map_storage_t *storage;
+  toad_map_entry_t *entry;
 
   if (!toad_value_is_object_like(map) || !map->data.map.htab || !key)
     return NULL;
   storage = (toad_map_storage_t *)map->data.map.htab;
-  return (toad_value_t *)hash_map_get(&storage->entries, &lookup);
+  entry = (toad_map_entry_t *)hash_map_get(&storage->entries, &lookup);
+  return entry ? &entry->value : NULL;
 }
 
 void toad_map_free(toad_value_t *map) {
@@ -266,13 +260,10 @@ void toad_map_free(toad_value_t *map) {
   storage = (toad_map_storage_t *)map->data.map.htab;
   capacity = hash_map_capacity(&storage->entries);
   for (size_t i = 0; i < capacity; ++i) {
-    const void *key_slot = hash_map_key_at(&storage->entries, i);
-    const void *value_slot = hash_map_value_at_const(&storage->entries, i);
-    char *const *key = (char *const *)key_slot;
-    const toad_value_t *value = (const toad_value_t *)value_slot;
-    if (!key || !value) continue;
-    mem_free(&storage->pool, *key);
-    toad_value_destroy((toad_value_t *)value);
+    toad_map_entry_t *entry = (toad_map_entry_t *)hash_map_value_at(&storage->entries, i);
+    if (!entry) continue;
+    mem_free(&storage->pool, entry->key);
+    toad_value_destroy(&entry->value);
   }
 
   hash_map_destroy(&storage->entries);
@@ -303,13 +294,11 @@ int toad_map_iter_next(toad_map_iter_t *it, const char **key, toad_value_t *valu
   storage = (toad_map_storage_t *)it->htab;
   while (it->pos < it->bound) {
     size_t slot = it->pos++;
-    const void *key_slot = hash_map_key_at(&storage->entries, slot);
-    const void *value_slot = hash_map_value_at_const(&storage->entries, slot);
-    char *const *stored_key = (char *const *)key_slot;
-    const toad_value_t *stored_value = (const toad_value_t *)value_slot;
-    if (!stored_key || !stored_value) continue;
-    if (key) *key = *stored_key;
-    if (value) *value = toad_value_borrow(*stored_value);
+    const toad_map_entry_t *entry =
+        (const toad_map_entry_t *)hash_map_value_at_const(&storage->entries, slot);
+    if (!entry) continue;
+    if (key) *key = entry->key;
+    if (value) *value = toad_value_borrow(entry->value);
     return 1;
   }
   return 0;

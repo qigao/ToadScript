@@ -1,5 +1,6 @@
 /* Shared array operations for numeric vectors, mixed lists and typed arrays. */
 #include "internal.h"
+#include "var_inline.h"
 
 toad_sequence_op_t toad_sequence_op(const char *name) {
     static const struct {
@@ -361,7 +362,7 @@ static size_t callback_arity(toad_value_t callback, size_t available) {
     size_t arity;
     toad_node_t **params;
     if (callback.type == TOAD_VAL_FUNCTION) {
-        arity = callback.data.function.arg_count;
+        arity = toad_func_arg_count(callback);
         params = callback.data.function.arg_params;
     } else {
         toad_func_t *method = callback.data.bound_method_val.method;
@@ -631,6 +632,8 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
     } else if (find_index) out = toad_val_int(-1);
 
     toad_gc_window_t window = toad_gc_begin(env);
+    toad_seq_fast_frame_t fast_frame;
+    int fast_ready = toad_seq_fast_begin(&fast_frame, callback, arity, env, mc->site);
     for (size_t step = first; !env->aborted && step < count; ++step) {
         toad_gc_iteration(&window);
         if (!eval_loop_tick(env)) break;
@@ -639,7 +642,9 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
         toad_value_t args[] = {toad_value_borrow(out), item, toad_val_int((int64_t)i),
                                toad_value_borrow(source)};
         toad_value_t *values = reduce ? args : args + 1;
-        toad_value_t value = sequence_call(callback, arity, values, env, mc->site);
+        toad_value_t value;
+        if (!fast_ready || !toad_seq_fast_call(&fast_frame, values, &value))
+            value = sequence_call(callback, arity, values, env, mc->site);
         if (env->aborted || env->flow != toad_FLOW_NORMAL) {
             toad_value_destroy(&value);
             break;
@@ -686,6 +691,7 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
         toad_value_destroy(&value);
         if (stop) break;
     }
+    if (fast_ready) toad_seq_fast_end(&fast_frame);
 done:
     toad_value_destroy(&callback);
     toad_value_destroy(&source);

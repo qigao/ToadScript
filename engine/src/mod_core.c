@@ -55,7 +55,7 @@ static toad_value_t core_string_value(mem_pool_t *arena, const char *text) {
 static int core_datetime_from_value(toad_value_t value, datetime_t *out) {
     if (!out) return 0;
     if (value.type == TOAD_VAL_DATETIME) {
-        *out = value.data.datetime;
+        *out = toad_datetime_to_c(value.data.datetime);
         return 1;
     }
     if (value.type == TOAD_VAL_STRING && value.data.string.data) {
@@ -80,8 +80,8 @@ static int core_offset_datetime_from_value(toad_value_t value,
     if (value.type == TOAD_VAL_STRING && value.data.string.data &&
         datetime_parse(value.data.string.data, value.data.string.len, &dt) == 0 &&
         dt.has_tz) {
-        out->datetime = dt;
-        out->offset_minutes = dt.tz_offset;
+        out->datetime = toad_datetime_from_c(dt);
+        out->offset_minutes = (int32_t)dt.tz_offset;
         return 1;
     }
     return 0;
@@ -842,8 +842,10 @@ static toad_value_t fn_datetime_format_rfc822(size_t argc, toad_value_t *args,
         ts = (time_t)args[0].data.integer;
     else if (args[0].type == TOAD_VAL_NUMBER)
         ts = (time_t)args[0].data.number;
-    else if (args[0].type == TOAD_VAL_DATETIME)
-        ts = datetime_to_time(&args[0].data.datetime);
+    else if (args[0].type == TOAD_VAL_DATETIME) {
+        datetime_t dt = toad_datetime_to_c(args[0].data.datetime);
+        ts = datetime_to_time(&dt);
+    }
     else
         return toad_val_str(vstr_from_cstr(""));
     if (ts == (time_t)-1 || datetime_format_rfc822(ts, buf, sizeof(buf)) < 0)
@@ -857,7 +859,7 @@ static toad_value_t fn_offset_datetime_parse(size_t argc, toad_value_t *args,
     toad_offset_datetime_t value;
     if (argc != 1 || !core_offset_datetime_from_value(args[0], &value))
         return core_null_value();
-    return toad_val_offset_datetime(value.datetime, value.offset_minutes);
+    return toad_val_offset_datetime(toad_datetime_to_c(value.datetime), value.offset_minutes);
 }
 
 static toad_value_t fn_offset_datetime_timestamp(size_t argc, toad_value_t *args,
@@ -866,7 +868,8 @@ static toad_value_t fn_offset_datetime_timestamp(size_t argc, toad_value_t *args
     toad_offset_datetime_t value;
     if (argc != 1 || !core_offset_datetime_from_value(args[0], &value))
         return toad_val_num(-1.0);
-    return toad_val_num((double)datetime_to_time(&value.datetime));
+    datetime_t dt = toad_datetime_to_c(value.datetime);
+    return toad_val_num((double)datetime_to_time(&dt));
 }
 
 static toad_value_t fn_offset_datetime_string(size_t argc, toad_value_t *args,

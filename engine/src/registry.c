@@ -4,6 +4,7 @@
  */
 
 #include "internal.h"
+#include "var_inline.h"
 #include <toad/class.h>
 
 #include <string.h>
@@ -17,6 +18,7 @@ static size_t g_registry_count = 0;
 static size_t g_registry_cap = 0;
 static int g_registry_ready = 0;
 static int g_core_registered = 0;
+static atomic_uint_least64_t g_registry_epoch = 1;
 static sync_once_t g_registry_once = SALTS_ONCE_INIT;
 static sync_mutex_t g_registry_mutex;
 
@@ -161,6 +163,15 @@ static toad_value_t *normalize_numeric_args(toad_value_t *args, size_t argc, toa
     if (needs_free) *needs_free = 0;
     if (!args || argc == 0) return args;
 
+    int any_int = 0;
+    for (size_t i = 0; i < argc; ++i) {
+        if (args[i].type == TOAD_VAL_INTEGER) {
+            any_int = 1;
+            break;
+        }
+    }
+    if (!any_int) return args;
+
     toad_value_t *normalized = stack_args;
     if (argc > stack_cap) {
         size_t bytes;
@@ -223,16 +234,20 @@ static void build_mod_cache(toad_env_t *env) {
     env->mod_cache_count = total;
 }
 
-/** O(log n) lookup in the sorted module cache. */
+/** O(log n) lookup in the sorted module cache across env chain. */
 static const toad_func_entry_t *mod_cache_find_entry(
     toad_env_t *env, const char *name) {
     if (!env || !name) return NULL;
-    if (!env->mod_cache) build_mod_cache(env);
-    if (!env->mod_cache || env->mod_cache_count == 0) return NULL;
-
-    return (const toad_func_entry_t *)bsearch(
-        name, (toad_func_entry_t *)env->mod_cache, env->mod_cache_count,
-        sizeof(toad_func_entry_t), search_cmp);
+    for (toad_env_t *e = env; e; e = e->parent) {
+        if (!e->modules || e->module_count == 0) continue;
+        if (!e->mod_cache) build_mod_cache(e);
+        if (!e->mod_cache || e->mod_cache_count == 0) continue;
+        const toad_func_entry_t *hit = (const toad_func_entry_t *)bsearch(
+            name, (toad_func_entry_t *)e->mod_cache, e->mod_cache_count,
+            sizeof(toad_func_entry_t), search_cmp);
+        if (hit) return hit;
+    }
+    return NULL;
 }
 
 static toad_builtin_fn mod_cache_find(toad_env_t *env, const char *name) {
@@ -294,6 +309,7 @@ static void registry_add_module_locked(const toad_module_t *mod) {
     }
     if (mod == toad_module_core()) g_core_registered = 1;
     g_registry_ready = 0; // Need re-sort
+    atomic_fetch_add_explicit(&g_registry_epoch, 1, memory_order_release);
 }
 
 static void registry_init_locked(void) {
@@ -386,9 +402,15 @@ static toad_value_t call_builtin_at(toad_builtin_fn fn, size_t argc, toad_value_
     raw = site && (site->type_args || toad_sequence_contract(site))
         ? eval_typed_builtin(fn, argc, args, env, &scratch, site)
         : fn(argc, args, env, &scratch);
+    if (toad_inline_scalar(raw.type)) {
+        if (scratch.total_allocated || scratch.oversize_head || scratch.recycle_head)
+            mem_destroy(&scratch);
+        return raw;
+    }
     promoted = toad_value_clone_to_env(raw, env);
     toad_value_destroy(&raw);
-    mem_destroy(&scratch);
+    if (scratch.total_allocated || scratch.oversize_head || scratch.recycle_head)
+        mem_destroy(&scratch);
     return promoted;
 }
 
@@ -421,95 +443,173 @@ toad_value_t toad_call_internal(const char *name, size_t argc,
     return eval_named_call(name, argc, args, env, NULL);
 }
 
-toad_value_t eval_named_call(const char *name, size_t argc, toad_value_t *args,
-                             toad_env_t *env, const toad_node_t *site) {
+static inline size_t call_cache_index(const char *name) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)name; *p; ++p)
+        h = (h ^ *p) * 16777619u;
+    return h & (TOAD_CALL_CACHE_SIZE - 1);
+}
+
+static toad_value_t invoke_native_func(toad_func_t *f, size_t argc, toad_value_t *args,
+                                       toad_env_t *env) {
     toad_value_t stack_args[8];
     int normalized_needs_free = 0;
-    toad_value_t *normalized_args = normalize_numeric_args(args, argc, stack_args, 8, &normalized_needs_free);
-    if (argc && !normalized_args)
-        return throw_error(env, NULL, "Cannot prepare function arguments");
-    toad_value_t *builtin_args = builtin_needs_raw_args(name) ? args : normalized_args;
-
-    toad_func_t *f = toad_registered_function(env, name, 0);
-    if (f) {
-        toad_value_t result;
-        if (f->is_script) {
-            result = eval_call_frame(f, argc, args, env, env, NULL, NULL, site);
-        } else {
-            toad_value_t *native_args = (f->data.native.flags & TOAD_NATIVE_PRESERVE_VALUE_TYPES)
-                                          ? args : normalized_args;
-            toad_value_t raw = f->data.native.fn(argc, native_args, env, f->data.native.user_data);
-            result = toad_value_clone_to_env(raw, env);
-            toad_value_destroy(&raw);
-        }
-        if (normalized_needs_free) free(normalized_args);
-        return result;
+    toad_value_t *native_args = args;
+    if (!(f->data.native.flags & TOAD_NATIVE_PRESERVE_VALUE_TYPES)) {
+        native_args = normalize_numeric_args(args, argc, stack_args, 8, &normalized_needs_free);
+        if (argc && !native_args)
+            return throw_error(env, NULL, "Cannot prepare function arguments");
     }
+    toad_value_t raw = f->data.native.fn(argc, native_args, env, f->data.native.user_data);
+    if (normalized_needs_free) free(native_args);
+    if (toad_inline_scalar(raw.type)) return raw;
+    toad_value_t result = toad_value_clone_to_env(raw, env);
+    toad_value_destroy(&raw);
+    return result;
+}
 
-    /* 1.25 Check if name is a variable holding a function value */
-    if (env) {
-        toad_value_t callee = toad_env_get(env, name);
-        if (callee.type == TOAD_VAL_CLASS) {
-            toad_value_t result =
-                toad_oop_instantiate_class_value(callee, name, argc, args, env);
-            if (normalized_needs_free) free(normalized_args);
-            return result;
-        }
-        if (callee.type == TOAD_VAL_BOUND_METHOD) {
-            toad_value_t result = toad_oop_call_bound_method(callee, argc, args, env);
-            if (normalized_needs_free) free(normalized_args);
-            return result;
-        }
-        if (callee.type == TOAD_VAL_FUNCTION && callee.data.function.body) {
-            toad_value_t result = eval_function_value(callee, argc, args, env, NULL, site);
-            if (normalized_needs_free) free(normalized_args);
-            return result;
-        }
+static toad_value_t invoke_builtin(toad_builtin_fn fn, int raw_args, size_t argc,
+                                   toad_value_t *args, toad_env_t *env,
+                                   const toad_node_t *site) {
+    toad_value_t stack_args[8];
+    int normalized_needs_free = 0;
+    toad_value_t *call_args = args;
+    if (!raw_args) {
+        call_args = normalize_numeric_args(args, argc, stack_args, 8, &normalized_needs_free);
+        if (argc && !call_args)
+            return throw_error(env, NULL, "Cannot prepare function arguments");
     }
+    toad_value_t result = call_builtin_at(fn, argc, call_args, env, site);
+    if (normalized_needs_free) free(call_args);
+    return result;
+}
 
-    /* 1.5 Per-env module cache — O(log n) sorted-array lookup */
-    if (env) {
-        /* Try non-namespaced first */
-        toad_builtin_fn mod_fn = mod_cache_find(env, name);
-        if (mod_fn) {
-            toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
-            if (normalized_needs_free) free(normalized_args);
-            return result;
+toad_value_t eval_named_call(const char *name, size_t argc, toad_value_t *args,
+                             toad_env_t *env, const toad_node_t *site) {
+    toad_env_t *cache_root = NULL;
+    toad_var_table_t *cache_vars = NULL;
+    size_t cache_idx = 0;
+    size_t name_len = 0;
+    uint64_t reg_epoch = 0;
+
+    if (env && name) {
+        toad_env_t *root = env;
+        int shadowed = 0;
+        while (root->parent) {
+            if (root->funcs || root->modules || toad_env_has_local(root, name)) {
+                shadowed = 1;
+                break;
+            }
+            root = root->parent;
         }
-
-        /* Try namespaced: "module.func" only inside the named module. */
-        const char *dot = strchr(name, '.');
-        if (dot) {
-            mod_fn = mod_find_in_named_module(env, name, (size_t)(dot - name), dot + 1);
-            if (mod_fn) {
-                toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
-                if (normalized_needs_free) free(normalized_args);
-                return result;
+        if (!shadowed && !root->closure_root && root->vars &&
+            !((toad_var_table_t *)root->vars)->slots) {
+            name_len = strlen(name);
+            if (name_len < TOAD_CALL_KEY_BYTES) {
+                cache_root = root;
+                cache_vars = (toad_var_table_t *)root->vars;
+                cache_idx = call_cache_index(name);
+                reg_epoch = atomic_load_explicit(&g_registry_epoch, memory_order_acquire);
+                if (cache_vars->call_cache) {
+                    toad_call_cache_slot_t *slot = &cache_vars->call_cache[cache_idx];
+                    if (slot->kind != TOAD_CALL_CACHE_EMPTY &&
+                        slot->structure_epoch == root->structure_epoch &&
+                        slot->key[0] == name[0] &&
+                        memcmp(slot->key, name, name_len + 1) == 0) {
+                        if (slot->kind == TOAD_CALL_CACHE_FUNC) {
+                            toad_func_t *f = slot->target.func;
+                            return f->is_script
+                                ? eval_call_frame(f, argc, args, env, env, NULL, NULL, site)
+                                : invoke_native_func(f, argc, args, env);
+                        }
+                        if (slot->map_epoch == cache_vars->map_epoch &&
+                            slot->registry_epoch == reg_epoch) {
+                            return invoke_builtin(slot->target.builtin, slot->raw_args,
+                                                  argc, args, env, site);
+                        }
+                    }
+                }
             }
         }
     }
 
-    /* 2. Module registry — O(log n) sorted-array lookup */
-    /* Try full name first (e.g., "vec.reverse") */
-    toad_builtin_fn mod_fn = toad_registry_find(name);
-    if (mod_fn) {
-        toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
-        if (normalized_needs_free) free(normalized_args);
-        return result;
+    toad_func_t *f = toad_registered_function(env, name, 0);
+    if (f) {
+        if (cache_vars) {
+            if (!cache_vars->call_cache)
+                cache_vars->call_cache = calloc(TOAD_CALL_CACHE_SIZE,
+                                                sizeof(toad_call_cache_slot_t));
+            if (cache_vars->call_cache) {
+                toad_call_cache_slot_t *slot = &cache_vars->call_cache[cache_idx];
+                slot->structure_epoch = cache_root->structure_epoch;
+                slot->map_epoch = cache_vars->map_epoch;
+                slot->registry_epoch = reg_epoch;
+                slot->target.func = f;
+                slot->kind = TOAD_CALL_CACHE_FUNC;
+                slot->raw_args = 0;
+                memcpy(slot->key, name, name_len + 1);
+            }
+        }
+        return f->is_script ? eval_call_frame(f, argc, args, env, env, NULL, NULL, site)
+                            : invoke_native_func(f, argc, args, env);
     }
 
-    /* Check known global built-in namespaces too.  Plugin namespaces are handled
-     * by env modules above and must not fall back to unrelated short names. */
-    const char *final_dot = strchr(name, '.');
-    if (final_dot && is_global_compat_namespace(name, (size_t)(final_dot - name))) {
-        mod_fn = toad_registry_find(final_dot + 1);
-        if (mod_fn) {
-            toad_value_t result = call_builtin_at(mod_fn, argc, builtin_args, env, site);
-            if (normalized_needs_free) free(normalized_args);
-            return result;
+    /* 1.25 Check if name is a variable holding a function value */
+    int has_root_var = 0;
+    if (env) {
+        toad_value_t callee;
+        int found = toad_env_lookup(env, name, &callee);
+        if (found > 0) {
+            has_root_var = 1;
+            if (callee.type == TOAD_VAL_CLASS)
+                return toad_oop_instantiate_class_value(callee, name, argc, args, env);
+            if (callee.type == TOAD_VAL_BOUND_METHOD)
+                return toad_oop_call_bound_method(callee, argc, args, env);
+            if (callee.type == TOAD_VAL_FUNCTION && callee.data.function.body)
+                return eval_function_value(callee, argc, args, env, NULL, site);
+        } else if (found < 0) {
+            has_root_var = 1;
         }
     }
 
-    if (normalized_needs_free) free(normalized_args);
+    toad_builtin_fn mod_fn = NULL;
+    /* 1.5 Per-env module cache — O(log n) sorted-array lookup */
+    if (env) {
+        mod_fn = mod_cache_find(env, name);
+        if (!mod_fn) {
+            const char *dot = strchr(name, '.');
+            if (dot)
+                mod_fn = mod_find_in_named_module(env, name, (size_t)(dot - name), dot + 1);
+        }
+    }
+
+    /* 2. Module registry — O(log n) sorted-array lookup */
+    if (!mod_fn) mod_fn = toad_registry_find(name);
+    if (!mod_fn) {
+        const char *final_dot = strchr(name, '.');
+        if (final_dot && is_global_compat_namespace(name, (size_t)(final_dot - name)))
+            mod_fn = toad_registry_find(final_dot + 1);
+    }
+
+    if (mod_fn) {
+        int raw_args = builtin_needs_raw_args(name);
+        if (cache_vars && !has_root_var) {
+            if (!cache_vars->call_cache)
+                cache_vars->call_cache = calloc(TOAD_CALL_CACHE_SIZE,
+                                                sizeof(toad_call_cache_slot_t));
+            if (cache_vars->call_cache) {
+                toad_call_cache_slot_t *slot = &cache_vars->call_cache[cache_idx];
+                slot->structure_epoch = cache_root->structure_epoch;
+                slot->map_epoch = cache_vars->map_epoch;
+                slot->registry_epoch = atomic_load_explicit(&g_registry_epoch, memory_order_acquire);
+                slot->target.builtin = mod_fn;
+                slot->kind = TOAD_CALL_CACHE_BUILTIN;
+                slot->raw_args = (uint8_t)raw_args;
+                memcpy(slot->key, name, name_len + 1);
+            }
+        }
+        return invoke_builtin(mod_fn, raw_args, argc, args, env, site);
+    }
+
     return toad_call_undefined(env, name);
 }

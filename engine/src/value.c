@@ -95,12 +95,10 @@ toad_value_t toad_value_retain(toad_value_t value) {
     if (!toad_value_uses_managed_payload(value.type) ||
         (toad_is_oop_value(value.type) && !value.storage)) {
         value.storage = NULL;
-        value.storage_aux = NULL;
         value.ownership = TOAD_VALUE_BORROWED;
         return value;
     }
     if (value.storage) mem_buffer_retain(value.storage);
-    if (value.storage_aux) mem_buffer_retain(value.storage_aux);
     value.ownership = TOAD_VALUE_OWNED;
     return value;
 }
@@ -109,7 +107,6 @@ toad_value_t toad_value_borrow(toad_value_t value) {
     if (value.type == TOAD_VAL_TYPED_ARRAY) value.data.typed_array.heap_owned = 0;
     if (!toad_value_uses_managed_payload(value.type)) {
         value.storage = NULL;
-        value.storage_aux = NULL;
     }
     value.ownership = TOAD_VALUE_BORROWED;
     return value;
@@ -120,11 +117,39 @@ void toad_value_release_storage(toad_value_t *value) {
     if (toad_value_uses_managed_payload(value->type) &&
         value->ownership == TOAD_VALUE_OWNED) {
         if (value->storage) mem_buffer_release(value->storage);
-        if (value->storage_aux) mem_buffer_release(value->storage_aux);
     }
     value->storage = NULL;
-    value->storage_aux = NULL;
     value->ownership = TOAD_VALUE_BORROWED;
+}
+
+static int toad_copy_enum_strings(mem_pool_t *pool, toad_enum_value_t src,
+                                  mem_buffer_t **out_storage, toad_enum_value_t *out) {
+    size_t tlen = src.type_name_len;
+    size_t slen = src.symbol_len;
+    if ((tlen && !src.type_name) || (slen && !src.symbol)) return -1;
+    out->value = src.value;
+    out->type_name_len = src.type_name_len;
+    out->symbol_len = src.symbol_len;
+    if (tlen == 0 && slen == 0) {
+        *out_storage = NULL;
+        out->type_name = "";
+        out->symbol = "";
+        return 0;
+    }
+    if (tlen > SIZE_MAX - 2U || slen > SIZE_MAX - 2U - tlen) return -1;
+    size_t total = tlen + 1U + slen + 1U;
+    mem_buffer_t *buffer = mem_get_buffer(pool, total);
+    if (!buffer) return -1;
+    char *data = (char *)mem_buffer_data(buffer);
+    if (tlen) memcpy(data, src.type_name, tlen);
+    data[tlen] = '\0';
+    if (slen) memcpy(data + tlen + 1U, src.symbol, slen);
+    data[tlen + 1U + slen] = '\0';
+    mem_set_used(buffer, total);
+    *out_storage = buffer;
+    out->type_name = data;
+    out->symbol = data + tlen + 1U;
+    return 0;
 }
 
 int toad_value_copy_to_pool(toad_value_t value, mem_pool_t *pool,
@@ -135,11 +160,9 @@ int toad_value_copy_to_pool(toad_value_t value, mem_pool_t *pool,
     if (!pool || !out) return -1;
     copied = value;
     copied.storage = NULL;
-    copied.storage_aux = NULL;
 
     if (toad_value_uses_managed_payload(value.type) && value.storage &&
-        mem_buffer_pool(value.storage) == pool &&
-        (!value.storage_aux || mem_buffer_pool(value.storage_aux) == pool)) {
+        mem_buffer_pool(value.storage) == pool) {
         *out = toad_value_retain(value);
         return 0;
     }
@@ -162,16 +185,9 @@ int toad_value_copy_to_pool(toad_value_t value, mem_pool_t *pool,
             break;
         case TOAD_VAL_ENUM:
         case TOAD_VAL_FLAGS:
-            if (toad_copy_view(pool, value.data.enum_val.type_name, 1,
-                                 &copied.storage,
-                                 &copied.data.enum_val.type_name) != 0)
+            if (toad_copy_enum_strings(pool, value.data.enum_val,
+                                       &copied.storage, &copied.data.enum_val) != 0)
                 return -1;
-            if (toad_copy_view(pool, value.data.enum_val.symbol, 1,
-                                 &copied.storage_aux,
-                                 &copied.data.enum_val.symbol) != 0) {
-                toad_value_release_storage(&copied);
-                return -1;
-            }
             break;
         case TOAD_VAL_VECTOR:
             copied.data.vector.data = NULL;
@@ -244,7 +260,7 @@ int toad_value_copy_to_pool(toad_value_t value, mem_pool_t *pool,
             break;
     }
 
-    if (copied.storage || copied.storage_aux)
+    if (copied.storage)
         copied.ownership = TOAD_VALUE_OWNED;
 
     *out = copied;
@@ -315,11 +331,12 @@ int toad_list_push(toad_value_t *list, toad_value_t item) {
         list->data.list.items[list->data.list.count++] = stored;
         return 0;
     }
-    if (list->data.list.capacity > SIZE_MAX / 2U) {
+    if (list->data.list.capacity > UINT32_C(0x3fffffff) ||
+        (size_t)list->data.list.capacity > SIZE_MAX / 2U) {
         toad_value_destroy(&stored);
         return -1;
     }
-    new_capacity = list->data.list.capacity ? list->data.list.capacity * 2U : 4U;
+    new_capacity = list->data.list.capacity ? (size_t)list->data.list.capacity * 2U : 4U;
 
     if (list->data.list.heap_owned) {
         vec.data = list->data.list.items;
@@ -355,9 +372,9 @@ int toad_list_push(toad_value_t *list, toad_value_t item) {
         return -1;
     }
     list->data.list.items = (toad_value_t *)vec.data;
-    list->data.list.count = vec.size;
-    list->data.list.capacity = vec.capacity;
-    list->data.list.heap_owned = 1;
+    list->data.list.count = (uint32_t)vec.size;
+    list->data.list.capacity = (uint32_t)vec.capacity;
+    list->data.list.heap_owned = 1u;
     list->ownership = TOAD_VALUE_OWNED;
     return 0;
 }
@@ -366,11 +383,19 @@ void toad_value_destroy(toad_value_t *value) {
     size_t i;
 
     if (!value) return;
+    /* Hot fast path for inline scalars and borrowed non-owning handles. */
+    if (value->type == TOAD_VAL_NUMBER || value->type == TOAD_VAL_INTEGER ||
+        value->type == TOAD_VAL_BOOL || value->type == TOAD_VAL_NULL) {
+        value->type = TOAD_VAL_NULL;
+        value->ownership = TOAD_VALUE_BORROWED;
+        value->storage = NULL;
+        return;
+    }
     if (value->ownership == TOAD_VALUE_BORROWED &&
         (value->type == TOAD_VAL_MAP || value->type == TOAD_VAL_OBJECT ||
          value->type == TOAD_VAL_LIST || value->type == TOAD_VAL_SET)) {
-        memset(value, 0, sizeof(*value));
         value->type = TOAD_VAL_NULL;
+        value->storage = NULL;
         return;
     }
     if (value->type == TOAD_VAL_COROUTINE) {

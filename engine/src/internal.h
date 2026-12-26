@@ -36,12 +36,11 @@ static inline int toad_is_oop_value(toad_value_type_t type) {
 static inline toad_value_t eval_static_method_value(const toad_func_t *method) {
     toad_value_t value = {.type = TOAD_VAL_FUNCTION};
     value.data.function.arg_params = method->data.script.arg_params;
-    value.data.function.arg_count = method->data.script.arg_count;
     value.data.function.body = method->data.script.body;
     value.data.function.closure_env = method->closure_env;
     value.data.function.owner_class = method->owner_class;
-    value.data.function.is_static_method = method->is_static_method;
-    value.data.function.access_level = method->access_level;
+    toad_func_set_meta(&value, method->data.script.arg_count,
+                       method->access_level, method->is_static_method);
     return toad_value_retain(value);
 }
 struct hash_map;
@@ -79,6 +78,7 @@ int toad_pattern_selects_key(const toad_node_t *pattern, const char *key);
 toad_value_t toad_restore_packed_integer(const toad_type_t *type, toad_value_t value,
                                            toad_env_t *env);
 int toad_type_wants_integer(const toad_type_t *type);
+int toad_type_needs_object_materialize(const toad_type_t *type, toad_env_t *env);
 int toad_materialize_elements(const toad_type_t *type, toad_value_t *owned, toad_env_t *env);
 /* Validate a length-delimited string and return a caller-owned C key. */
 char *toad_copy_map_key(const toad_node_t *node, toad_env_t *env, vstr text);
@@ -104,12 +104,41 @@ const toad_type_t *toad_bind_contract(const toad_type_t *type, toad_env_t *env, 
 toad_type_t *toad_copy_type_arguments(const toad_type_t *types, toad_env_t *caller,
                                       mem_pool_t *arena);
 
+/* Shared inline call-frame slot geometry (used by runtime.c and resolve.c). */
+enum { TOAD_FRAME_SLOTS = 6, TOAD_FRAME_NAME_BYTES = 24 };
+
+void toad_resolve_slots(toad_node_t *root);
+
 /* Internal registry */
 void toad_registry_init(void);
 toad_builtin_fn toad_registry_find(const char *name);
 toad_value_t toad_env_eval_node(const toad_node_t *node, toad_env_t *env);
 toad_env_t *toad_env_snapshot(toad_env_t *env);
 toad_env_t *toad_capture_function(toad_env_t *env, const toad_node_t *node);
+int toad_has_any_stream_map(void);
+int toad_instance_get_field_with_access(toad_instance_t *instance, const char *name,
+                                        toad_value_t *out_value, int *out_access,
+                                        toad_class_t **out_owner);
+int toad_class_get_instance_field_meta(toad_class_t *klass, const char *name,
+                                       size_t *out_index, int *out_access,
+                                       toad_class_t **out_owner,
+                                       const char **out_declared_type);
+int toad_instance_set_field_at_checked(toad_instance_t *instance, size_t index,
+                                       int has_index, const char *name,
+                                       const char *declared_type, toad_value_t value,
+                                       char *error_msg, size_t error_msg_len);
+int toad_env_assign_scalar(toad_env_t *env, const char *name, toad_value_t value);
+int toad_env_update_scalar(toad_env_t *env, const char *name, int op, toad_value_t rhs,
+                           int postfix, toad_value_t *out);
+int toad_env_bind_constant_borrowed_if_absent(toad_env_t *env, const char *name,
+                                              toad_value_t value);
+toad_env_t *toad_env_new_capture_scope(toad_env_t *env);
+int toad_env_attach_object(toad_env_t *scope, toad_value_t object);
+toad_value_t toad_call_promise(toad_env_t *env, const toad_node_t *site,
+                               const char *name, size_t argc, toad_value_t *args);
+int toad_initializer_uses_receiver(const toad_node_t *node);
+toad_env_t *eval_alloc_block_scope(toad_env_t *parent);
+void eval_free_block_scope(toad_env_t *parent, toad_env_t *child);
 int toad_env_lookup(toad_env_t *env, const char *name, toad_value_t *out);
 toad_env_t *toad_env_function_scope(toad_env_t *env);
 int toad_env_reserve_lexical(toad_env_t *env, const char *name);
@@ -463,6 +492,19 @@ static inline toad_flow_t eval_consume_jump(toad_env_t *env, int is_loop) {
     return flow;
 }
 
+#if defined(_MSC_VER)
+#define TOAD_EVAL_NOINLINE __declspec(noinline)
+#elif defined(__GNUC__)
+#define TOAD_EVAL_NOINLINE __attribute__((noinline))
+#else
+#define TOAD_EVAL_NOINLINE
+#endif
+
+int eval_update_required(toad_update_t update, toad_value_t old);
+toad_value_t eval_binary_values(const toad_node_t *node, toad_env_t *env, int op,
+                                toad_value_t l_val, toad_value_t r_val);
+toad_value_t eval_collection_node(const toad_node_t *node, toad_env_t *env);
+toad_value_t eval_member_node(const toad_node_t *node, toad_env_t *env);
 int eval_node_tick(toad_env_t *env);
 int eval_loop_tick(toad_env_t *env);
 enum { TOAD_GC_BATCH = 64 };
@@ -484,6 +526,8 @@ int append_template_value(tstr *result, toad_value_t value);
 toad_value_t eval_promote_string(tstr text, const toad_node_t *node, toad_env_t *env);
 
 toad_value_t eval_async_method(mc_ctx_t *mc);
+toad_value_t toad_env_array_mutate(mc_ctx_t *mc, int push);
+toad_value_t toad_env_delete_map_entry(mc_ctx_t *mc, const char *key);
 toad_value_t eval_list_method(mc_ctx_t *mc);
 toad_value_t eval_map_method(mc_ctx_t *mc);
 toad_value_t eval_bytes_method(mc_ctx_t *mc);

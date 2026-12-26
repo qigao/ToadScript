@@ -441,7 +441,6 @@ spec("toad_script_host_result") {
                   TOAD_SCRIPT_STATUS_INVALID_ARGUMENT);
       check_equal(actual.type, TOAD_VAL_NULL);
       check_null(actual.storage);
-      check_null(actual.storage_aux);
     }
   }
 

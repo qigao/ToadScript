@@ -103,7 +103,7 @@ spec("OOP runtime") {
             toad_env_free(&env);
         }
 
-        it("runs computed fields through cached and uncached host member helpers") {
+        it("runs computed fields and callable fields through AST evaluation") {
             toad_env_t env;
             toad_env_init(&env);
             const char *source =
@@ -112,7 +112,15 @@ spec("OOP runtime") {
                 "set value(n){this.writes++;this.n=n;}"
                 "add=x=>this.n+x; get plus(){return this.add;}"
                 "static n=40;static get total(){return Counter.n;}"
-                "static set total(n){Counter.n=n;} } box=new Counter();";
+                "static set total(n){Counter.n=n;} }"
+                "box=new Counter();"
+                "box.value = 40;"
+                "r1 = box.value;"
+                "r2 = box.value;"
+                "r3 = box.add(2);"
+                "r4 = box.plus(2);"
+                "Counter.total = 42;"
+                "r5 = Counter.total;";
             toad_node_t *root = toad_parse(source, strlen(source));
             check_not_null(root);
             toad_value_t result = toad_eval(root, &env);
@@ -120,26 +128,17 @@ spec("OOP runtime") {
             toad_free(root);
             check_equal(env.flow, toad_FLOW_NORMAL);
             check_equal(env.aborted, 0);
-            toad_oop_field_cache_t instance_cache = {0}, static_cache = {0};
-            toad_oop_set_member_cached_checked_numeric("box", "value", 40.0, &instance_cache,
-                                                        NULL, &env);
-            result = toad_oop_get_member_cached_checked("box", "value", &instance_cache, NULL, &env);
-            check_equal(value_to_double(result), 40.0);
-            check_equal(value_to_double(toad_oop_get_member("box", "value", &env)), 40.0);
-            check_equal(value_to_double(toad_oop_get_member("box", "reads", &env)), 2.0);
-            check_equal(value_to_double(toad_oop_get_member("box", "writes", &env)), 1.0);
-            check_null(instance_cache.slot);
-            double increment = 2.0;
-            result = toad_oop_call_method_numeric("box", "add", 1, &increment, &env);
-            check_equal(value_to_double(result), 42.0);
-            result = toad_oop_call_method_numeric("box", "plus", 1, &increment, &env);
-            check_equal(value_to_double(result), 42.0);
-            toad_oop_set_member_numeric("Counter", "total", 42.0, &env);
-            result = toad_oop_get_member_cached_checked("Counter", "total", &static_cache, NULL, &env);
-            check_equal(value_to_double(result), 42.0);
-            check_null(static_cache.slot);
-            check_equal(env.flow, toad_FLOW_NORMAL);
-            check_equal(env.aborted, 0);
+            check_equal(value_to_double(toad_env_get(&env, "r1")), 40.0);
+            check_equal(value_to_double(toad_env_get(&env, "r2")), 40.0);
+            check_equal(value_to_double(toad_env_get(&env, "r3")), 42.0);
+            check_equal(value_to_double(toad_env_get(&env, "r4")), 42.0);
+            check_equal(value_to_double(toad_env_get(&env, "r5")), 42.0);
+            toad_value_t box = toad_env_get(&env, "box");
+            toad_value_t reads = {0}, writes = {0};
+            check(toad_instance_get_field(box.data.instance_val.instance, "reads", &reads));
+            check(toad_instance_get_field(box.data.instance_val.instance, "writes", &writes));
+            check_equal(value_to_double(reads), 2.0);
+            check_equal(value_to_double(writes), 1.0);
             toad_env_free(&env);
         }
 
