@@ -162,6 +162,7 @@ int toad_vm_exec_for_of(const struct toad_bc_chunk_s *chunk, toad_value_t *colle
                         toad_env_t *env, toad_value_t *out);
 int toad_vm_exec_func(const struct toad_bc_chunk_s *chunk, toad_func_t *func,
                       toad_instance_t *receiver,
+                      const toad_type_t *site_type_args,
                       size_t argc, const toad_value_t *args,
                       toad_env_t *caller_env, toad_value_t *out);
 struct toad_vm_coro_state_s *toad_vm_coro_create(const struct toad_bc_chunk_s *chunk,
@@ -182,6 +183,8 @@ toad_builtin_fn toad_registry_find(const char *name);
 toad_value_t toad_env_eval_node(const toad_node_t *node, toad_env_t *env);
 toad_env_t *toad_env_snapshot(toad_env_t *env);
 toad_env_t *toad_capture_function(toad_env_t *env, const toad_node_t *node);
+toad_value_t *toad_map_storage_get_ptr(const void *htab, const char *key);
+size_t toad_map_storage_count(const void *htab);
 int toad_has_any_stream_map(void);
 int toad_instance_get_field_with_access(toad_instance_t *instance, const char *name,
                                         toad_value_t *out_value, int *out_access,
@@ -387,6 +390,10 @@ int toad_vm_exec_vector_seq(toad_sequence_op_t op, toad_value_t source,
                             int has_init, toad_value_t init_val, int pack,
                             const toad_type_t *contract, const toad_node_t *site,
                             toad_env_t *env, toad_value_t *out);
+int toad_vm_exec_sort_indices(toad_value_t source, toad_value_t comparator,
+                              size_t arity, size_t count, size_t *buffer,
+                              size_t **out_indices, const toad_node_t *obj_node,
+                              const toad_node_t *site, toad_env_t *env);
 toad_value_t toad_enumerate_own(toad_value_t source, toad_sequence_op_t op, toad_env_t *env);
 toad_value_t toad_object_has_own(toad_value_t source, toad_value_t key, toad_env_t *env);
 toad_value_t toad_collect_iterable(toad_value_t source, const toad_value_t *mapper, int entries,

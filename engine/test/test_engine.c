@@ -16,6 +16,7 @@
 const toad_module_t *toad_module_string(void);
 const toad_module_t *toad_module_math(void);
 extern void toad_vm_set_enabled(int enabled);
+extern int toad_vm_exec_loop(const struct toad_bc_chunk_s *chunk, toad_env_t *env, toad_value_t *out);
 
 /* Helper to convert toad_value_t to double (handles INTEGER, NUMBER and BOOL) */
 static double value_to_double(toad_value_t val) {
@@ -3922,6 +3923,356 @@ suite("toad_grammar") {
             toad_value_destroy(&r2);
             toad_free(root);
             toad_env_free(&env);
+        }
+
+        it("accelerates read-only map/string registers and structural record contracts in Micro-VM") {
+            char err[256] = {0};
+
+            /* 1. Generic Key Projection (read<T, K>(row, 'amount')) */
+            {
+                const char *src =
+                    "function read<T, K extends keyof T>(v: T, k: K): T[K] { return v[k]; }\n"
+                    "let row: { id: number; amount: number } = { id: 1, amount: 42 };\n"
+                    "let sum: number = 0;\n"
+                    "for (let i = 0; i < 64; i++) { sum += read(row, 'amount'); }\n"
+                    "sum;\n";
+                toad_env_t env_vm, env_ast;
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                check_not_null(root->data.block.statements[0]->data.func_def.body->data.block.bytecode);
+                check_not_null(root->data.block.statements[3]->data.for_loop.bytecode);
+                for (size_t s = 0; s < 3; ++s) {
+                    toad_value_t stv = toad_eval(root->data.block.statements[s], &env_vm);
+                    toad_value_destroy(&stv);
+                    check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                }
+                toad_value_t loop_out = {.type = TOAD_VAL_NULL};
+                check_equal(toad_vm_exec_loop(root->data.block.statements[3]->data.for_loop.bytecode,
+                                              &env_vm, &loop_out), 1);
+                toad_value_destroy(&loop_out);
+                toad_value_t r_vm = toad_eval(root->data.block.statements[4], &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+                check_true(fabs(value_to_double(r_vm) - 2688.0) < 1e-9);
+                check_true(fabs(value_to_double(r_vm) - value_to_double(r_ast)) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+            }
+
+            /* 2. Recursive Records (interface Link + recursive total) + deep recursion (>128) */
+            {
+                const char *src =
+                    "interface Link { value: number; next?: Link; }\n"
+                    "function total(node: Link): number {\n"
+                    "  if (!node.next) return node.value;\n"
+                    "  return node.value + total(node.next);\n"
+                    "}\n"
+                    "let root: Link = { value: 10, next: { value: 12, next: { value: 20 } } };\n"
+                    "let sum: number = 0;\n"
+                    "for (let i = 0; i < 16; i++) { sum += total(root); }\n"
+                    "sum;\n";
+                toad_env_t env_vm, env_ast;
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                check_not_null(root->data.block.statements[1]->data.func_def.body->data.block.bytecode);
+                check_not_null(root->data.block.statements[4]->data.for_loop.bytecode);
+                for (size_t s = 0; s < 4; ++s) {
+                    toad_value_t stv = toad_eval(root->data.block.statements[s], &env_vm);
+                    toad_value_destroy(&stv);
+                    check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                }
+                toad_value_t loop_out = {.type = TOAD_VAL_NULL};
+                check_equal(toad_vm_exec_loop(root->data.block.statements[4]->data.for_loop.bytecode,
+                                              &env_vm, &loop_out), 1);
+                toad_value_destroy(&loop_out);
+                toad_value_t r_vm = toad_eval(root->data.block.statements[5], &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+                check_true(fabs(value_to_double(r_vm) - 672.0) < 1e-9);
+                check_true(fabs(value_to_double(r_vm) - value_to_double(r_ast)) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+            }
+
+            /* 3. Deep map recursion > 128 levels delegates via vm_slow_call_fallback,
+             *    and >16-deep Link record delegates vm_check_map_record -> toad_type_accepts */
+            {
+                const char *deep_src =
+                    "function walk(node: any, n: number): number {\n"
+                    "  if (n <= 0) return node.value;\n"
+                    "  return node.value + walk(node, n - 1);\n"
+                    "}\n"
+                    "let item: any = { value: 2 };\n"
+                    "let acc: number = 0;\n"
+                    "for (let i = 0; i < 2; i++) { acc += walk(item, 135); }\n"
+                    "acc;\n";
+                toad_env_t env_vm, env_ast;
+                toad_env_init(&env_vm);
+                env_vm.max_recursion = 200;
+                toad_node_t *root = toad_parse(deep_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                toad_value_t r_vm = toad_eval(root, &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                /* 2 * (136 * 2) = 544 */
+                check_true(fabs(value_to_double(r_vm) - 544.0) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_free(root);
+                toad_env_free(&env_vm);
+
+                const char *med_link =
+                    "interface Link { value: number; next?: Link; }\n"
+                    "function total(node: Link): number {\n"
+                    "  if (!node.next) return node.value;\n"
+                    "  return node.value + total(node.next);\n"
+                    "}\n"
+                    "let cur: Link = { value: 1 };\n"
+                    "for (let i = 0; i < 19; i++) { cur = { value: 1, next: cur }; }\n"
+                    "let acc: number = 0;\n"
+                    "for (let i = 0; i < 2; i++) { acc += total(cur); }\n"
+                    "acc;\n";
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                root = toad_parse(med_link, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                r_vm = toad_eval(root, &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+                check_true(fabs(value_to_double(r_vm) - 40.0) < 1e-9);
+                check_true(fabs(value_to_double(r_vm) - value_to_double(r_ast)) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+            }
+
+            /* 4. Runtime contract errors: malformed deep Link, wrong generic key/field, contract reassignment */
+            {
+                const char *bad_deep =
+                    "interface Link { value: number; next?: Link; }\n"
+                    "function total(node: Link): number {\n"
+                    "  if (!node.next) return node.value;\n"
+                    "  return node.value + total(node.next);\n"
+                    "}\n"
+                    "let bad: any = { value: 10, next: { value: 12, next: { value: 'oops' } } };\n"
+                    "let sum: number = 0;\n"
+                    "for (let i = 0; i < 2; i++) { sum += total(bad); }\n";
+                toad_env_t env;
+                toad_env_init(&env);
+                toad_node_t *root = toad_parse(bad_deep, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+                toad_value_destroy(&r);
+                toad_free(root);
+                toad_env_free(&env);
+
+                const char *bad_key =
+                    "function read<T, K extends keyof T>(v: T, k: K): T[K] { return v[k]; }\n"
+                    "let row: { amount: number } = { amount: 42 };\n"
+                    "let k: any = 'other';\n"
+                    "let sum: number = 0;\n"
+                    "for (let i = 0; i < 2; i++) { sum += read<{ amount: number }, 'amount'>(row, k); }\n";
+                toad_env_init(&env);
+                root = toad_parse(bad_key, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                r = toad_eval(root, &env);
+                check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+                toad_value_destroy(&r);
+                toad_free(root);
+                toad_env_free(&env);
+
+                /* Reassigning a VM_PRIM_CONTRACT parameter must refuse VM compile and throw in AST */
+                const char *bad_reassign =
+                    "interface Link { value: number; }\n"
+                    "function mutateParam(node: Link): number {\n"
+                    "  let v: any = 123;\n"
+                    "  node = v;\n"
+                    "  return 1;\n"
+                    "}\n"
+                    "mutateParam({ value: 1 });\n";
+                toad_env_init(&env);
+                root = toad_parse(bad_reassign, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                check(root->data.block.statements[1]->data.func_def.body->data.block.bytecode == NULL);
+                r = toad_eval(root, &env);
+                check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+                toad_value_destroy(&r);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+
+            /* 5. Empty object falsiness, === vs ==, missing key -> null, and cloned map/string return */
+            {
+                const char *sem_src =
+                    "function checkSemantics(a: any, b: any, k: any): number {\n"
+                    "  let score = 0;\n"
+                    "  if (!a) score += 1;\n"
+                    "  if (b) score += 2;\n"
+                    "  if (b === b) score += 4;\n"
+                    "  if (a === b) score += 100;\n"
+                    "  if (b[k] == null) score += 8;\n"
+                    "  if (k === 'missing') score += 16;\n"
+                    "  if (k == 'other') score += 400;\n"
+                    "  return score;\n"
+                    "}\n"
+                    "function echoMap(m: any): any { return m; }\n"
+                    "let empty = {};\n"
+                    "let full = { x: 7, name: 'ok' };\n"
+                    "let total = 0;\n"
+                    "for (let i = 0; i < 4; i++) { total += checkSemantics(empty, full, 'missing'); }\n"
+                    "let cloned = echoMap(full);\n"
+                    "cloned.x = 99;\n"
+                    "total + full.x + cloned.x;\n";
+                toad_env_t env_vm, env_ast;
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                toad_node_t *root = toad_parse(sem_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                toad_value_t r_vm = toad_eval(root, &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+                /* score = 1+2+4+8+16 = 31; 4*31 = 124; 124 + 7 + 99 = 230 */
+                check_true(fabs(value_to_double(r_vm) - 230.0) < 1e-9);
+                check_true(fabs(value_to_double(r_vm) - value_to_double(r_ast)) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+
+                /* Loose == between two maps throws in both VM and AST */
+                const char *bad_map_eq =
+                    "function cmpMaps(a: any, b: any): any { return a == b; }\n"
+                    "let m1 = {}; let m2 = { x: 1 };\n"
+                    "let c = 0; for (let i = 0; i < 2; i++) { if (cmpMaps(m1, m2)) c += 1; }\n";
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                root = toad_parse(bad_map_eq, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                r_vm = toad_eval(root, &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_THROW);
+                toad_vm_set_enabled(0);
+                r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_THROW);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+            }
+
+            /* 6. List map (generic callback pipeline), unpacked int64 list.map, and stable VM toSorted */
+            {
+                const char *seq_src =
+                    "function present<T>(v: T | null): v is T { return v != null; }\n"
+                    "function amount<T>(row: T): T extends { value: infer V } ? V : never { return row.value; }\n"
+                    "let src = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0];\n"
+                    "let rows: ({ value: number } | null)[] = Array.from(src, v => v % 2 == 0 ? { value: v } : null);\n"
+                    "let selected: number[] = rows.filter(present).map(amount);\n"
+                    "let s1 = selected.reduce((a, b) => a + b, 0);\n"
+                    "let items = Array.from(src, v => ({ group: v % 3, rank: v }));\n"
+                    "let ordered = items.toSorted((a, b) => a.group - b.group);\n"
+                    "let s2 = ordered[0].rank * 1000 + ordered[1].rank * 100 + ordered[2].rank * 10 + ordered[7].rank;\n"
+                    "s1 + s2;\n";
+                toad_env_t env_vm, env_ast;
+                toad_env_init(&env_vm);
+                toad_env_init(&env_ast);
+                toad_node_t *root = toad_parse(seq_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env_vm, err, sizeof(err)), 0);
+                toad_value_t r_vm = toad_eval(root, &env_vm);
+                check_equal(env_vm.flow, toad_FLOW_NORMAL);
+                toad_vm_set_enabled(0);
+                toad_value_t r_ast = toad_eval(root, &env_ast);
+                toad_vm_set_enabled(1);
+                check_equal(env_ast.flow, toad_FLOW_NORMAL);
+                /* s1 = 0+2+4+6 = 12; ordered ranks: [0,3,6, 1,4,7, 2,5] => 0*1000+3*100+6*10+5 = 365; total = 377 */
+                check_true(fabs(value_to_double(r_vm) - 377.0) < 1e-9);
+                check_true(fabs(value_to_double(r_vm) - value_to_double(r_ast)) < 1e-9);
+                toad_value_destroy(&r_vm);
+                toad_value_destroy(&r_ast);
+                toad_free(root);
+                toad_env_free(&env_ast);
+                toad_env_free(&env_vm);
+
+                /* Unpacked integer map on list must preserve TOAD_VAL_INTEGER tags */
+                const char *int_map_src =
+                    "let objs = [{ n: 10 }, { n: 20 }];\n"
+                    "let mapped = objs.map(o => o.n);\n"
+                    "mapped[0];\n";
+                toad_env_t env;
+                toad_env_init(&env);
+                root = toad_parse(int_map_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t ri = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(ri.type, TOAD_VAL_INTEGER);
+                check_equal(ri.data.integer, 10);
+                toad_value_destroy(&ri);
+                toad_free(root);
+                toad_env_free(&env);
+
+                /* Invalid comparator return (string / NaN) in VM toSorted throws exact error */
+                const char *bad_cmp =
+                    "let objs: { g: any }[] = [{ g: 'a' }, { g: 'b' }];\n"
+                    "objs.toSorted((a, b) => a.g);\n";
+                toad_env_init(&env);
+                root = toad_parse(bad_cmp, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t rb = toad_eval(root, &env);
+                check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+                toad_value_destroy(&rb);
+                toad_free(root);
+                toad_env_free(&env);
+
+                const char *nan_cmp =
+                    "let objs = [{ g: 1.0 }, { g: 2.0 }];\n"
+                    "objs.toSorted((a, b) => (a.g - a.g) / (b.g - b.g));\n";
+                toad_env_init(&env);
+                root = toad_parse(nan_cmp, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                rb = toad_eval(root, &env);
+                check_true(env.flow == toad_FLOW_THROW || env.aborted != 0);
+                toad_value_destroy(&rb);
+                toad_free(root);
+                toad_env_free(&env);
+            }
         }
     }
 }

@@ -2264,14 +2264,14 @@ toad_value_t eval_call_frame(toad_func_t *func, size_t argc, toad_value_t *args,
     if (!func || !func->is_script || !parent_env || !caller_env) return zero;
 
     if (!map_receiver && !caller_env->exec_script_body &&
-        (!site || !site->type_args) &&
         func->data.script.body && func->data.script.body->type == TOAD_NODE_BLOCK &&
         func->data.script.body->data.block.bytecode &&
         ((!receiver && !func->owner_class) ||
          (receiver && func->owner_class && !func->is_static_method))) {
         toad_value_t vm_out;
         if (toad_vm_exec_func(func->data.script.body->data.block.bytecode, func,
-                              receiver, argc, args, caller_env, &vm_out))
+                              receiver, site ? site->type_args : NULL,
+                              argc, args, caller_env, &vm_out))
             return vm_out;
     }
 

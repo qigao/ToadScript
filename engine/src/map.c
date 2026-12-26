@@ -432,13 +432,11 @@ size_t toad_map_storage_bytes(const toad_value_t *map) {
   return total;
 }
 
-toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {
-  toad_map_storage_t *storage;
+toad_value_t *toad_map_storage_get_ptr(const void *htab, const char *key) {
+  toad_map_storage_t *storage = (toad_map_storage_t *)htab;
   toad_map_entry_t *entry;
 
-  if (!toad_value_is_object_like(map) || !map->data.map.htab || !key)
-    return NULL;
-  storage = (toad_map_storage_t *)map->data.map.htab;
+  if (!storage || !key) return NULL;
   if (!storage->use_hash) {
     entry = toad_map_find_small(storage, key);
   } else {
@@ -446,6 +444,19 @@ toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {
     entry = (toad_map_entry_t *)hash_map_get(storage->entries, &lookup);
   }
   return entry ? &entry->value : NULL;
+}
+
+size_t toad_map_storage_count(const void *htab) {
+  const toad_map_storage_t *storage = (const toad_map_storage_t *)htab;
+  if (!storage) return 0;
+  if (!storage->use_hash) return storage->small_count;
+  return storage->entries ? hash_map_size(storage->entries) : 0;
+}
+
+toad_value_t *toad_map_get_ptr(const toad_value_t *map, const char *key) {
+  if (!toad_value_is_object_like(map) || !map->data.map.htab || !key)
+    return NULL;
+  return toad_map_storage_get_ptr(map->data.map.htab, key);
 }
 
 void toad_map_free(toad_value_t *map) {

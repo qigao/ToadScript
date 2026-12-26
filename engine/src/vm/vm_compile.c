@@ -128,8 +128,15 @@ static uint8_t vm_alloc_reg(vm_compiler_t *c) {
 
 static int vm_add_const(vm_compiler_t *c, toad_reg_t val) {
     for (uint16_t i = 0; i < c->const_count; ++i) {
-        if (c->consts[i].tag == val.tag && c->consts[i].u.i == val.u.i)
+        if (c->consts[i].tag != val.tag) continue;
+        if (val.tag == TOAD_REG_STR) {
+            if (c->consts[i].aux == val.aux && c->consts[i].flags == val.flags &&
+                (c->consts[i].u.p == val.u.p ||
+                 (val.aux > 0 && memcmp(c->consts[i].u.p, val.u.p, val.aux) == 0)))
+                return (int)i;
+        } else if (c->consts[i].u.i == val.u.i) {
             return (int)i;
+        }
     }
     if (c->const_count >= TOAD_VM_MAX_CONSTS) {
         c->failed = 1;
@@ -728,8 +735,6 @@ static int vm_expr_always_numeric(const toad_node_t *node) {
                    op == toad_TOKEN_MULTIPLY || op == toad_TOKEN_DIVIDE ||
                    op == toad_TOKEN_MOD || op == toad_TOKEN_POWER;
         }
-        case TOAD_NODE_INDEX:
-            return 1;
         case TOAD_NODE_FUNCTION_CALL:
             return !node->data.function.callee &&
                    vm_lookup_math_id(node->data.function.name, node->data.function.arg_count) >= 0;
@@ -796,7 +801,8 @@ static void vm_compile_assignment(vm_compiler_t *c, const toad_node_t *node,
 
     target_local = vm_find_local(c, name);
     if (target_local >= 0) {
-        if (c->locals[target_local].is_uninitialized || c->locals[target_local].is_const) {
+        if (c->locals[target_local].is_uninitialized || c->locals[target_local].is_const ||
+            c->locals[target_local].prim_contract == VM_PRIM_CONTRACT) {
             c->failed = 1;
             return;
         }
@@ -1033,6 +1039,13 @@ static void vm_compile_binary(vm_compiler_t *c, const toad_node_t *node, uint8_t
         return;
     }
 
+    /* Keep string concatenation in the AST evaluator. */
+    if (op == toad_TOKEN_PLUS &&
+        (lhs->type == TOAD_NODE_STRING || rhs->type == TOAD_NODE_STRING)) {
+        c->failed = 1;
+        return;
+    }
+
     uint8_t saved_top = c->reg_top;
 
     /* Constant-RHS specialization (eliminates LOADI/LOADK inside tight loops) */
@@ -1122,6 +1135,18 @@ static void vm_compile_expr(vm_compiler_t *c, const toad_node_t *node, uint8_t d
         case TOAD_NODE_NULL:
             vm_emit_load_const(c, dst, vm_reg_null());
             return;
+        case TOAD_NODE_STRING: {
+            if (c->is_generator || node->data.string.value.len > UINT32_MAX) {
+                c->failed = 1;
+                return;
+            }
+            uint32_t slen = (uint32_t)node->data.string.value.len;
+            const char *sdata = slen ? node->data.string.value.data : "";
+            uint8_t sflags = 1u; /* AST string literals are NUL-terminated */
+            if (slen == 0 || memchr(sdata, 0, slen) == NULL) sflags |= 2u;
+            vm_emit_load_const(c, dst, vm_reg_str(sdata, slen, sflags));
+            return;
+        }
         case TOAD_NODE_YIELD: {
             if (!c->is_generator || node->data.yield_expr.delegate || c->send_prim == VM_PRIM_ANY) {
                 c->failed = 1;
@@ -1174,6 +1199,19 @@ static void vm_compile_expr(vm_compiler_t *c, const toad_node_t *node, uint8_t d
                 c->failed = 1;
                 return;
             }
+            int lidx = vm_find_local(c, arr->data.variable.name);
+            if (lidx >= 0) {
+                if (c->is_generator || c->locals[lidx].is_uninitialized) {
+                    c->failed = 1;
+                    return;
+                }
+                uint8_t saved_top = c->reg_top;
+                int idx_tmp = 0;
+                uint8_t idx_reg = vm_compile_operand(c, node->data.index_access.index, &idx_tmp);
+                vm_emit(c, VM_INS_ABC(VM_OP_MAP_INDEX, dst, c->locals[lidx].reg, idx_reg), node);
+                c->reg_top = saved_top;
+                return;
+            }
             int vidx = vm_get_or_add_vec_var(c, arr->data.variable.name,
                                              arr->slot_depth, arr->slot_index, 0);
             if (vidx < 0) return;
@@ -1193,10 +1231,31 @@ static void vm_compile_expr(vm_compiler_t *c, const toad_node_t *node, uint8_t d
                 c->failed = 1;
                 return;
             }
+            const toad_node_t *obj = node->data.member_access.object;
+            int is_local_or_expr = 0;
+            if (obj && obj->type == TOAD_NODE_VARIABLE && !toad_ambient_read(obj)) {
+                if (vm_find_local(c, obj->data.variable.name) >= 0) is_local_or_expr = 1;
+            } else if (obj && obj->type != TOAD_NODE_THIS) {
+                is_local_or_expr = 1;
+            }
+            if (is_local_or_expr) {
+                if (c->is_generator) { c->failed = 1; return; }
+                const char *member = node->data.member_access.member;
+                size_t mlen = strlen(member);
+                if (mlen > UINT32_MAX) { c->failed = 1; return; }
+                int kidx = vm_add_const(c, vm_reg_str(member, (uint32_t)mlen, 3u));
+                if (kidx < 0 || kidx >= 256) { c->failed = 1; return; }
+                uint8_t saved_top = c->reg_top;
+                int obj_tmp = 0;
+                uint8_t obj_reg = vm_compile_operand(c, obj, &obj_tmp);
+                vm_emit(c, VM_INS_ABC(VM_OP_MAP_GET_K, dst, obj_reg, (uint8_t)kidx), node);
+                c->reg_top = saved_top;
+                return;
+            }
             int oidx = 0;
-            if (!vm_resolve_obj_receiver(c, node->data.member_access.object, 0, &oidx)) return;
+            if (!vm_resolve_obj_receiver(c, obj, 0, &oidx)) return;
             int fidx = vm_add_field_site(c, (uint8_t)oidx, node->data.member_access.member,
-                                         node->data.member_access.object, node, 1, 0);
+                                         obj, node, 1, 0);
             if (fidx < 0) return;
             vm_emit(c, VM_INS_ABC(VM_OP_GETFIELD_IC, dst, (uint8_t)fidx, 0), node);
             return;
@@ -2399,11 +2458,17 @@ static int vm_compile_callable_core(vm_compiler_t *c, const toad_node_t *body,
             return 0;
         uint8_t pprim = VM_PRIM_ANY;
         const toad_type_t *local_ann = p->annotation;
+        int lock_param_contract = 0;
         if (!vm_classify_prim_contract(p->annotation, &pprim)) {
             if (!allow_upvals && toad_type_needs_bindings(p->annotation)) {
                 is_generic = 1;
                 pprim = VM_PRIM_ANY;
                 local_ann = NULL;
+                lock_param_contract = 1;
+            } else if (p->annotation && !toad_type_needs_bindings(p->annotation)) {
+                pprim = VM_PRIM_CONTRACT;
+                local_ann = NULL;
+                lock_param_contract = 1;
             } else {
                 return 0;
             }
@@ -2411,6 +2476,7 @@ static int vm_compile_callable_core(vm_compiler_t *c, const toad_node_t *body,
         int lidx = vm_reserve_local(c, p->data.variable.name, 0, local_ann);
         if (lidx < 0 || c->failed) return 0;
         c->locals[lidx].is_uninitialized = 0;
+        if (lock_param_contract) c->locals[lidx].prim_contract = VM_PRIM_CONTRACT;
         out_param_prims[i] = pprim;
         out_param_contracts[i] = p->annotation;
         out_param_sites[i] = p;
@@ -2602,8 +2668,12 @@ int toad_vm_compile_ephemeral_func(toad_vm_ephemeral_chunk_t *out,
 }
 
 static toad_bc_chunk_t *vm_compile_func(toad_node_t *fn_node) {
-    if (!fn_node || fn_node->type != TOAD_NODE_FUNCTION_DEFINITION) return NULL;
-    return vm_compile_callable(fn_node->data.func_def.body, fn_node->data.func_def.name,
+    if (!fn_node || (fn_node->type != TOAD_NODE_FUNCTION_DEFINITION &&
+                     fn_node->type != TOAD_NODE_FUNCTION_EXPRESSION))
+        return NULL;
+    return vm_compile_callable(fn_node->data.func_def.body,
+                               fn_node->type == TOAD_NODE_FUNCTION_DEFINITION
+                                   ? fn_node->data.func_def.name : NULL,
                                fn_node->data.func_def.arg_params,
                                fn_node->data.func_def.arg_count, 0);
 }

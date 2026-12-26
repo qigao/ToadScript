@@ -39,24 +39,29 @@ enum {
     TOAD_VM_OBJ_THIS       = 255
 };
 
-/* 16-byte unboxed scalar register slot (internal to VM; public ABI remains 48B toad_value_t). */
+/* 16-byte unboxed scalar / read-only borrowed register slot (internal to VM;
+ * public ABI remains 48B toad_value_t). TOAD_REG_MAP and TOAD_REG_STR are
+ * non-owning views valid only for a single synchronous non-yielding VM call. */
 typedef enum {
     TOAD_REG_NULL  = 0,
     TOAD_REG_BOOL  = 1,
     TOAD_REG_INT   = 2,
     TOAD_REG_NUM   = 3,
+    TOAD_REG_MAP   = 4,   /* u.p = toad_map_storage_t*, flags: 1=OBJECT, 0=MAP */
+    TOAD_REG_STR   = 5,   /* u.p = const char*, aux = len, flags: bit0=nul_term, bit1=no_inner_nul */
     TOAD_REG_UNSET = 255  /* Sentinel for not-yet-assigned outer variable */
 } toad_reg_tag_t;
 
 typedef struct {
     uint8_t tag;
-    uint8_t pad1;
+    uint8_t flags;
     uint16_t pad2;
-    uint32_t pad3;
+    uint32_t aux;
     union {
         int64_t i;
         double n;
         int64_t b;
+        const void *p;
     } u;
 } toad_reg_t;
 
@@ -174,6 +179,10 @@ typedef enum {
     /* Flat CallInfo VM->VM function/method/super call */
     VM_OP_CALL_VM,       /* A=dst, B=call_site_idx, C=arg_base */
 
+    /* Read-only borrowed map / object property & index reads */
+    VM_OP_MAP_GET_K,     /* A=dst, B=obj_reg, C=const_str_idx : R[A] = map_get(R[B], K[C]) */
+    VM_OP_MAP_INDEX,     /* A=dst, B=obj_reg, C=key_reg       : R[A] = map_get(R[B], R[C]) */
+
     /* Type & update validation, yield, exit */
     VM_OP_CHECK_NUM,     /* A=reg : verify INT or NUM (for ++/-- update) */
     VM_OP_CHECK_EXT_TYPE,/* A=val_reg, B=ext_idx : verify outer binding contract */
@@ -190,12 +199,14 @@ typedef enum {
 } toad_vm_op_t;
 
 typedef enum {
-    VM_PRIM_ANY    = 0,
-    VM_PRIM_NUMBER = 1,
-    VM_PRIM_INT    = 2,
-    VM_PRIM_FLOAT  = 3,
-    VM_PRIM_BOOL   = 4,
-    VM_PRIM_VOID   = 5
+    VM_PRIM_ANY      = 0,
+    VM_PRIM_NUMBER   = 1,
+    VM_PRIM_INT      = 2,
+    VM_PRIM_FLOAT    = 3,
+    VM_PRIM_BOOL     = 4,
+    VM_PRIM_VOID     = 5,
+    VM_PRIM_STRING   = 6,
+    VM_PRIM_CONTRACT = 7
 } toad_vm_prim_t;
 
 typedef struct {
@@ -388,11 +399,34 @@ static inline toad_reg_t vm_reg_num(double n) {
     return r;
 }
 
+static inline toad_reg_t vm_reg_map(const void *htab, uint8_t is_object) {
+    toad_reg_t r = { .tag = TOAD_REG_MAP, .flags = is_object, .u.p = htab };
+    return r;
+}
+
+static inline toad_reg_t vm_reg_str(const char *data, uint32_t len, uint8_t flags) {
+    toad_reg_t r = { .tag = TOAD_REG_STR, .flags = flags, .aux = len, .u.p = data };
+    return r;
+}
+
 static inline toad_value_t vm_reg_to_value(toad_reg_t r) {
     switch (r.tag) {
         case TOAD_REG_INT:  return toad_val_int(r.u.i);
         case TOAD_REG_NUM:  return toad_val_num(r.u.n);
         case TOAD_REG_BOOL: return toad_val_bool(r.u.b != 0);
+        case TOAD_REG_MAP: {
+            toad_value_t v = {
+                .type = r.flags ? TOAD_VAL_OBJECT : TOAD_VAL_MAP,
+                .ownership = TOAD_VALUE_BORROWED,
+                .data.map.htab = (void *)r.u.p
+            };
+            return v;
+        }
+        case TOAD_REG_STR: {
+            toad_value_t v = toad_val_str(vstr_from_buf((const char *)r.u.p, (size_t)r.aux));
+            v.ownership = TOAD_VALUE_BORROWED;
+            return v;
+        }
         case TOAD_REG_NULL:
         default: {
             toad_value_t v = { .type = TOAD_VAL_NULL };
@@ -403,12 +437,32 @@ static inline toad_value_t vm_reg_to_value(toad_reg_t r) {
 
 static inline int vm_reg_from_value_ptr(const toad_value_t *v, toad_reg_t *out) {
     switch (v->type) {
-        case TOAD_VAL_INTEGER: out->tag = TOAD_REG_INT;  out->u.i = v->data.integer; return 1;
-        case TOAD_VAL_NUMBER:  out->tag = TOAD_REG_NUM;  out->u.n = v->data.number;  return 1;
-        case TOAD_VAL_BOOL:    out->tag = TOAD_REG_BOOL; out->u.b = v->data.boolean != 0; return 1;
-        case TOAD_VAL_NULL:    out->tag = TOAD_REG_NULL; out->u.i = 0; return 1;
+        case TOAD_VAL_INTEGER: out->tag = TOAD_REG_INT;  out->flags = 0; out->aux = 0; out->u.i = v->data.integer; return 1;
+        case TOAD_VAL_NUMBER:  out->tag = TOAD_REG_NUM;  out->flags = 0; out->aux = 0; out->u.n = v->data.number;  return 1;
+        case TOAD_VAL_BOOL:    out->tag = TOAD_REG_BOOL; out->flags = 0; out->aux = 0; out->u.b = v->data.boolean != 0; return 1;
+        case TOAD_VAL_NULL:    out->tag = TOAD_REG_NULL; out->flags = 0; out->aux = 0; out->u.i = 0; return 1;
         default: return 0;
     }
+}
+
+static inline int vm_reg_from_value_ro(const toad_value_t *v, toad_reg_t *out) {
+    if (vm_reg_from_value_ptr(v, out)) return 1;
+    if ((v->type == TOAD_VAL_OBJECT || v->type == TOAD_VAL_MAP) && v->data.map.htab) {
+        out->tag = TOAD_REG_MAP;
+        out->flags = (uint8_t)(v->type == TOAD_VAL_OBJECT);
+        out->aux = 0;
+        out->u.p = v->data.map.htab;
+        return 1;
+    }
+    if (v->type == TOAD_VAL_STRING && v->data.string.len <= UINT32_MAX &&
+        (v->data.string.len == 0 || v->data.string.data != NULL)) {
+        out->tag = TOAD_REG_STR;
+        out->flags = 0;
+        out->aux = (uint32_t)v->data.string.len;
+        out->u.p = v->data.string.len ? v->data.string.data : "";
+        return 1;
+    }
+    return 0;
 }
 
 static inline int vm_reg_from_value(toad_value_t v, toad_reg_t *out) {
@@ -424,6 +478,7 @@ static inline int vm_classify_prim_contract(const toad_type_t *contract, uint8_t
         return 0;
     const char *n = contract->name;
     if (n[0] == 'n' && strcmp(n, "number") == 0) { *out_prim = VM_PRIM_NUMBER; return 1; }
+    if (n[0] == 's' && strcmp(n, "string") == 0) { *out_prim = VM_PRIM_STRING; return 1; }
     if (n[0] == 'i' && (strcmp(n, "int64") == 0 || strcmp(n, "int") == 0 || strcmp(n, "integer") == 0)) {
         *out_prim = VM_PRIM_INT; return 1;
     }
@@ -444,6 +499,7 @@ static inline int vm_reg_tag_matches_prim(uint8_t prim, uint8_t tag) {
         case VM_PRIM_INT:    return tag == TOAD_REG_INT;
         case VM_PRIM_FLOAT:  return tag == TOAD_REG_NUM;
         case VM_PRIM_BOOL:   return tag == TOAD_REG_BOOL;
+        case VM_PRIM_STRING: return tag == TOAD_REG_STR;
         default:             return 0;
     }
 }

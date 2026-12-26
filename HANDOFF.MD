@@ -99,6 +99,24 @@
         - `Generic Key Projection (1k reads)`：`670.0 -> 573.1 us`（**1.17×**）
         - `Generic Factory (100 instances)`：`357.2 -> 308.4 us`（**1.16×**）
         - `Recursive Records (128 walks)`：`454.7 -> 408.4 us`（**1.11×**）
+  - **S5e（Micro-VM 只读借用 `TOAD_REG_MAP`/`TOAD_REG_STR` 寄存器、`VM_PRIM_CONTRACT` 结构契约快检与列表序列/排序 VM 化）**：
+    - `engine/src/vm/{vm_internal.h, vm_compile.c, vm_exec.c}` + `engine/src/{map.c, runtime.c, sequence.c, internal.h, typecheck/tc_runtime.c}`：
+      - 保持 `sizeof(toad_reg_t) == 16` 不变，新增只读借用寄存器标签 `TOAD_REG_MAP = 4`（`flags: 1=OBJECT, 0=MAP`）与 `TOAD_REG_STR = 5`（`aux = len`，`flags` 标记 NUL 终止与无内嵌 NUL），以及 `VM_OP_MAP_GET_K`（常量键成员读取与字符串 `.length`）、`VM_OP_MAP_INDEX`（动态字符串键索引读取）、`VM_PRIM_STRING`、`VM_PRIM_CONTRACT`；严禁在生成器/协程与可写外层变量加载中引入借用寄存器，顶层返回或外层写回时自动 `toad_value_clone_to_env`，对不支持的算术/比较/非 `null`/非 `string==string` 的宽松 `==`/`!=`（如 `map == map`）经 `fail_nonscalar_bail` 透明回退 AST 抛出与解释器完全一致的类型错误；
+      - `engine/src/map.c` 新增 `toad_map_storage_get_ptr` / `toad_map_storage_count`；`vm_reg_truthy` 按 `toad_map_storage_count > 0` 保持 Toad 空对象 `{}` 为假语义；`vm_check_map_record` / `vm_check_reg_contract` 支持无分配快速校验记录与递归接口契约（深于 16 层或引用超 256 次无缝委托 `toad_type_accepts`）；`vm_bind_resolved_contracts` 支持非泛型 `VM_PRIM_CONTRACT` 与多参数泛型借用实参（如 `read<T, K>`），`runtime.c` `eval_call_frame` 透传 `site->type_args` 至 `toad_vm_exec_func`；
+      - 扩展 `toad_vm_exec_vector_seq` 支持 `TOAD_VAL_LIST` 与复用已编译（含泛型）函数块（如 `rows.filter(present).map(amount)`），并新增 `toad_vm_exec_sort_indices` 在 `sequence_sorted` 中以纯 VM 比较器直接驱动稳定归并排序（保留 `cmp <= 0` 稳定性、非有限数抛错与无损回退）；
+      - 踩坑记录：
+        1. `tc_shape` 会对递归 `TOAD_TYPE_RECORD` 生成浅拷贝，导致 `type_needs_object_materialize_inner` 单锚点指针比较失效并在 `depth > 8` 误判返回 `1`；改为复用 `toad_type_path_t` / `toad_type_parent` 路径环检测后 `Recursive Records` 顺利进入 Micro-VM；
+        2. Toad 解释器 `eval_binary_values` 对 `map == map` / `map == 0` / `string == number` 等宽松 `==`/`!=` 会抛出类型错误（仅 `===`/`!==` 对任意类型安全），VM 必须经 `vm_reg_eq_supported` 检查并在不支持对上回退 AST；
+        3. Windows 下 ASan 线程栈仅 1 MiB，测试跨 128 层调用栈的 `vm_slow_call_fallback` 时不可同时运行 140 层深递归 AST 对比或构造 140 层深嵌套 map（会触发 ASan 栈溢出）。
+    - `engine/test/test_engine.c`：新增 S5e 回归套件（`Generic Key Projection`、`Recursive Records` 字节码编译与 `toad_vm_exec_loop == 1` 断言、>128 层 `TOAD_REG_MAP` `vm_slow_call_fallback`、>16 层 `Link` 委托、深层恶意节点/错误键/重赋 `VM_PRIM_CONTRACT` 参数报错、空对象真值与 `===`/`==` 奇偶性、返回值深拷贝独立性、列表泛型 `map`、未打包 `int64` 列表 `map` 与稳定 VM `toSorted` 及非法比较器报错）。
+    - 验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）：
+      - `slate test --preset tests && slate build --preset release`：**63/63 通过**，release 构建 0 警告；
+      - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+      - `bench_script_ast`（同机未降频时段实测，`exec (compiled)` p50 S5d -> S5e）：
+        - `Generic Key Projection (1k reads)`：`573.1 -> 44.5–52.9 us`（**10.8×–12.9×**，`compile_ast` `22.1 us`）
+        - `Recursive Records (128 walks)`：`408.4 -> 66.0 us`（**6.19×**，较 M4 `1,008.7 us` **15.28×**，`compile_ast` `27.7 us`）
+        - `Generic Callback Pipeline (128 inputs)`：`257.0 -> 174.9 us`（**1.47×**，较 M4 `717.7 us` **4.10×**，`compile_ast` `33.6 us`）
+      - 未验证范围：`Stable Callback Sort` 在最终修复后因宿主机进入降频状态（`compile_ast` 由 `~17 us` 升至 `~206 us`），绝对耗时未做同频横向对比；MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径

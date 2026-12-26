@@ -567,37 +567,50 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
     toad_value_t out = {.type = TOAD_VAL_NULL};
     sort_state_t state = {.call = mc, .source = toad_value_borrow(mc->obj),
                           .fn.type = TOAD_VAL_NULL, .window = toad_gc_begin(env)};
-    if (mc->argc) {
-        if (!mc->receiver_owned) {
-            state.source = copy_result(mc->obj, env);
-            if (env->aborted) goto done;
-        }
-        state.fn = toad_value_retain(mc->args[0]);
-        state.arity = callback_arity(state.fn, 2);
-        state.fast_ready = toad_seq_fast_begin(&state.fast_frame, state.fn, state.arity, env, mc->site);
-    }
     size_t *indices = buffer, *next = buffer + count;
-    for (size_t i = 0; i < count; ++i) indices[i] = i;
-    for (size_t width = 1; width < count; width *= 2) {
-        for (size_t base = 0; base < count; base += 2 * width) {
-            size_t mid = base + width < count ? base + width : count;
-            size_t end = mid + width < count ? mid + width : count;
-            size_t a = base, b = mid;
-            for (size_t i = base; i < end; ++i) {
-                int cmp = 0;
-                if (a < mid && b < end && !compare_indices(&state, indices[a], indices[b], &cmp))
-                    goto done;
-                next[i] = b == end || (a < mid && cmp <= 0) ? indices[a++] : indices[b++];
-            }
+    int vm_sorted = 0;
+    if (mc->argc && count >= 2 && mc->args[0].type == TOAD_VAL_FUNCTION) {
+        size_t *vm_indices = NULL;
+        vm_sorted = toad_vm_exec_sort_indices(mc->obj, mc->args[0],
+                                              callback_arity(mc->args[0], 2), count,
+                                              buffer, &vm_indices, mc->obj_node, mc->site, env);
+        if (vm_sorted) {
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) goto done;
+            indices = vm_indices;
         }
-        size_t *tmp = next;
-        next = indices;
-        indices = tmp;
     }
-    int move_list = state.source.type == TOAD_VAL_LIST &&
-                    state.source.ownership == TOAD_VALUE_OWNED &&
-                    state.source.data.list.items[indices[0]].type != TOAD_VAL_NUMBER;
-    if (move_list) {
+    if (!vm_sorted) {
+        if (mc->argc) {
+            if (!mc->receiver_owned) {
+                state.source = copy_result(mc->obj, env);
+                if (env->aborted) goto done;
+            }
+            state.fn = toad_value_retain(mc->args[0]);
+            state.arity = callback_arity(state.fn, 2);
+            state.fast_ready = toad_seq_fast_begin(&state.fast_frame, state.fn, state.arity, env, mc->site);
+        }
+        for (size_t i = 0; i < count; ++i) indices[i] = i;
+        for (size_t width = 1; width < count; width *= 2) {
+            for (size_t base = 0; base < count; base += 2 * width) {
+                size_t mid = base + width < count ? base + width : count;
+                size_t end = mid + width < count ? mid + width : count;
+                size_t a = base, b = mid;
+                for (size_t i = base; i < end; ++i) {
+                    int cmp = 0;
+                    if (a < mid && b < end && !compare_indices(&state, indices[a], indices[b], &cmp))
+                        goto done;
+                    next[i] = b == end || (a < mid && cmp <= 0) ? indices[a++] : indices[b++];
+                }
+            }
+            size_t *tmp = next;
+            next = indices;
+            indices = tmp;
+        }
+    }
+    int list_out = state.source.type == TOAD_VAL_LIST &&
+                   state.source.data.list.items[indices[0]].type != TOAD_VAL_NUMBER;
+    if (list_out) {
+        int move_list = state.source.ownership == TOAD_VALUE_OWNED;
         out = toad_val_list_empty();
         if (toad_list_reserve(&out, count) != 0) {
             throw_error(env, mc->obj_node, "Cannot allocate sorted array");
@@ -605,7 +618,10 @@ static toad_value_t sequence_sorted(mc_ctx_t *mc, size_t count) {
         }
         for (size_t i = 0; i < count; ++i) {
             if (!eval_loop_tick(env)) break;
-            if (toad_list_push_owned(&out, &state.source.data.list.items[indices[i]]) != 0) {
+            int rc = move_list
+                         ? toad_list_push_owned(&out, &state.source.data.list.items[indices[i]])
+                         : toad_list_push(&out, state.source.data.list.items[indices[i]]);
+            if (rc != 0) {
                 throw_error(env, mc->obj_node, "Cannot copy sorted array element");
                 break;
             }
@@ -659,10 +675,10 @@ toad_value_t eval_sequence_method(mc_ctx_t *mc, toad_sequence_op_t op) {
             return toad_val_num(0);
     }
 
-    if (mc->obj.type == TOAD_VAL_VECTOR && count > 0 &&
-        mc->args[0].type == TOAD_VAL_FUNCTION) {
+    if ((mc->obj.type == TOAD_VAL_VECTOR || mc->obj.type == TOAD_VAL_LIST) &&
+        count > 0 && mc->args[0].type == TOAD_VAL_FUNCTION) {
         const toad_node_t *cb_body = mc->args[0].data.function.body;
-        int vm_pack = op == TOAD_SEQ_MAP &&
+        int vm_pack = op == TOAD_SEQ_MAP && mc->obj.type == TOAD_VAL_VECTOR &&
                       !(cb_body && toad_type_wants_integer(cb_body->annotation)) &&
                       !(contract && toad_type_wants_integer(contract->result));
         toad_value_t vm_out = {.type = TOAD_VAL_NULL};

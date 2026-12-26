@@ -472,27 +472,28 @@ int toad_type_wants_integer(const toad_type_t *type) {
 }
 
 static int type_needs_object_materialize_inner(const toad_type_t *type, toad_env_t *env,
-                                               const toad_type_t *root_shape, unsigned depth) {
+                                               const toad_type_path_t *outer, unsigned depth) {
   if (!type) return 0;
-  if (depth > 8) return 1;
+  if (depth > 16) return 1;
   if (toad_type_reference(type)) {
-    if (type->result == root_shape) return 0;
-    return type_needs_object_materialize_inner(type->result, env, root_shape, depth + 1);
+    if (toad_type_parent(outer, type->result)) return 0;
+    toad_type_path_t path = {type, NULL, outer};
+    return type_needs_object_materialize_inner(type->result, env, &path, depth + 1);
   }
   if (type->kind == TOAD_TYPE_PARAMETER)
-    return type_needs_object_materialize_inner(parameter_type(type, env), env, root_shape, depth + 1);
+    return type_needs_object_materialize_inner(parameter_type(type, env), env, outer, depth + 1);
   if (type->kind == TOAD_TYPE_ARRAY || type->kind == TOAD_TYPE_TUPLE) return 1;
   if (type->kind == TOAD_TYPE_UNION) {
     for (const toad_type_t *p = type->children; p; p = p->next)
-      if (type_needs_object_materialize_inner(p, env, root_shape, depth + 1)) return 1;
+      if (type_needs_object_materialize_inner(p, env, outer, depth + 1)) return 1;
     return 0;
   }
   if (type->kind == TOAD_TYPE_RECORD) {
-    const toad_type_t *anchor = root_shape ? root_shape : type;
-    if (type->result && type_needs_object_materialize_inner(type->result, env, anchor, depth + 1))
+    toad_type_path_t path = {type, NULL, outer};
+    if (type->result && type_needs_object_materialize_inner(type->result, env, &path, depth + 1))
       return 1;
     for (const toad_type_t *f = type->children; f; f = f->next)
-      if (type_needs_object_materialize_inner(f, env, anchor, depth + 1)) return 1;
+      if (type_needs_object_materialize_inner(f, env, &path, depth + 1)) return 1;
     return 0;
   }
   return 0;
