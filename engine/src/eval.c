@@ -1493,6 +1493,210 @@ static toad_value_t eval_property_call(const toad_node_t *node, toad_env_t *env,
     return result;
 }
 
+static toad_value_t eval_member_call_body(const toad_node_t *node, toad_value_t receiver,
+                                          const toad_node_t *receiver_site,
+                                          uint64_t receiver_revision,
+                                          size_t mc_argc, toad_value_t *mc_args,
+                                          int check_call, toad_env_t *env) {
+    toad_value_t zero = toad_val_num(0.0);
+    mc_ctx_t mc = {
+        .method   = node->data.member_call.method,
+        .obj      = toad_value_borrow(receiver),
+        .args     = mc_args,
+        .argc     = mc_argc,
+        .obj_node = (toad_node_t *)receiver_site,
+        .env      = env,
+        .receiver_revision = receiver_revision,
+        .site = node,
+    };
+
+    toad_value_t mc_result;
+    switch (mc.obj.type) {
+        case TOAD_VAL_LIST:
+        case TOAD_VAL_SET:    mc_result = eval_list_method(&mc);   break;
+        case TOAD_VAL_MAP:
+        case TOAD_VAL_OBJECT: mc_result = eval_map_method(&mc);    break;
+        case TOAD_VAL_BYTES:  mc_result = eval_bytes_method(&mc);  break;
+        case TOAD_VAL_UUID:   mc_result = eval_uuid_method(&mc);   break;
+        case TOAD_VAL_DATETIME: mc_result = eval_datetime_method(&mc); break;
+        case TOAD_VAL_DATE:   mc_result = eval_date_method(&mc);   break;
+        case TOAD_VAL_TIME:   mc_result = eval_time_method(&mc);   break;
+        case TOAD_VAL_DURATION: mc_result = eval_duration_method(&mc); break;
+        case TOAD_VAL_DECIMAL: mc_result = eval_decimal_method(&mc); break;
+        case TOAD_VAL_OFFSET_DATETIME: mc_result = eval_offset_datetime_method(&mc); break;
+        case TOAD_VAL_TYPED_ARRAY: mc_result = eval_typed_array_method(&mc); break;
+        case TOAD_VAL_STRING: mc_result = eval_string_method(&mc); break;
+        case TOAD_VAL_VECTOR: mc_result = eval_vector_method(&mc); break;
+        case TOAD_VAL_ENUM: mc_result = eval_async_method(&mc); break;
+        case TOAD_VAL_COROUTINE: mc_result = eval_generator_method(&mc); break;
+        // OOP: Instance method call
+        case TOAD_VAL_INSTANCE: {
+            toad_instance_t *instance = mc.obj.data.instance_val.instance;
+            toad_func_t *method =
+                toad_class_lookup_method_typed(instance->klass, mc.method, 0,
+                                                 mc_argc, mc_args);
+            if (!method) {
+                mc_result = throw_error(env, node, "Instance has no method '%s'", mc.method);
+            } else if (!can_access_method(env, method, mc.obj_node)) {
+                mc_result = throw_method_access_error(env, node, mc.method, method);
+            } else {
+                mc_result = eval_call_frame(method, mc_argc, mc_args, env, env,
+                                            instance, NULL, node);
+            }
+            break;
+        }
+        // OOP: Bound method call (when method was stored in a variable)
+        case TOAD_VAL_BOUND_METHOD: {
+            toad_instance_t *instance = mc.obj.data.bound_method_val.instance;
+            toad_func_t *method = mc.obj.data.bound_method_val.method;
+
+            mc_result = eval_instance_script_method(instance, method,
+                                                    mc_argc, mc_args, env);
+            break;
+        }
+        // OOP: Static class method call
+        case TOAD_VAL_CLASS: {
+            toad_class_t *klass = mc.obj.data.class_val.klass;
+            toad_func_t *method =
+                toad_class_lookup_method_typed(klass, mc.method, 1, mc_argc, mc_args);
+            if (!method) {
+                mc_result = throw_error(env, node, "Class has no static method '%s'", mc.method);
+            } else if (!can_access_method(env, method, mc.obj_node)) {
+                mc_result = throw_method_access_error(env, node, mc.method, method);
+            } else {
+                mc_result = eval_call_frame(method, mc_argc, mc_args, env, env, NULL, NULL, node);
+            }
+            break;
+        }
+        default:
+            if (mc.obj_node->type == TOAD_NODE_VARIABLE) {
+                char full_name[256];
+                snprintf(full_name, sizeof(full_name), "%s.%s",
+                         mc.obj_node->data.variable.name, mc.method);
+                mc_result = toad_call_internal(full_name, mc_argc, mc_args, env);
+            } else {
+                mc_result = throw_error(env, node, "Method call '%s' is invalid for %s",
+                                        mc.method ? mc.method : "<null>",
+                                        type_name(mc.obj.type));
+            }
+            break;
+    }
+    if (check_call && !env->aborted && env->flow == toad_FLOW_NORMAL &&
+        !toad_check_value(node->annotation->result, mc_result, env, node, "Return value")) {
+        toad_value_destroy(&mc_result);
+        mc_result = zero;
+    }
+    if (receiver.ownership == TOAD_VALUE_OWNED &&
+        mc_result.ownership == TOAD_VALUE_BORROWED && env &&
+        !env->aborted && env->flow == toad_FLOW_NORMAL) {
+        toad_value_t copy;
+        mc_result = toad_value_copy_to_env(mc_result, env, &copy) == 0 ? copy : zero;
+    }
+    return mc_result;
+}
+
+toad_value_t eval_vm_await_target(const toad_node_t *expr, size_t argc,
+                                  toad_value_t *args, toad_env_t *env) {
+    toad_value_t zero = toad_val_num(0.0);
+    if (!expr || !env) return zero;
+    if (expr->type == TOAD_NODE_VARIABLE) {
+        return toad_eval(expr, env);
+    }
+    if (expr->type == TOAD_NODE_FUNCTION_CALL) {
+        toad_value_t callee = zero;
+        if (toad_env_lookup(env, expr->data.function.name, &callee) < 0) {
+            return throw_error(env, expr, "Cannot access '%s' before initialization",
+                               expr->data.function.name);
+        }
+        if (callee.type == TOAD_VAL_CLASS) {
+            toad_value_destroy(&callee);
+            return throw_error(env, expr, "Class constructor cannot be called without 'new'");
+        }
+        if (callee.type == TOAD_VAL_FUNCTION && callee.ownership == TOAD_VALUE_BORROWED)
+            callee = toad_value_retain(callee);
+        toad_value_t result = zero;
+        if ((!env->aborted && env->flow == toad_FLOW_NORMAL) &&
+            (!expr->annotation || eval_checked_arguments(expr, env, args, argc))) {
+            result = toad_ambient_signature(expr->annotation)
+                         ? eval_declared_call(expr, env, callee, argc, args)
+                         : eval_call_target(expr, env, callee, argc, args);
+        }
+        if (expr->annotation && !env->aborted && env->flow == toad_FLOW_NORMAL &&
+            !toad_check_value(expr->annotation->result, result, env, expr, "Return value")) {
+            toad_value_destroy(&result);
+            result = zero;
+        }
+        if (callee.type == TOAD_VAL_FUNCTION || callee.type == TOAD_VAL_BOUND_METHOD)
+            toad_value_destroy(&callee);
+        return result;
+    }
+    if (expr->type == TOAD_NODE_MEMBER_CALL) {
+        const toad_node_t *obj_node = expr->data.member_call.object;
+        const toad_node_t *receiver_site = obj_node;
+        char qualified_name[256];
+        int qualified = 0;
+        toad_value_t receiver = zero;
+        uint64_t receiver_revision = 0;
+        int check_call = expr->annotation && !toad_sequence_contract(expr);
+
+        int have_receiver = 0;
+        if (obj_node && obj_node->type == TOAD_NODE_VARIABLE && !toad_ambient_read(obj_node)) {
+            int found = toad_fast_lookup(env, obj_node, obj_node->data.variable.name, &receiver);
+            if (found < 0)
+                return throw_error(env, obj_node, "Cannot access '%s' before initialization",
+                                   obj_node->data.variable.name);
+            if (found > 0) have_receiver = 1;
+            else qualified = eval_qualified_call(expr, env, qualified_name, sizeof(qualified_name));
+        } else {
+            qualified = eval_qualified_call(expr, env, qualified_name, sizeof(qualified_name));
+        }
+
+        if (qualified) {
+            if (check_call && !eval_checked_arguments(expr, env, args, argc))
+                return zero;
+            return eval_named_call(qualified_name, argc, args, env, expr);
+        }
+
+        if (!have_receiver) {
+            receiver = toad_eval(obj_node, env);
+            if (env->aborted || env->flow != toad_FLOW_NORMAL) return receiver;
+        }
+        toad_value_t callee;
+        if ((receiver.type == TOAD_VAL_INSTANCE || receiver.type == TOAD_VAL_CLASS) &&
+            toad_select_callable_member(receiver, expr->data.member_call.method,
+                                        receiver_site, env, &callee)) {
+            toad_value_destroy(&receiver);
+            if (callee.type != TOAD_VAL_CLASS && callee.type != TOAD_VAL_BOUND_METHOD &&
+                callee.type != TOAD_VAL_FUNCTION) {
+                toad_value_destroy(&callee);
+                return throw_error(env, expr, "Property '%s' is not callable",
+                                   expr->data.member_call.method);
+            }
+            toad_value_t result = zero;
+            if (!eval_callable_value(callee, expr->data.member_call.method, argc, args,
+                                     env, expr, &result))
+                result = throw_error(env, expr, "Property '%s' is not callable",
+                                     expr->data.member_call.method);
+            toad_value_destroy(&callee);
+            return result;
+        }
+        if (toad_value_is_object_like(&receiver) && receiver_site &&
+            (receiver_site->type == TOAD_NODE_VARIABLE || receiver_site->type == TOAD_NODE_THIS)) {
+            toad_env_select_collection(env, receiver_site->type == TOAD_NODE_THIS ? "this" :
+                                       receiver_site->data.variable.name, &receiver_revision);
+        }
+        if (check_call && !eval_checked_arguments(expr, env, args, argc)) {
+            if (receiver.ownership == TOAD_VALUE_OWNED) toad_value_destroy(&receiver);
+            return zero;
+        }
+        toad_value_t res = eval_member_call_body(expr, receiver, receiver_site, receiver_revision,
+                                                 argc, args, check_call, env);
+        if (receiver.ownership == TOAD_VALUE_OWNED) toad_value_destroy(&receiver);
+        return res;
+    }
+    return toad_eval(expr, env);
+}
+
 static TOAD_EVAL_NOINLINE toad_value_t eval_dispatch_node(const toad_node_t *node, toad_env_t *env) {
     toad_value_t zero = toad_val_num(0.0);
     switch (node->type) {
@@ -1625,99 +1829,9 @@ static TOAD_EVAL_NOINLINE toad_value_t eval_dispatch_node(const toad_node_t *nod
                 return result;
             }
 
-            mc_ctx_t mc = {
-                .method   = node->data.member_call.method,
-                .obj      = toad_value_borrow(receiver),
-                .args     = mc_args,
-                .argc     = mc_argc,
-                .obj_node = receiver_site,
-                .env      = env,
-                .receiver_revision = receiver_revision,
-                .site = node,
-            };
-
-            toad_value_t mc_result;
-            switch (mc.obj.type) {
-                case TOAD_VAL_LIST:
-                case TOAD_VAL_SET:    mc_result = eval_list_method(&mc);   break;
-                case TOAD_VAL_MAP:
-                case TOAD_VAL_OBJECT: mc_result = eval_map_method(&mc);    break;
-                case TOAD_VAL_BYTES:  mc_result = eval_bytes_method(&mc);  break;
-                case TOAD_VAL_UUID:   mc_result = eval_uuid_method(&mc);   break;
-                case TOAD_VAL_DATETIME: mc_result = eval_datetime_method(&mc); break;
-                case TOAD_VAL_DATE:   mc_result = eval_date_method(&mc);   break;
-                case TOAD_VAL_TIME:   mc_result = eval_time_method(&mc);   break;
-                case TOAD_VAL_DURATION: mc_result = eval_duration_method(&mc); break;
-                case TOAD_VAL_DECIMAL: mc_result = eval_decimal_method(&mc); break;
-                case TOAD_VAL_OFFSET_DATETIME: mc_result = eval_offset_datetime_method(&mc); break;
-                case TOAD_VAL_TYPED_ARRAY: mc_result = eval_typed_array_method(&mc); break;
-                case TOAD_VAL_STRING: mc_result = eval_string_method(&mc); break;
-                case TOAD_VAL_VECTOR: mc_result = eval_vector_method(&mc); break;
-                case TOAD_VAL_ENUM: mc_result = eval_async_method(&mc); break;
-                case TOAD_VAL_COROUTINE: mc_result = eval_generator_method(&mc); break;
-                // OOP: Instance method call
-                case TOAD_VAL_INSTANCE: {
-                    toad_instance_t *instance = mc.obj.data.instance_val.instance;
-                    toad_func_t *method =
-                        toad_class_lookup_method_typed(instance->klass, mc.method, 0,
-                                                         mc_argc, mc_args);
-                    if (!method) {
-                        mc_result = throw_error(env, node, "Instance has no method '%s'", mc.method);
-                    } else if (!can_access_method(env, method, mc.obj_node)) {
-                        mc_result = throw_method_access_error(env, node, mc.method, method);
-                    } else {
-                        mc_result = eval_call_frame(method, mc_argc, mc_args, env, env,
-                                                    instance, NULL, node);
-                    }
-                    break;
-                }
-                // OOP: Bound method call (when method was stored in a variable)
-                case TOAD_VAL_BOUND_METHOD: {
-                    toad_instance_t *instance = mc.obj.data.bound_method_val.instance;
-                    toad_func_t *method = mc.obj.data.bound_method_val.method;
-
-                    mc_result = eval_instance_script_method(instance, method,
-                                                            mc_argc, mc_args, env);
-                    break;
-                }
-                // OOP: Static class method call
-                case TOAD_VAL_CLASS: {
-                    toad_class_t *klass = mc.obj.data.class_val.klass;
-                    toad_func_t *method =
-                        toad_class_lookup_method_typed(klass, mc.method, 1, mc_argc, mc_args);
-                    if (!method) {
-                        mc_result = throw_error(env, node, "Class has no static method '%s'", mc.method);
-                    } else if (!can_access_method(env, method, mc.obj_node)) {
-                        mc_result = throw_method_access_error(env, node, mc.method, method);
-                    } else {
-                        mc_result = eval_call_frame(method, mc_argc, mc_args, env, env, NULL, NULL, node);
-                    }
-                    break;
-                }
-                default:
-                    if (mc.obj_node->type == TOAD_NODE_VARIABLE) {
-                        char full_name[256];
-                        snprintf(full_name, sizeof(full_name), "%s.%s",
-                                 mc.obj_node->data.variable.name, mc.method);
-                        mc_result = toad_call_internal(full_name, mc_argc, mc_args, env);
-                    } else {
-                        mc_result = throw_error(env, node, "Method call '%s' is invalid for %s",
-                                                mc.method ? mc.method : "<null>",
-                                                type_name(mc.obj.type));
-                    }
-                    break;
-            }
-            if (check_call && !env->aborted && env->flow == toad_FLOW_NORMAL &&
-                !toad_check_value(node->annotation->result, mc_result, env, node, "Return value")) {
-                toad_value_destroy(&mc_result);
-                mc_result = zero;
-            }
-            if (receiver.ownership == TOAD_VALUE_OWNED &&
-                mc_result.ownership == TOAD_VALUE_BORROWED && env &&
-                !env->aborted && env->flow == toad_FLOW_NORMAL) {
-                toad_value_t copy;
-                mc_result = toad_value_copy_to_env(mc_result, env, &copy) == 0 ? copy : zero;
-            }
+            toad_value_t mc_result = eval_member_call_body(
+                node, receiver, receiver_site, receiver_revision,
+                mc_argc, mc_args, check_call, env);
             toad_values_destroy(mc_args, mc_argc);
             if (mc_args != buffer) free(mc_args);
             if (receiver.ownership == TOAD_VALUE_OWNED) toad_value_destroy(&receiver);

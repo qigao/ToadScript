@@ -5699,6 +5699,58 @@ spec("toad_script_ast") {
       check_equal(toad_script_get_num(ctx, "answer"), 42.0);
       toad_script_free(ctx);
     }
+
+    it("runs scalar async functions and async generators with await and try/finally on Micro-VM") {
+      toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
+      check_not_null(ctx);
+      check_equal(toad_script_run(ctx,
+          "let fin = 0;"
+          "async function sum_loop(n: number): Promise<number> {"
+          "  let acc = 0;"
+          "  for (let i = 0; i < n; i++) {"
+          "    acc += await Promise.resolve(i);"
+          "  }"
+          "  return acc;"
+          "}"
+          "async function try_async(fail: number): Promise<number> {"
+          "  let out = 0;"
+          "  try {"
+          "    await task.yield();"
+          "    if (fail) { await Promise.reject('boom'); }"
+          "    return 40;"
+          "  } catch {"
+          "    out = 10;"
+          "  } finally {"
+          "    await task.yield();"
+          "    fin += 1;"
+          "  }"
+          "  return out + 2;"
+          "}"
+          "async function* gen_try(): AsyncGenerator<number> {"
+          "  try {"
+          "    for (let i = 0; i < 5; i++) {"
+          "      await task.yield();"
+          "      yield i * 10;"
+          "    }"
+          "  } finally {"
+          "    fin += 100;"
+          "  }"
+          "}"
+          "let r_sum = await sum_loop(16);"
+          "let r_ok = await try_async(0);"
+          "let r_err = await try_async(1);"
+          "let r_gen = 0;"
+          "for await (const v of gen_try()) {"
+          "  r_gen += v;"
+          "  if (v == 20) break;"
+          "}"), 0);
+      check_equal(toad_script_get_num(ctx, "r_sum"), 120.0);
+      check_equal(toad_script_get_num(ctx, "r_ok"), 40.0);
+      check_equal(toad_script_get_num(ctx, "r_err"), 12.0);
+      check_equal(toad_script_get_num(ctx, "r_gen"), 30.0);
+      check_equal(toad_script_get_num(ctx, "fin"), 102.0);
+      toad_script_free(ctx);
+    }
   }
 
   describe("nullish coalescing") {

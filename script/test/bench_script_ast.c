@@ -583,6 +583,13 @@ int main(int argc, char **argv) {
        .expected = 2016,
        .iterations = 100,
        .warmup = 5},
+      {.name = "Async Function Loop (64 awaits)",
+       .script = "async function compute(n:number):Promise<number>{"
+                 "let acc=0;for(let i=0;i<n;i++){acc+=await Promise.resolve(i);}return acc;}"
+                 "sum=await compute(64);",
+       .expected = 2016,
+       .iterations = 100,
+       .warmup = 5},
       {.name = "Generic Key Projection (1k reads)",
        .script = "function read<T,K extends keyof T>(v:T,k:K):T[K]{return v[k];}"
                  "let row={amount:42};let sum:number=0;"

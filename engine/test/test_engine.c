@@ -3533,5 +3533,157 @@ suite("toad_grammar") {
                 toad_env_free(&env);
             }
         }
+
+        it("compiles and runs Micro-VM coroutines with try/catch/finally, upvals, and await parity") {
+            const char *gen_src =
+                "let closed = 0;\n"
+                "let log = 0;\n"
+                "function* pair() {\n"
+                "  try { yield 40; yield 2; closed += 1000; } finally { closed++; }\n"
+                "}\n"
+                "function* recover() {\n"
+                "  try { yield 10; let x = 1 / 0; yield x; } catch { log += 5; } finally { log += 1; }\n"
+                "  return 99;\n"
+                "}\n"
+                "function* nested_break() {\n"
+                "  let acc = 0;\n"
+                "  for (let i = 0; i < 5; i++) {\n"
+                "    try {\n"
+                "      if (i == 2) break;\n"
+                "      yield i;\n"
+                "    } finally {\n"
+                "      acc += 10;\n"
+                "    }\n"
+                "  }\n"
+                "  return acc;\n"
+                "}\n"
+                "function* finally_yield() {\n"
+                "  try { yield 7; return 11; } finally { yield 8; log += 100; }\n"
+                "}\n"
+                "let sum = 0;\n"
+                "for (let k = 0; k < 5; k++) { let [a, b] = pair(); sum += a + b; }\n"
+                "let r = recover();\n"
+                "let r1 = r.next().value;\n"
+                "let r2 = r.next().value;\n"
+                "let nb = nested_break();\n"
+                "let nb0 = nb.next().value;\n"
+                "let nb1 = nb.next().value;\n"
+                "let nb_done = nb.next().value;\n"
+                "let fy = finally_yield();\n"
+                "let fy1 = fy.next().value;\n"
+                "let fy2 = fy.next().value;\n"
+                "let fy3 = fy.next().value;\n"
+                "let r_throw = pair();\n"
+                "r_throw.next();\n"
+                "let threw = 0;\n"
+                "try { r_throw.throw(33); } catch (e) { threw = e; }\n"
+                "sum * 100000 + closed * 10000 + log * 100 + r1 + r2 + nb0 + nb1 + nb_done + fy1 + fy2 + fy3 + threw;\n";
+
+            double ref = 0.0, vm_res = 0.0;
+            for (int mode = 0; mode < 2; ++mode) {
+                toad_vm_set_enabled(mode);
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                toad_node_t *root = toad_parse(gen_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                if (mode == 1) {
+                    /* Verify all 4 try/finally/upval generators actually compiled to VM bytecode */
+                    check_equal(root->type, TOAD_NODE_BLOCK);
+                    int compiled = 0;
+                    for (size_t i = 0; i < root->data.block.count; ++i) {
+                        toad_node_t *st = root->data.block.statements[i];
+                        if (st && st->type == TOAD_NODE_GENERATOR_FUNCTION &&
+                            st->data.func_def.body &&
+                            st->data.func_def.body->data.block.bytecode != NULL)
+                            compiled++;
+                    }
+                    check_equal(compiled, 4);
+                }
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(env.aborted, 0);
+                double val = value_to_double(r);
+                toad_value_destroy(&r);
+                if (mode == 0) ref = val; else vm_res = val;
+                toad_free(root);
+                toad_env_free(&env);
+            }
+            toad_vm_set_enabled(1);
+            check_true(fabs(vm_res - ref) < 1e-9);
+
+            /* Stackless VM async coroutine with await + try/catch/finally + upvals */
+            const char *async_src =
+                "let log = 0;\n"
+                "let fn = () => {\n"
+                "  let total = 0;\n"
+                "  for (let i = 0; i < 3; i++) {\n"
+                "    await h1;\n"
+                "    total += i;\n"
+                "  }\n"
+                "  let v = await 2;\n"
+                "  try {\n"
+                "    await h2;\n"
+                "    log = 999;\n"
+                "  } catch {\n"
+                "    log = 7;\n"
+                "  } finally {\n"
+                "    log = log + 1;\n"
+                "  }\n"
+                "  return total + v + log;\n"
+                "};\n"
+                "fn;\n";
+            double async_ref = 0.0, async_vm = 0.0;
+            for (int mode = 0; mode < 2; ++mode) {
+                toad_vm_set_enabled(mode);
+                toad_env_t env;
+                toad_env_init(&env);
+                toad_env_set(&env, "h1", toad_val_enum(vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE), (vstr){0}, 101, 0));
+                toad_env_set(&env, "h2", toad_val_enum(vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE), (vstr){0}, 202, 0));
+                char err[256] = {0};
+                toad_node_t *root = toad_parse(async_src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t fn = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                check_equal(fn.type, TOAD_VAL_FUNCTION);
+
+                toad_value_t coro_val = toad_async_coro_create(fn, &env);
+                check_equal(coro_val.type, TOAD_VAL_COROUTINE);
+                if (mode == 1) {
+                    /* Verify the async body actually compiled to Micro-VM bytecode */
+                    check_not_null(coro_val.data.coroutine.coro->body->data.block.bytecode);
+                }
+                toad_coroutine_t *co = coro_val.data.coroutine.coro;
+                toad_value_destroy(&fn);
+
+                toad_value_t out = { .type = TOAD_VAL_NULL };
+                toad_value_t nul = { .type = TOAD_VAL_NULL };
+                for (int k = 0; k < 3; ++k) {
+                    check_equal((int)toad_coro_step(co, TOAD_GEN_NEXT, nul, &env, &out),
+                                (int)TOAD_STEP_AWAITING);
+                    check_equal(out.data.enum_val.value, (int64_t)101);
+                    toad_value_destroy(&out);
+                }
+                /* Suspends at await h2 */
+                check_equal((int)toad_coro_step(co, TOAD_GEN_NEXT, nul, &env, &out),
+                            (int)TOAD_STEP_AWAITING);
+                check_equal(out.data.enum_val.value, (int64_t)202);
+                toad_value_destroy(&out);
+                /* Reject h2 -> enters catch & finally -> returns 3 + 2 + 8 = 13 */
+                check_equal((int)toad_coro_step(co, TOAD_GEN_THROW, toad_val_int(99), &env, &out),
+                            (int)TOAD_STEP_DONE);
+                double res = value_to_double(out);
+                toad_value_destroy(&out);
+                toad_value_destroy(&coro_val);
+                if (mode == 0) async_ref = res; else async_vm = res;
+                toad_free(root);
+                toad_env_free(&env);
+            }
+            toad_vm_set_enabled(1);
+            check_true(fabs(async_ref - 13.0) < 1e-9);
+            check_true(fabs(async_vm - async_ref) < 1e-9);
+        }
     }
 }

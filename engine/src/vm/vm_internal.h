@@ -31,6 +31,9 @@ enum {
     TOAD_VM_MAX_CODE       = 4096,
     TOAD_VM_MAX_PARAMS     = 8,
     TOAD_VM_MAX_CALLS      = 16,
+    TOAD_VM_MAX_AWAIT_SITES = 32,
+    TOAD_VM_MAX_TRY_HANDLERS = 16,
+    TOAD_VM_MAX_CORO_UPVALS = 16,
     TOAD_VM_STACK_REGS     = 512,
     TOAD_VM_MAX_CALL_DEPTH = 128,
     TOAD_VM_OBJ_THIS       = 255
@@ -175,6 +178,10 @@ typedef enum {
     VM_OP_CHECK_EXT_TYPE,/* A=val_reg, B=ext_idx : verify outer binding contract */
     VM_OP_CHECK_PRIM,    /* A=val_reg, B=prim_kind : verify local primitive contract */
     VM_OP_YIELD,         /* A=dst_reg (255=discard), B=val_reg : suspend coroutine */
+    VM_OP_AWAIT_CALL,    /* A=dst_reg (255=discard), B=await_site_idx, C=arg_base */
+    VM_OP_THROW,         /* A=val_reg (when B==0), B=mode (0=scalar reg, 1=eval site expr) */
+    VM_OP_UNWIND_JMP,    /* A=0, sBx=offset : jump across try/finally boundaries */
+    VM_OP_END_FINALLY,   /* A=handler_idx : complete pending unwind or fall through */
     VM_OP_RETURN,        /* A=val_reg : writeback + env->flow = RETURN */
     VM_OP_HALT,          /* A=last_reg : writeback + return R[A] */
 
@@ -257,6 +264,48 @@ typedef struct {
     uint8_t obj_idx;      /* for VM_CALL_METHOD: 0..num_objs-1 or TOAD_VM_OBJ_THIS */
 } toad_vm_call_site_t;
 
+typedef enum {
+    VM_AWAIT_VAR         = 0,
+    VM_AWAIT_FREE_CALL   = 1,
+    VM_AWAIT_MEMBER_CALL = 2
+} toad_vm_await_kind_t;
+
+typedef struct {
+    const toad_node_t *expr;
+    const toad_node_t *site;
+    uint8_t kind;         /* toad_vm_await_kind_t */
+    uint8_t argc;
+    uint8_t res_prim;     /* Expected scalar prim from await annotation, or VM_PRIM_ANY */
+    uint8_t pad;
+} toad_vm_await_site_t;
+
+typedef struct {
+    uint16_t try_start;   /* inclusive PC of try body */
+    uint16_t try_end;     /* exclusive PC of try body */
+    uint16_t catch_pc;    /* UINT16_MAX if no catch */
+    uint16_t catch_end;   /* exclusive PC of catch body */
+    uint16_t finally_pc;  /* UINT16_MAX if no finally */
+    uint16_t finally_end; /* exclusive PC of finally body (after END_FINALLY) */
+    uint16_t parent_idx;  /* enclosing handler index, or UINT16_MAX */
+    uint16_t pad;
+} toad_vm_try_handler_t;
+
+typedef enum {
+    VM_COMP_NORMAL = 0,
+    VM_COMP_JUMP   = 1,
+    VM_COMP_RETURN = 2,
+    VM_COMP_THROW  = 3
+} toad_vm_comp_kind_t;
+
+typedef struct {
+    uint8_t kind;            /* toad_vm_comp_kind_t */
+    uint8_t from_gen_return; /* 1 when triggered by external generator.return() */
+    uint16_t handler_idx;
+    uint16_t target_pc;      /* destination PC for VM_COMP_JUMP */
+    uint16_t pad;
+    toad_value_t value;      /* owned value for VM_COMP_RETURN / VM_COMP_THROW */
+} toad_vm_pending_comp_t;
+
 typedef struct toad_bc_chunk_s {
     uint32_t *code;
     toad_reg_t *consts;
@@ -267,6 +316,8 @@ typedef struct toad_bc_chunk_s {
     toad_vm_for_meta_t *for_meta;
     toad_vm_site_t *sites;
     toad_vm_call_site_t *call_sites;
+    toad_vm_await_site_t *await_sites;
+    toad_vm_try_handler_t *try_handlers;
     const toad_node_t *root_node;
     const toad_type_t *ret_contract;
     const toad_type_t *param_contracts[TOAD_VM_MAX_PARAMS];
@@ -285,10 +336,13 @@ typedef struct toad_bc_chunk_s {
     uint8_t num_fields;
     uint8_t num_for_meta;
     uint8_t num_calls;
+    uint8_t num_awaits;
+    uint8_t num_try;
     uint8_t last_reg;
     uint8_t is_func;
     uint8_t is_method;
     uint8_t is_generator;
+    uint8_t is_async_fn;
     uint8_t is_generic;
     uint8_t param_count;
     uint8_t has_param_contracts;
@@ -300,11 +354,15 @@ typedef struct toad_bc_chunk_s {
 
 typedef struct toad_vm_coro_state_s {
     const toad_bc_chunk_t *chunk;
+    toad_env_t *frame;
+    toad_vm_pending_comp_t *pending;
     uint32_t pc;
-    uint8_t resume_dst; /* 255 when yielded result is discarded */
+    uint8_t resume_dst; /* 255 when yielded/awaited result is discarded */
     uint8_t started;
     uint8_t num_regs;
-    uint8_t pad;
+    uint8_t pending_depth;
+    uint8_t pending_cap;
+    uint8_t pad[3];
     toad_reg_t regs[];
 } toad_vm_coro_state_t;
 

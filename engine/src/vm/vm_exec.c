@@ -1270,6 +1270,10 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         [VM_OP_CHECK_EXT_TYPE] = &&op_CHECK_EXT_TYPE,
         [VM_OP_CHECK_PRIM]     = &&op_CHECK_PRIM,
         [VM_OP_YIELD]          = &&op_YIELD,
+        [VM_OP_AWAIT_CALL]     = &&op_YIELD,
+        [VM_OP_THROW]          = &&op_YIELD,
+        [VM_OP_UNWIND_JMP]     = &&op_YIELD,
+        [VM_OP_END_FINALLY]    = &&op_YIELD,
         [VM_OP_RETURN]         = &&op_RETURN,
         [VM_OP_HALT]           = &&op_HALT
     };
@@ -2753,25 +2757,239 @@ int toad_vm_exec_vector_seq(toad_sequence_op_t op, toad_value_t source,
 }
 
 /* ========================================================================
- * Stackless Micro-VM Coroutine State & Fast Dispatch (S3)
+ * Stackless Micro-VM Coroutine State & Fast Dispatch (S3 + S5a)
  * ======================================================================== */
+
+static inline int vm_coro_is_awaitable(toad_value_t value) {
+    return value.type == TOAD_VAL_ENUM &&
+           (vstr_eq(toad_enum_type_name(value), vstr_from_cstr(TOAD_ASYNC_HANDLE_TYPE)) ||
+            vstr_eq(toad_enum_type_name(value), vstr_from_cstr("WorkerHandle")));
+}
+
+static inline int vm_coro_is_scalar_type(toad_value_type_t t) {
+    return t == TOAD_VAL_INTEGER || t == TOAD_VAL_NUMBER ||
+           t == TOAD_VAL_BOOL || t == TOAD_VAL_NULL;
+}
+
+static int vm_coro_bind_upvals(const toad_bc_chunk_t *chunk, toad_env_t *frame,
+                               vm_upval_binding_t *upvals, int check_scalar_now) {
+    for (uint8_t u = 0; u < chunk->num_ext; ++u) {
+        const toad_vm_ext_var_t *ev = &chunk->ext_vars[u];
+        toad_var_entry_t *raw = toad_env_find_binding(frame, ev->name, NULL);
+        toad_var_entry_t *slot = raw ? toad_binding_slot(raw) : NULL;
+        if (!slot || slot->uninitialized) return 0;
+        if (check_scalar_now) {
+            toad_reg_t dummy;
+            if (!vm_reg_from_value_ptr(&slot->value, &dummy)) return 0;
+        }
+        uint8_t uprim = VM_PRIM_ANY;
+        if (ev->is_written) {
+            if (slot->is_constant || slot->is_borrowed) return 0;
+            if (!vm_classify_prim_contract(slot->contract, &uprim)) return 0;
+        }
+        upvals[u].slot = slot;
+        upvals[u].name = ev->name;
+        upvals[u].prim = uprim;
+    }
+    return 1;
+}
+
+static int vm_coro_pc_in_handler(const toad_vm_try_handler_t *h, uint16_t pc) {
+    if (pc >= h->try_start && pc < h->try_end) return 1;
+    if (h->catch_pc != UINT16_MAX && pc >= h->catch_pc && pc < h->catch_end) return 2;
+    if (h->finally_pc != UINT16_MAX && pc >= h->finally_pc && pc < h->finally_end) return 3;
+    return 0;
+}
+
+static uint16_t vm_coro_find_handler(const toad_bc_chunk_t *chunk, uint16_t pc) {
+    for (int i = (int)chunk->num_try - 1; i >= 0; --i) {
+        if (vm_coro_pc_in_handler(&chunk->try_handlers[i], pc) != 0)
+            return (uint16_t)i;
+    }
+    return UINT16_MAX;
+}
+
+static int vm_coro_push_pending(toad_vm_coro_state_t *coro, toad_vm_pending_comp_t comp) {
+    if (coro->pending_depth >= coro->pending_cap) {
+        uint8_t new_cap = coro->pending_cap ? (uint8_t)(coro->pending_cap * 2u) : 4u;
+        toad_vm_pending_comp_t *grown = (toad_vm_pending_comp_t *)realloc(
+            coro->pending, (size_t)new_cap * sizeof(*grown));
+        if (!grown) {
+            toad_value_destroy(&comp.value);
+            return 0;
+        }
+        coro->pending = grown;
+        coro->pending_cap = new_cap;
+    }
+    coro->pending[coro->pending_depth++] = comp;
+    return 1;
+}
+
+static void vm_coro_pop_override(toad_vm_coro_state_t *coro, uint16_t hidx) {
+    if (coro->pending_depth > 0 &&
+        coro->pending[coro->pending_depth - 1].handler_idx == hidx) {
+        toad_value_destroy(&coro->pending[coro->pending_depth - 1].value);
+        coro->pending_depth--;
+    }
+}
+
+/* Returns: 1 = caught/finally entered (*out_pc set), 0 = uncaught (err_val still owned), -1 = OOM */
+static int vm_coro_unwind_throw(toad_vm_coro_state_t *coro, uint16_t start_hidx,
+                                uint16_t origin_pc, toad_value_t *err_val,
+                                uint16_t *out_pc) {
+    const toad_bc_chunk_t *chunk = coro->chunk;
+    uint16_t hidx = start_hidx;
+    while (hidx != UINT16_MAX) {
+        const toad_vm_try_handler_t *h = &chunk->try_handlers[hidx];
+        int region = vm_coro_pc_in_handler(h, origin_pc);
+        if (region == 1) {
+            if (h->catch_pc != UINT16_MAX) {
+                toad_value_destroy(err_val);
+                *out_pc = h->catch_pc;
+                return 1;
+            }
+            if (h->finally_pc != UINT16_MAX) {
+                toad_vm_pending_comp_t comp = {
+                    .kind = VM_COMP_THROW,
+                    .from_gen_return = 0,
+                    .handler_idx = hidx,
+                    .target_pc = 0,
+                    .value = *err_val
+                };
+                *err_val = (toad_value_t){.type = TOAD_VAL_NULL};
+                if (!vm_coro_push_pending(coro, comp)) return -1;
+                *out_pc = h->finally_pc;
+                return 1;
+            }
+        } else if (region == 2) {
+            if (h->finally_pc != UINT16_MAX) {
+                toad_vm_pending_comp_t comp = {
+                    .kind = VM_COMP_THROW,
+                    .from_gen_return = 0,
+                    .handler_idx = hidx,
+                    .target_pc = 0,
+                    .value = *err_val
+                };
+                *err_val = (toad_value_t){.type = TOAD_VAL_NULL};
+                if (!vm_coro_push_pending(coro, comp)) return -1;
+                *out_pc = h->finally_pc;
+                return 1;
+            }
+        } else if (region == 3) {
+            vm_coro_pop_override(coro, hidx);
+        }
+        origin_pc = h->try_start;
+        hidx = h->parent_idx;
+    }
+    return 0;
+}
+
+/* Returns: 1 = finally entered (*out_pc set), 0 = ready to finish (*val still owned), -1 = OOM */
+static int vm_coro_unwind_return(toad_vm_coro_state_t *coro, uint16_t start_hidx,
+                                 uint16_t origin_pc, toad_value_t *val,
+                                 uint8_t from_gen_return, uint16_t *out_pc) {
+    const toad_bc_chunk_t *chunk = coro->chunk;
+    uint16_t hidx = start_hidx;
+    while (hidx != UINT16_MAX) {
+        const toad_vm_try_handler_t *h = &chunk->try_handlers[hidx];
+        int region = vm_coro_pc_in_handler(h, origin_pc);
+        if ((region == 1 || region == 2) && h->finally_pc != UINT16_MAX) {
+            toad_vm_pending_comp_t comp = {
+                .kind = VM_COMP_RETURN,
+                .from_gen_return = from_gen_return,
+                .handler_idx = hidx,
+                .target_pc = 0,
+                .value = *val
+            };
+            *val = (toad_value_t){.type = TOAD_VAL_NULL};
+            if (!vm_coro_push_pending(coro, comp)) return -1;
+            *out_pc = h->finally_pc;
+            return 1;
+        } else if (region == 3) {
+            vm_coro_pop_override(coro, hidx);
+        }
+        origin_pc = h->try_start;
+        hidx = h->parent_idx;
+    }
+    return 0;
+}
+
+/* Returns: 1 = finally entered (*out_pc set), 0 = jump to target_pc (*out_pc set), -1 = OOM */
+static int vm_coro_unwind_jump(toad_vm_coro_state_t *coro, uint16_t start_hidx,
+                               uint16_t origin_pc, uint16_t target_pc,
+                               uint16_t *out_pc) {
+    const toad_bc_chunk_t *chunk = coro->chunk;
+    uint16_t hidx = start_hidx;
+    while (hidx != UINT16_MAX) {
+        const toad_vm_try_handler_t *h = &chunk->try_handlers[hidx];
+        if (vm_coro_pc_in_handler(h, target_pc) != 0) break;
+        int region = vm_coro_pc_in_handler(h, origin_pc);
+        if ((region == 1 || region == 2) && h->finally_pc != UINT16_MAX) {
+            toad_vm_pending_comp_t comp = {
+                .kind = VM_COMP_JUMP,
+                .from_gen_return = 0,
+                .handler_idx = hidx,
+                .target_pc = target_pc,
+                .value = {.type = TOAD_VAL_NULL}
+            };
+            if (!vm_coro_push_pending(coro, comp)) return -1;
+            *out_pc = h->finally_pc;
+            return 1;
+        } else if (region == 3) {
+            vm_coro_pop_override(coro, hidx);
+        }
+        origin_pc = h->try_start;
+        hidx = h->parent_idx;
+    }
+    *out_pc = target_pc;
+    return 0;
+}
+
+static int vm_coro_check_return_value(const toad_bc_chunk_t *chunk,
+                                      const toad_type_t *contract,
+                                      toad_value_t *val, toad_env_t *caller) {
+    if (chunk->ret_prim == VM_PRIM_VOID) {
+        toad_value_destroy(val);
+        *val = (toad_value_t){.type = TOAD_VAL_NULL};
+        return 1;
+    }
+    if (chunk->ret_prim != VM_PRIM_ANY) {
+        toad_reg_t rv;
+        if (!vm_reg_from_value_ptr(val, &rv) || !vm_reg_matches_prim(chunk->ret_prim, rv)) {
+            const toad_type_t *rt = chunk->is_async_fn
+                                        ? contract
+                                        : ((contract && contract->children) ? contract->children->next : NULL);
+            const char *where = chunk->is_async_fn ? "Return value" : "Generator return value";
+            if (rt) toad_check_value(rt, *val, caller, chunk->root_node, where);
+            else throw_error(caller, chunk->root_node, "Type error for %s", where);
+            return 0;
+        }
+    }
+    return 1;
+}
 
 toad_vm_coro_state_t *toad_vm_coro_create(const toad_bc_chunk_t *chunk, toad_env_t *frame) {
 #if !TOAD_VM_ENABLED
     (void)chunk; (void)frame;
     return NULL;
 #else
-    if (!g_toad_vm_enabled || !chunk || !chunk->is_generator || !frame ||
-        frame->exec_script_body || chunk->num_regs == 0 ||
-        chunk->num_ext > 0 || chunk->num_vecs > 0 || chunk->num_objs > 0 ||
-        chunk->num_fields > 0 || chunk->num_calls > 0)
+    if (!g_toad_vm_enabled || !chunk || (!chunk->is_generator && !chunk->is_async_fn) ||
+        !frame || frame->exec_script_body || chunk->num_regs == 0 ||
+        chunk->num_ext > TOAD_VM_MAX_CORO_UPVALS || chunk->num_vecs > 0 ||
+        chunk->num_objs > 0 || chunk->num_fields > 0 || chunk->num_calls > 0)
         return NULL;
     if (!vm_validate_math_mask(chunk->math_mask, frame)) return NULL;
+
+    if (chunk->num_ext > 0) {
+        vm_upval_binding_t probe[TOAD_VM_MAX_CORO_UPVALS];
+        if (!vm_coro_bind_upvals(chunk, frame, probe, 1)) return NULL;
+    }
 
     size_t sz = sizeof(toad_vm_coro_state_t) + (size_t)chunk->num_regs * sizeof(toad_reg_t);
     toad_vm_coro_state_t *coro = (toad_vm_coro_state_t *)calloc(1, sz);
     if (!coro) return NULL;
     coro->chunk = chunk;
+    coro->frame = frame;
     coro->pc = 0;
     coro->resume_dst = 255u;
     coro->started = 0;
@@ -2789,19 +3007,35 @@ toad_vm_coro_state_t *toad_vm_coro_create(const toad_bc_chunk_t *chunk, toad_env
 }
 
 void toad_vm_coro_destroy(toad_vm_coro_state_t *coro) {
+    if (!coro) return;
+    for (uint8_t i = 0; i < coro->pending_depth; ++i)
+        toad_value_destroy(&coro->pending[i].value);
+    free(coro->pending);
     free(coro);
 }
 
 size_t toad_vm_coro_bytes(const toad_vm_coro_state_t *coro) {
     if (!coro) return 0;
-    return sizeof(toad_vm_coro_state_t) + (size_t)coro->num_regs * sizeof(toad_reg_t);
+    size_t total = sizeof(toad_vm_coro_state_t) + (size_t)coro->num_regs * sizeof(toad_reg_t);
+    if (coro->pending_cap > 0) {
+        size_t pbytes = (size_t)coro->pending_cap * sizeof(toad_vm_pending_comp_t);
+        if (pbytes > SIZE_MAX - total) return SIZE_MAX;
+        total += pbytes;
+        for (uint8_t i = 0; i < coro->pending_depth; ++i) {
+            size_t vb = toad_value_retained_bytes(&coro->pending[i].value);
+            if (vb == SIZE_MAX || vb > SIZE_MAX - total) return SIZE_MAX;
+            total += vb;
+        }
+    }
+    return total;
 }
 
-/* Returns: 2 = YIELDED, 1 = DONE, -1 = ERROR */
-int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
-                      const toad_type_t *contract, toad_env_t *caller, toad_value_t *out) {
+/* Returns: 3 = AWAITING, 2 = YIELDED, 1 = DONE, -1 = ERROR */
+int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_generator_action_t action,
+                      toad_value_t input, const toad_type_t *contract,
+                      toad_env_t *caller, toad_value_t *out) {
 #if !TOAD_VM_ENABLED
-    (void)coro; (void)input; (void)contract; (void)caller; (void)out;
+    (void)coro; (void)action; (void)input; (void)contract; (void)caller; (void)out;
     return -1;
 #else
     if (!coro || !coro->chunk || !caller || !out) return -1;
@@ -2810,6 +3044,14 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
     const toad_reg_t *const consts = chunk->consts;
     const uint32_t *pc = chunk->code + coro->pc;
     uint32_t ins;
+
+    vm_upval_binding_t upvals[TOAD_VM_MAX_CORO_UPVALS];
+    if (VM_UNLIKELY(chunk->num_ext > 0)) {
+        if (!vm_coro_bind_upvals(chunk, coro->frame, upvals, 0)) {
+            throw_error(caller, chunk->root_node, "Captured variable is no longer accessible");
+            return -1;
+        }
+    }
 
     int has_safe_point = caller->safe_point != NULL;
     uint32_t loops_rem = 0;
@@ -2841,15 +3083,6 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
             nodes_rem -= init_cost;
         }
     } else {
-        if (coro->resume_dst != 255u) {
-            toad_reg_t in_r;
-            if (!vm_reg_from_value_ptr(&input, &in_r)) {
-                throw_error(caller, chunk->root_node, "Generator input type mismatch");
-                return -1;
-            }
-            regs[coro->resume_dst] = in_r;
-            coro->resume_dst = 255u;
-        }
         if (!has_safe_point) {
             loops_rem = caller->curr_loop_iterations <= caller->max_loop_iterations
                             ? caller->max_loop_iterations - caller->curr_loop_iterations
@@ -2858,8 +3091,85 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
                             ? caller->max_nodes - caller->curr_nodes
                             : 0u;
         }
+        if (action == TOAD_GEN_THROW) {
+            coro->resume_dst = 255u;
+            if (chunk->num_try > 0 && coro->pc > 0) {
+                uint16_t suspend_pc = (uint16_t)(coro->pc - 1u);
+                uint16_t hidx = vm_coro_find_handler(chunk, suspend_pc);
+                if (hidx != UINT16_MAX) {
+                    toad_value_t err_val = toad_value_clone_to_env(input, coro->frame);
+                    if (coro->frame->aborted) {
+                        toad_value_destroy(&err_val);
+                        caller->aborted = 1;
+                        memcpy(caller->error_msg, coro->frame->error_msg, sizeof(caller->error_msg));
+                        return -1;
+                    }
+                    uint16_t next_pc = 0;
+                    int urc = vm_coro_unwind_throw(coro, hidx, suspend_pc, &err_val, &next_pc);
+                    if (urc < 0) {
+                        caller->aborted = 1;
+                        snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                        return -1;
+                    }
+                    if (urc == 1) {
+                        pc = chunk->code + next_pc;
+                        goto coro_dispatch_start;
+                    }
+                    toad_value_destroy(&err_val);
+                }
+            }
+            caller->flow = toad_FLOW_THROW;
+            caller->error_value = toad_value_clone_to_env(input, caller);
+            return -1;
+        }
+        if (action == TOAD_GEN_RETURN) {
+            coro->resume_dst = 255u;
+            if (chunk->num_try > 0 && coro->pc > 0) {
+                uint16_t suspend_pc = (uint16_t)(coro->pc - 1u);
+                uint16_t hidx = vm_coro_find_handler(chunk, suspend_pc);
+                if (hidx != UINT16_MAX) {
+                    toad_value_t ret_val = toad_value_clone_to_env(input, coro->frame);
+                    if (coro->frame->aborted) {
+                        toad_value_destroy(&ret_val);
+                        caller->aborted = 1;
+                        memcpy(caller->error_msg, coro->frame->error_msg, sizeof(caller->error_msg));
+                        return -1;
+                    }
+                    uint16_t next_pc = 0;
+                    int urc = vm_coro_unwind_return(coro, hidx, suspend_pc, &ret_val, 1, &next_pc);
+                    if (urc < 0) {
+                        caller->aborted = 1;
+                        snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                        return -1;
+                    }
+                    if (urc == 1) {
+                        pc = chunk->code + next_pc;
+                        goto coro_dispatch_start;
+                    }
+                    *out = toad_value_clone_to_env(ret_val, caller);
+                    toad_value_destroy(&ret_val);
+                    coro->pc = chunk->code_count;
+                    return caller->aborted ? -1 : 1;
+                }
+            }
+            *out = toad_value_clone_to_env(input, caller);
+            coro->pc = chunk->code_count;
+            return caller->aborted ? -1 : 1;
+        }
+        if (coro->resume_dst != 255u) {
+            toad_reg_t in_r;
+            if (!vm_reg_from_value_ptr(&input, &in_r)) {
+                throw_error(caller, chunk->root_node,
+                            chunk->is_async_fn ? "Awaited value type mismatch"
+                                               : "Generator input type mismatch");
+                return -1;
+            }
+            regs[coro->resume_dst] = in_r;
+            coro->resume_dst = 255u;
+        }
     }
 
+coro_dispatch_start:;
     const char *err_msg = NULL;
 
 #if VM_USE_COMPUTED_GOTO
@@ -2920,13 +3230,17 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
         [VM_OP_MATH_MAX]       = &&cop_MATH_MAX,
         [VM_OP_GETFIELD_IC]    = &&cop_UNSUPPORTED,
         [VM_OP_SETFIELD_IC]    = &&cop_UNSUPPORTED,
-        [VM_OP_GETUPVAL]       = &&cop_UNSUPPORTED,
-        [VM_OP_SETUPVAL]       = &&cop_UNSUPPORTED,
+        [VM_OP_GETUPVAL]       = &&cop_GETUPVAL,
+        [VM_OP_SETUPVAL]       = &&cop_SETUPVAL,
         [VM_OP_CALL_VM]        = &&cop_UNSUPPORTED,
         [VM_OP_CHECK_NUM]      = &&cop_CHECK_NUM,
         [VM_OP_CHECK_EXT_TYPE] = &&cop_UNSUPPORTED,
         [VM_OP_CHECK_PRIM]     = &&cop_CHECK_PRIM,
         [VM_OP_YIELD]          = &&cop_YIELD,
+        [VM_OP_AWAIT_CALL]     = &&cop_AWAIT_CALL,
+        [VM_OP_THROW]          = &&cop_THROW,
+        [VM_OP_UNWIND_JMP]     = &&cop_UNWIND_JMP,
+        [VM_OP_END_FINALLY]    = &&cop_END_FINALLY,
         [VM_OP_RETURN]         = &&cop_RETURN,
         [VM_OP_HALT]           = &&cop_RETURN
     };
@@ -3280,6 +3594,27 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
         regs[VM_A(ins)] = vm_reg_num(a > b ? a : b);
         CVM_NEXT();
     }
+    CVM_CASE(GETUPVAL) {
+        const vm_upval_binding_t *uv = &upvals[VM_B(ins)];
+        if (VM_UNLIKELY(!vm_reg_from_value_ptr(&uv->slot->value, &regs[VM_A(ins)]))) {
+            err_msg = "Unexpected non-scalar captured value";
+            goto cfail_error;
+        }
+        CVM_NEXT();
+    }
+    CVM_CASE(SETUPVAL) {
+        const vm_upval_binding_t *uv = &upvals[VM_A(ins)];
+        const toad_reg_t *vp = &regs[VM_B(ins)];
+        if (VM_UNLIKELY(!vm_reg_tag_matches_prim(uv->prim, vp->tag))) {
+            err_msg = "Type error: value does not match binding type";
+            goto cfail_error;
+        }
+        if (VM_UNLIKELY(!vm_coro_is_scalar_type(uv->slot->value.type)))
+            toad_value_destroy(&uv->slot->value);
+        vm_write_scalar_value(&uv->slot->value, vp);
+        if (uv->slot->revision != UINT64_MAX) ++uv->slot->revision;
+        CVM_NEXT();
+    }
     CVM_CASE(CHECK_NUM) {
         toad_reg_t r = regs[VM_A(ins)];
         if (VM_UNLIKELY(r.tag != TOAD_REG_INT && r.tag != TOAD_REG_NUM)) {
@@ -3314,21 +3649,265 @@ int toad_vm_coro_step(toad_vm_coro_state_t *coro, toad_value_t input,
         *out = vm_reg_to_value(yv);
         return 2;
     }
+    CVM_CASE(AWAIT_CALL) {
+        uint8_t dst = VM_A(ins);
+        const toad_vm_await_site_t *as = &chunk->await_sites[VM_B(ins)];
+        uint8_t arg_base = VM_C(ins);
+        uint16_t cur_pc = (uint16_t)(pc - chunk->code - 1);
+
+        toad_value_t args[TOAD_VM_MAX_PARAMS];
+        for (uint8_t i = 0; i < as->argc; ++i)
+            args[i] = vm_reg_to_value(regs[arg_base + i]);
+
+        vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+        toad_env_t *fenv = coro->frame;
+        fenv->max_recursion = caller->max_recursion;
+        fenv->curr_recursion = caller->curr_recursion + 1u;
+        fenv->max_loop_iterations = caller->max_loop_iterations;
+        fenv->curr_loop_iterations = caller->curr_loop_iterations;
+        fenv->max_nodes = caller->max_nodes;
+        fenv->curr_nodes = caller->curr_nodes;
+        fenv->max_external_value_bytes = caller->max_external_value_bytes;
+        fenv->safe_point = caller->safe_point;
+        fenv->safe_point_user_data = caller->safe_point_user_data;
+
+        toad_value_t val = eval_vm_await_target(as->expr, as->argc, args, fenv);
+
+        caller->curr_loop_iterations = fenv->curr_loop_iterations;
+        caller->curr_nodes = fenv->curr_nodes;
+        if (!has_safe_point) {
+            loops_rem = caller->curr_loop_iterations <= caller->max_loop_iterations
+                            ? caller->max_loop_iterations - caller->curr_loop_iterations
+                            : 0u;
+            nodes_rem = caller->curr_nodes <= caller->max_nodes
+                            ? caller->max_nodes - caller->curr_nodes
+                            : 0u;
+        }
+
+        if (VM_UNLIKELY(fenv->aborted)) {
+            toad_value_destroy(&val);
+            caller->aborted = 1;
+            caller->error_line = fenv->error_line;
+            caller->error_column = fenv->error_column;
+            memcpy(caller->error_msg, fenv->error_msg, sizeof(caller->error_msg));
+            return -1;
+        }
+        if (VM_UNLIKELY(fenv->flow == toad_FLOW_THROW)) {
+            toad_value_destroy(&val);
+            toad_value_t err_val = fenv->error_value;
+            fenv->error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+            fenv->flow = toad_FLOW_NORMAL;
+            if (chunk->num_try > 0) {
+                uint16_t hidx = vm_coro_find_handler(chunk, cur_pc);
+                if (hidx != UINT16_MAX) {
+                    uint16_t next_pc = 0;
+                    int urc = vm_coro_unwind_throw(coro, hidx, cur_pc, &err_val, &next_pc);
+                    if (urc < 0) {
+                        caller->aborted = 1;
+                        snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                        return -1;
+                    }
+                    if (urc == 1) {
+                        if (VM_UNLIKELY(chunk->num_ext > 0) &&
+                            !vm_coro_bind_upvals(chunk, fenv, upvals, 0)) {
+                            err_msg = "Captured variable is no longer accessible";
+                            goto cfail_aborted;
+                        }
+                        pc = chunk->code + next_pc;
+                        CVM_NEXT();
+                    }
+                }
+            }
+            caller->flow = toad_FLOW_THROW;
+            caller->error_line = fenv->error_line;
+            caller->error_column = fenv->error_column;
+            memcpy(caller->error_msg, fenv->error_msg, sizeof(caller->error_msg));
+            caller->error_value = toad_value_clone_to_env(err_val, caller);
+            toad_value_destroy(&err_val);
+            return -1;
+        }
+
+        if (vm_coro_is_awaitable(val)) {
+            coro->pc = (uint32_t)(pc - chunk->code);
+            coro->resume_dst = dst;
+            *out = toad_value_clone_to_env(val, caller);
+            toad_value_destroy(&val);
+            return caller->aborted ? -1 : 3;
+        }
+
+        /* Non-awaitable value resolves immediately without suspending. */
+        if (dst != 255u) {
+            toad_reg_t rv;
+            if (VM_UNLIKELY(!vm_reg_from_value_ptr(&val, &rv))) {
+                toad_value_destroy(&val);
+                err_msg = "Awaited value type mismatch";
+                goto cfail_error;
+            }
+            regs[dst] = rv;
+        }
+        toad_value_destroy(&val);
+        if (VM_UNLIKELY(chunk->num_ext > 0) &&
+            !vm_coro_bind_upvals(chunk, fenv, upvals, 0)) {
+            throw_error(caller, as->site, "Captured variable is no longer accessible");
+            return -1;
+        }
+        CVM_NEXT();
+    }
+    CVM_CASE(THROW) {
+        uint16_t cur_pc = (uint16_t)(pc - chunk->code - 1);
+        toad_value_t err_val = {.type = TOAD_VAL_NULL};
+        if (VM_B(ins) == 1) {
+            const toad_node_t *site = vm_find_site(chunk, cur_pc);
+            if (site && site->type == TOAD_NODE_THROW && site->data.throw_stmt.value) {
+                err_val = toad_eval(site->data.throw_stmt.value, coro->frame);
+                if (coro->frame->aborted) {
+                    toad_value_destroy(&err_val);
+                    vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                    caller->aborted = 1;
+                    memcpy(caller->error_msg, coro->frame->error_msg, sizeof(caller->error_msg));
+                    return -1;
+                }
+            }
+        } else {
+            err_val = vm_reg_to_value(regs[VM_A(ins)]);
+        }
+        if (chunk->num_try > 0) {
+            uint16_t hidx = vm_coro_find_handler(chunk, cur_pc);
+            if (hidx != UINT16_MAX) {
+                uint16_t next_pc = 0;
+                int urc = vm_coro_unwind_throw(coro, hidx, cur_pc, &err_val, &next_pc);
+                if (urc < 0) {
+                    vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                    caller->aborted = 1;
+                    snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                    return -1;
+                }
+                if (urc == 1) {
+                    pc = chunk->code + next_pc;
+                    CVM_NEXT();
+                }
+            }
+        }
+        vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+        const toad_node_t *site = vm_find_site(chunk, cur_pc);
+        caller->flow = toad_FLOW_THROW;
+        caller->error_line = site ? site->line : caller->last_line;
+        caller->error_column = site ? site->column : caller->last_column;
+        caller->error_value = toad_value_clone_to_env(err_val, caller);
+        toad_value_destroy(&err_val);
+        return -1;
+    }
+    CVM_CASE(UNWIND_JMP) {
+        uint16_t cur_pc = (uint16_t)(pc - chunk->code - 1);
+        uint16_t target_pc = (uint16_t)((int)(pc - chunk->code) + (int)VM_SBX(ins));
+        uint16_t hidx = vm_coro_find_handler(chunk, cur_pc);
+        uint16_t next_pc = target_pc;
+        if (hidx != UINT16_MAX) {
+            int urc = vm_coro_unwind_jump(coro, hidx, cur_pc, target_pc, &next_pc);
+            if (urc < 0) {
+                vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                caller->aborted = 1;
+                snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                return -1;
+            }
+        }
+        pc = chunk->code + next_pc;
+        CVM_NEXT();
+    }
+    CVM_CASE(END_FINALLY) {
+        uint16_t hidx = (uint16_t)VM_A(ins);
+        if (VM_LIKELY(coro->pending_depth == 0 ||
+                      coro->pending[coro->pending_depth - 1].handler_idx != hidx)) {
+            CVM_NEXT();
+        }
+        toad_vm_pending_comp_t comp = coro->pending[--coro->pending_depth];
+        const toad_vm_try_handler_t *h = &chunk->try_handlers[hidx];
+        uint16_t next_pc = 0;
+        if (comp.kind == VM_COMP_JUMP) {
+            int urc = vm_coro_unwind_jump(coro, h->parent_idx, h->try_start,
+                                          comp.target_pc, &next_pc);
+            if (urc < 0) {
+                vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                caller->aborted = 1;
+                snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                return -1;
+            }
+            pc = chunk->code + next_pc;
+            CVM_NEXT();
+        }
+        if (comp.kind == VM_COMP_RETURN) {
+            int urc = vm_coro_unwind_return(coro, h->parent_idx, h->try_start,
+                                            &comp.value, comp.from_gen_return, &next_pc);
+            if (urc < 0) {
+                vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                caller->aborted = 1;
+                snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                return -1;
+            }
+            if (urc == 1) {
+                pc = chunk->code + next_pc;
+                CVM_NEXT();
+            }
+            vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+            if (!comp.from_gen_return &&
+                !vm_coro_check_return_value(chunk, contract, &comp.value, caller)) {
+                toad_value_destroy(&comp.value);
+                return -1;
+            }
+            coro->pc = chunk->code_count;
+            *out = toad_value_clone_to_env(comp.value, caller);
+            toad_value_destroy(&comp.value);
+            return caller->aborted ? -1 : 1;
+        }
+        /* VM_COMP_THROW */
+        int urc = vm_coro_unwind_throw(coro, h->parent_idx, h->try_start,
+                                       &comp.value, &next_pc);
+        if (urc < 0) {
+            vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+            caller->aborted = 1;
+            snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+            return -1;
+        }
+        if (urc == 1) {
+            pc = chunk->code + next_pc;
+            CVM_NEXT();
+        }
+        vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+        caller->flow = toad_FLOW_THROW;
+        caller->error_value = toad_value_clone_to_env(comp.value, caller);
+        toad_value_destroy(&comp.value);
+        return -1;
+    }
     CVM_CASE(RETURN) {
         toad_reg_t rv = regs[VM_A(ins)];
-        if (VM_UNLIKELY(chunk->ret_prim == VM_PRIM_VOID)) {
-            rv = vm_reg_null();
-        } else if (VM_UNLIKELY(chunk->ret_prim != VM_PRIM_ANY &&
-                               !vm_reg_matches_prim(chunk->ret_prim, rv))) {
+        if (VM_UNLIKELY(chunk->num_try > 0)) {
+            uint16_t cur_pc = (uint16_t)(pc - chunk->code - 1);
+            uint16_t hidx = vm_coro_find_handler(chunk, cur_pc);
+            if (hidx != UINT16_MAX) {
+                toad_value_t rval = vm_reg_to_value(rv);
+                uint16_t next_pc = 0;
+                int urc = vm_coro_unwind_return(coro, hidx, cur_pc, &rval, 0, &next_pc);
+                if (urc < 0) {
+                    vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                    caller->aborted = 1;
+                    snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                    return -1;
+                }
+                if (urc == 1) {
+                    pc = chunk->code + next_pc;
+                    CVM_NEXT();
+                }
+            }
+        }
+        toad_value_t rval = vm_reg_to_value(rv);
+        if (VM_UNLIKELY(!vm_coro_check_return_value(chunk, contract, &rval, caller))) {
             vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
-            const toad_type_t *rt = (contract && contract->children) ? contract->children->next : NULL;
-            if (rt) toad_check_value(rt, vm_reg_to_value(rv), caller, chunk->root_node, "Generator return value");
-            else throw_error(caller, chunk->root_node, "Type error for generator return value");
+            toad_value_destroy(&rval);
             return -1;
         }
         coro->pc = chunk->code_count;
         vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
-        *out = vm_reg_to_value(rv);
+        *out = rval;
         return 1;
     }
 #if VM_USE_COMPUTED_GOTO
@@ -3351,6 +3930,26 @@ cfail_aborted:
 
 cfail_error: {
     uint32_t err_pc = (uint32_t)(pc - chunk->code - 1);
+    if (chunk->num_try > 0) {
+        uint16_t hidx = vm_coro_find_handler(chunk, (uint16_t)err_pc);
+        if (hidx != UINT16_MAX) {
+            toad_value_t err_val = toad_val_str(
+                vstr_from_cstr(err_msg ? err_msg : "VM coroutine runtime error"));
+            uint16_t next_pc = 0;
+            int urc = vm_coro_unwind_throw(coro, hidx, (uint16_t)err_pc, &err_val, &next_pc);
+            if (urc < 0) {
+                vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
+                caller->aborted = 1;
+                snprintf(caller->error_msg, sizeof(caller->error_msg), "Out of memory");
+                return -1;
+            }
+            if (urc == 1) {
+                pc = chunk->code + next_pc;
+                CVM_NEXT();
+            }
+            toad_value_destroy(&err_val);
+        }
+    }
     const toad_node_t *site = vm_find_site(chunk, err_pc);
     vm_sync_budgets(caller, has_safe_point, loops_rem, nodes_rem);
     throw_error(caller, site, "%s", err_msg ? err_msg : "VM coroutine runtime error");

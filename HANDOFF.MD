@@ -45,10 +45,20 @@
     - `Batched Async Generator (8 x 8 yields)`：`340.5 -> 208.4 us` p50（均值 `587.4 -> 230.6 us`，**2.55×**）
     - `Typed Promise Chain (64 callbacks)`：`203.7 -> 190.3 us` p50；`Promise Chain (64)`：`145.4 -> 137.2 us` p50；`Promise Resolve (64)`：`49.8 -> 48.5 us` p50
     - `Typed Session Reuse`：`221.9 -> 197.1 ms`（10k 次，`20.07 -> 19.42 us` p50，**1.13×**）
-  - **S4（宿主微任务直排 + 任务槽环境原地复用 + `{value, done}` 直构）**：
+  - **S4（宿主微任务直排 + 任务槽环境原地复用 + `{value, done}` 直构，提交 `bcef070`）**：
     - `script/src/task.c`：`TS_PROMISE_GENERATOR`、`async function`（负 ID 异步协程）及宿主侧 `awaiter` 唤醒接入宿主 FIFO `ready_head` 微任务直排，无需唤醒后台事件循环线程即可同步推进纯计算异步步进，遇真正异步等待（`task.sleep`/`yield`/worker）再无缝交由事件循环；
     - `engine/src/runtime.c` + `script/src/task.c`：新增 `toad_env_try_reset_child`（保留清洁的 `toad_var_table_t` 与 `<= 16 KiB` arena slab 并调用 `mem_reset`，超限或销毁/扩容时释放），消除高频 Promise 槽位 `calloc`/`free` 与 4 KiB slab 抖动；
     - `engine/src/map.c` + `generator.c` + `task.c`：新增 `toad_val_iter_result` 一次构造 2 槽内联 `{value, done}` 小对象。
+  - **S5a（Micro-VM 异步函数 `VM_OP_AWAIT_CALL` + 协程 `try/catch/finally` PC 表与上值支持）**：
+    - `engine/src/vm/{vm_internal.h, vm_compile.c, vm_exec.c}` + `engine/src/{eval.c, generator.c, internal.h}`：
+      - 新增 4 条协程字节码指令：`VM_OP_AWAIT_CALL`（支持标量参数直传 `eval_vm_await_target` 复用 `eval_member_call_body` 零重复分派，涵盖 `Promise.resolve(...)`、`task.yield()`、`task.sleep(...)`、异步函数调用与外层 handle 变量，语句级 `await` 恒安全、表达式级 `await` 依赖类型检查器持久化契约或纯标量表达式保证 soundness）、`VM_OP_THROW`、`VM_OP_UNWIND_JMP`（跨 `try/finally` 的 `break`/`continue`）与 `VM_OP_END_FINALLY`；
+      - 新增紧凑 PC 异常处理表 `toad_vm_try_handler_t` 与懒分配挂起完成栈 `toad_vm_pending_comp_t`（正常路径零额外分配，支持 `finally` 内 `yield`/`await`、`it.return()`/`it.throw()`、运行时可捕获异常、嵌套 `try/catch/finally` 及中断销毁清理）；
+      - 为 Micro-VM 协程开放标量上值 `GETUPVAL`/`SETUPVAL`（每步入口及同步 `await` 后重绑定槽位以免疫外层 `hash_map` rehash，覆写非标量旧值前销毁防泄漏）；
+      - `toad_async_coro_create` 按需编译标量 `async function` 体（`toad_vm_compile_async_body`）并直接进入 Micro-VM 协程；
+    - 验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）：
+      - `slate test --preset tests && slate build --preset release`：**63/63 通过**（含新增 `test_engine` 4 个 `try/finally`/上值生成器与 `async` 协程字节码编译断言及 VM 开关等价测试、`test_script_ast` 端到端 `async function`/`async function*` 回归），release 构建 0 告警；
+      - `slate test --preset asan-tests`（12 个核心/OOP/AST/task/timer/worker/host 目标）：**12/12 通过，0 ASan 错误**；
+      - `bench_script_ast`（`exec (compiled)` p50）：`Async Function Loop (64 awaits)` **`53.2 us`**（~0.83 us/await，接近顶层 `Promise Resolve (64 awaits)` `49.4 us`），`Iterator Prefix (100 closes)` **`111.3 us`**，`Async Generator (64 yields)` **`93.6 us`**。
   - 未验证范围：MSVC、Linux/macOS/Android 与 `wasm-tests` 需在对应平台/CI 验证。
 
 ## 2026-12-26 轻量标量寄存器 Micro-VM 与小对象/生成器/序列快路径

@@ -1554,36 +1554,32 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
         }
     }
     if (state->vm_coro) {
-        if (action == TOAD_GEN_RETURN) {
+        if (action == TOAD_GEN_RETURN && returned && input.type != TOAD_VAL_NULL &&
+            !toad_check_value(returned, input, caller, g->body, "Generator return value")) {
             toad_value_destroy(&sent);
-            if (returned && input.type != TOAD_VAL_NULL &&
-                !toad_check_value(returned, input, caller, g->body, "Generator return value")) {
-                finish_generator(g);
-                return -1;
-            }
-            *out = gen_clone_value(input, caller);
-            finish_generator(g);
-            return caller->aborted || caller->flow != toad_FLOW_NORMAL ? -1 : 0;
-        }
-        if (action == TOAD_GEN_THROW) {
-            toad_value_destroy(&sent);
-            caller->flow = toad_FLOW_THROW;
-            caller->error_value = toad_value_clone_to_env(input, caller);
             finish_generator(g);
             return -1;
         }
         toad_generator_retain(g);
         g->state = TOAD_CORO_RUNNING;
-        int vrc = toad_vm_coro_step(state->vm_coro, input, state->contract, caller, out);
+        int vrc = toad_vm_coro_step(state->vm_coro, action, input, state->contract, caller, out);
         toad_value_destroy(&sent);
         if (vrc == 2) {
             g->state = TOAD_CORO_SUSPENDED;
             toad_generator_release(g);
-            return 1;
+            return TOAD_STEP_YIELDED;
+        }
+        if (vrc == 3) {
+            g->state = TOAD_CORO_SUSPENDED;
+            state->awaiting_resume = 1u;
+            toad_generator_release(g);
+            return TOAD_STEP_AWAITING;
         }
         finish_generator(g);
         toad_generator_release(g);
-        return (vrc == 1 && !caller->aborted && caller->flow == toad_FLOW_NORMAL) ? 0 : -1;
+        return (vrc == 1 && !caller->aborted && caller->flow == toad_FLOW_NORMAL)
+                   ? TOAD_STEP_DONE
+                   : TOAD_STEP_ERROR;
     }
     toad_generator_retain(g);
     resume_limits(g->env, caller);
@@ -1719,7 +1715,12 @@ toad_value_t toad_async_coro_create(toad_value_t fn, toad_env_t *caller_env) {
     g->body = body;
     g->ref_count = 1;
     g->state = TOAD_CORO_CREATED;
-    if (!push_frame(g, body, frame)) {
+    if (body->type == TOAD_NODE_BLOCK && !body->data.block.is_generator) {
+        const struct toad_bc_chunk_s *achunk = body->data.block.bytecode;
+        if (!achunk) achunk = toad_vm_compile_async_body(body);
+        if (achunk) state->vm_coro = toad_vm_coro_create(achunk, frame);
+    }
+    if (!state->vm_coro && !push_frame(g, body, frame)) {
         if (state->syntax_storage) mem_buffer_release(state->syntax_storage);
         toad_env_release(definition);
         toad_env_free(frame);
@@ -1728,7 +1729,12 @@ toad_value_t toad_async_coro_create(toad_value_t fn, toad_env_t *caller_env) {
         return empty;
     }
     if (!toad_env_track_generator(g)) {
-        pop_frame(g, 1);
+        if (state->vm_coro) {
+            toad_vm_coro_destroy(state->vm_coro);
+            state->vm_coro = NULL;
+        } else {
+            pop_frame(g, 1);
+        }
         if (state->syntax_storage) mem_buffer_release(state->syntax_storage);
         toad_env_release(definition);
         toad_env_free(frame);
