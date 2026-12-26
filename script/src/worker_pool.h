@@ -3,7 +3,6 @@
 
 #include <toad/script.h>
 #include <toad/types.h>
-#include "coro/coro_executor.h"
 
 typedef struct ts_worker_pool_s ts_worker_pool_t;
 typedef struct ts_worker_payload_s ts_worker_payload_t;
@@ -90,12 +89,16 @@ toad_script_status_t ts_worker_find(ts_worker_pool_t *pool, uint64_t ticket,
 toad_script_status_t ts_worker_cancel(ts_worker_pool_t *pool, ts_worker_handle_t handle,
                                      int *out_requested);
 
-/* The caller owns the executor await until finish. Passing NULL to finish
- * relinquishes the join claim after cancellation, without consuming the job. */
+typedef void (*ts_worker_wake_fn)(void *user_data);
+
+/* Registers a non-blocking completion callback on handle. If the worker job is
+ * already DONE, wake_fn(wake_arg) is invoked immediately before returning OK.
+ * Passing NULL for out to finish relinquishes the join claim after cancellation
+ * without consuming the job. */
 toad_script_status_t ts_worker_await_begin(ts_worker_pool_t *pool, ts_worker_handle_t handle,
-                                          coro_executor_t *executor, coro_executor_await_t await);
+                                          ts_worker_wake_fn wake_fn, void *wake_arg);
 toad_script_status_t ts_worker_await_finish(ts_worker_pool_t *pool, ts_worker_handle_t handle,
-                                           coro_executor_await_t await, ts_worker_result_t *out);
+                                           void *wake_arg, ts_worker_result_t *out);
 
 /* A returned view remains valid until disposal of its result. */
 toad_script_status_t ts_worker_result_get_value(const ts_worker_result_t *result,

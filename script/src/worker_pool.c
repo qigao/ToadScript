@@ -33,8 +33,8 @@ typedef struct {
   worker_slot_state_t state;
   uint64_t generation;
   int joining;
-  coro_executor_t *awaiter;
-  coro_executor_await_t await;
+  ts_worker_wake_fn wake_fn;
+  void *wake_arg;
   atomic_int cancel_requested;
   ts_worker_input_t input;
   ts_worker_result_t result;
@@ -101,11 +101,11 @@ static uint64_t worker_ticket(void) {
   return 0;
 }
 
-static void worker_wake_waiter(worker_slot_t *slot) {
-  if (!slot->awaiter) return;
-  int status = coro_executor_await_complete(slot->awaiter, slot->await, SALTS_OK);
-  /* The enclosing Task can finish the same await when it is cancelled. */
-  if (status != SALTS_OK && status != SALTS_EALREADY && status != SALTS_ENOENT) abort();
+static void worker_take_wake_locked(worker_slot_t *slot, ts_worker_wake_fn *fn_out,
+                                    void **arg_out) {
+  *fn_out = slot->wake_fn;
+  *arg_out = slot->wake_arg;
+  slot->wake_fn = NULL;
 }
 
 static const char *worker_stop_reason(const worker_slot_t *slot) {
@@ -472,8 +472,15 @@ static void worker_main(void *argument) {
       slot->parts = NULL;
       slot->result = outcome;
       slot->state = WORKER_SLOT_DONE;
-      worker_wake_waiter(slot);
+      ts_worker_wake_fn wake_fn = NULL;
+      void *wake_arg = NULL;
+      worker_take_wake_locked(slot, &wake_fn, &wake_arg);
       sync_cond_broadcast(&pool->changed);
+      if (wake_fn) {
+        sync_mutex_unlock(&pool->mutex);
+        wake_fn(wake_arg);
+        sync_mutex_lock(&pool->mutex);
+      }
     }
   }
   sync_mutex_unlock(&pool->mutex);
@@ -753,9 +760,10 @@ toad_script_status_t ts_worker_cancel(ts_worker_pool_t *pool, ts_worker_handle_t
 }
 
 toad_script_status_t ts_worker_await_begin(ts_worker_pool_t *pool, ts_worker_handle_t handle,
-                                          coro_executor_t *executor, coro_executor_await_t await) {
-  if (!worker_handle_valid(pool, handle) || !executor || !await.owner)
+                                          ts_worker_wake_fn wake_fn, void *wake_arg) {
+  if (!worker_handle_valid(pool, handle) || !wake_fn)
     return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  int already_done = 0;
   sync_mutex_lock(&pool->mutex);
   worker_slot_t *slot = worker_find_slot_locked(pool, handle);
   if (!slot || slot->joining) {
@@ -763,26 +771,29 @@ toad_script_status_t ts_worker_await_begin(ts_worker_pool_t *pool, ts_worker_han
     return slot ? TOAD_SCRIPT_STATUS_INVALID_STATE : TOAD_SCRIPT_STATUS_NOT_FOUND;
   }
   slot->joining = 1;
-  slot->awaiter = executor;
-  slot->await = await;
-  if (slot->state == WORKER_SLOT_DONE) worker_wake_waiter(slot);
+  slot->wake_arg = wake_arg;
+  if (slot->state == WORKER_SLOT_DONE) {
+    slot->wake_fn = NULL;
+    already_done = 1;
+  } else {
+    slot->wake_fn = wake_fn;
+  }
   sync_mutex_unlock(&pool->mutex);
+  if (already_done) wake_fn(wake_arg);
   return TOAD_SCRIPT_STATUS_OK;
 }
 
 toad_script_status_t ts_worker_await_finish(ts_worker_pool_t *pool, ts_worker_handle_t handle,
-                                           coro_executor_await_t await, ts_worker_result_t *out) {
+                                           void *wake_arg, ts_worker_result_t *out) {
   if (!worker_handle_valid(pool, handle)) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
   sync_mutex_lock(&pool->mutex);
   worker_slot_t *slot = worker_find_slot_locked(pool, handle);
-  if (!slot || !slot->awaiter || slot->await.owner != await.owner ||
-      slot->await.slot != await.slot || slot->await.shard != await.shard ||
-      slot->await.generation != await.generation) {
+  if (!slot || !slot->joining || slot->wake_arg != wake_arg) {
     sync_mutex_unlock(&pool->mutex);
     return TOAD_SCRIPT_STATUS_INVALID_STATE;
   }
-  slot->awaiter = NULL;
-  slot->await = (coro_executor_await_t){0};
+  slot->wake_fn = NULL;
+  slot->wake_arg = NULL;
   slot->joining = 0;
   toad_script_status_t status = TOAD_SCRIPT_STATUS_OK;
   if (out) {

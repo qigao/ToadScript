@@ -15,7 +15,6 @@ void ts_task_flush_ready(toad_script_ctx_t *ctx);
 int ts_task_register_functions(toad_script_ctx_t *ctx);
 int ts_async_is_handle(toad_value_t value);
 toad_value_t ts_async_await(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_t handle);
-int ts_task_wait_await(toad_script_ctx_t *ctx, coro_executor_await_t await, int *status);
 int ts_task_spawn_managed(toad_script_ctx_t *ctx, toad_value_t callback,
                           ts_task_completion_fn completion, void *completion_arg,
                           int64_t *id_out);

@@ -211,7 +211,7 @@ class SubscriptionCommand implements Command {
         }
     }
 
-    sleep_before_retry(options, deadline) {
+    async sleep_before_retry(options, deadline) {
         var remaining = deadline - monotonic_ms();
         if (remaining <= 0) {
             return 0;
@@ -220,13 +220,13 @@ class SubscriptionCommand implements Command {
         if (delay > remaining) {
             delay = remaining;
         }
-        task.sleep(delay);
+        await task.sleep(delay);
         return 0;
     }
 
     // Bounded operational loop. Incoming frames are callback-scoped; duration
     // and event limits control the subscription rather than arena retention.
-    execute_until(options) {
+    async execute_until(options) {
         this.validate_long_run_options(options);
         var started = monotonic_ms();
         var deadline = started + options.duration_ms;
@@ -236,7 +236,7 @@ class SubscriptionCommand implements Command {
                metrics.event_count < options.max_events) {
             if (ws.connect(this.endpoint) == 0) {
                 this.record_retry_or_throw(options, "connect");
-                this.sleep_before_retry(options, deadline);
+                await this.sleep_before_retry(options, deadline);
                 continue;
             }
 
@@ -244,7 +244,7 @@ class SubscriptionCommand implements Command {
             if (subscription.length() > 0 && ws.send(subscription) == 0) {
                 ws.close();
                 this.record_retry_or_throw(options, "subscribe");
-                this.sleep_before_retry(options, deadline);
+                await this.sleep_before_retry(options, deadline);
                 continue;
             }
 
@@ -271,7 +271,7 @@ class SubscriptionCommand implements Command {
             if (retry_receive && monotonic_ms() < deadline &&
                 metrics.event_count < options.max_events) {
                 this.record_retry_or_throw(options, "receive");
-                this.sleep_before_retry(options, deadline);
+                await this.sleep_before_retry(options, deadline);
             }
         }
 

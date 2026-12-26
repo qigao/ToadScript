@@ -3,23 +3,30 @@
 ## Decision
 
 Toad no longer accepts or stores a CoroNet context, cancellation token,
-or callback-post executor. Each context created by the public initialization
-API owns a Salts coroutine executor with one shard and a re-entrant evaluation mutex
-(`env_mutex`). Script tasks and timers run only on that shard, and both host
-thread execution and shard callbacks serialize root-environment access via
-`env_mutex` (releasing it across every coroutine yield/await suspension). An
+callback-post executor, or stackful `coro_executor` / `minicoro`. Each context
+created by the public initialization API owns a lazy-started single-threaded
+lightweight event loop (`ts_event_loop_t`: FIFO ready queue + $O(\log N)$ binary
+min-heap) and a re-entrant evaluation mutex (`env_mutex`). Script tasks,
+`async` functions, Promises, and timers execute as **stackless coroutines** on
+that loop thread (zero native stack switching, zero background threads created
+for purely synchronous contexts), serializing root-environment access via
+`env_mutex` and releasing it immediately upon every `await` suspension. An
 Engine environment is therefore never concurrently evaluated by two threads or
 callbacks.
+
+See [Stackless VM Runtime Architecture](stackless-vm-runtime.md) for the full
+design rationale and memory/WASM comparison.
 
 The private Worker context runs the synchronous Host module and instance APIs
 on its owning OS thread. Worker execution uses that thread directly.
 
-A Task waiting for a Worker registers its await with the Task scheduler and the
-Worker slot. The pool mutex protects the join claim and the borrowed await
-handle. Completion and Task cancellation can both signal the await. The
-resumed Task detaches it before consuming the result or abandoning the join.
-Context teardown closes Worker admission, drains the executor and joins the
-Worker threads before destroying the executor.
+A Task waiting for a Worker registers a non-blocking completion callback
+(`ts_worker_wake_fn`) with the Worker slot under `pool->mutex` and suspends
+stacklessly in `TS_WAIT_WORKER`. Completion invokes the wake callback outside
+`pool->mutex` to post the Task back onto the event loop; cancellation detaches
+the claim via `ts_worker_await_finish(..., NULL)`. Context teardown closes
+Worker admission, drains and joins the event loop, and joins the Worker threads
+before destroying the event loop.
 
 > [!NOTE]
 > Network I/O in `modules/net` (`CHttp`) is currently synchronous and
@@ -70,15 +77,19 @@ ownership.
 
 `RESERVED -> SCHEDULED -> RUNNING -> {COMPLETED, FAILED, CANCELLED}`.
 
-`WAITING` is a running job suspended in a Salts Executor await slot. A cancel
-request moves a nonterminal job to `CANCELLING`, publishes a cancelled status to
-its active await when present, and the shard performs the only terminal cleanup.
-No host thread resumes a coroutine directly.
+`WAITING` is a stackless job parked on a deadline (`TS_WAIT_DEADLINE`), an
+`AsyncHandle` (`TS_WAIT_PROMISE`), a numeric task join (`TS_WAIT_JOIN`), or a
+`WorkerHandle` (`TS_WAIT_WORKER`). `task.sleep(ms)`, `task.yield()`, and
+`task.join(id)` return `Promise` (`AsyncHandle`) values and must be `await`ed.
+A cancel request moves a nonterminal job to `CANCELLING`, cancels any pending
+deadline in $O(\log N)$ or detaches its wait registration, and finishes the
+slot without switching stacks.
 
-Timers are executor coroutines: `after` waits with `await_for`; an
-`every` timer repeats that wait while its job remains scheduled. Timer callbacks
-therefore share the same serialized evaluator shard as tasks. There is no
-external timer wheel or CoroNet event loop to outlive context teardown.
+Timers are intrusive `ts_loop_deadline_t` nodes (~80 bytes each) scheduled
+directly on the event loop's binary min-heap: `after` fires once; `every`
+reschedules after its callback returns while non-cancelled. Timer callbacks
+therefore share the same serialized event-loop thread as tasks without
+allocating native coroutine stacks.
 
 ## Failure and shutdown
 

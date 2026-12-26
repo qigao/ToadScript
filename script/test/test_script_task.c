@@ -18,7 +18,7 @@ suite("Toad Executor tasks") {
     if (!ctx) return;
     check_equal(
         toad_script_run(ctx,
-                         "id = task.spawn(() => { task.sleep(10); return 7; });"),
+                         "id = task.spawn(async () => { await task.sleep(10); return 7; });"),
         0);
     wait_for_tasks(ctx);
     check_equal(toad_script_task_active_count(ctx), (size_t)0);
@@ -32,8 +32,8 @@ suite("Toad Executor tasks") {
     check_equal(
         toad_script_run(
             ctx,
-            "child = task.spawn(() => { task.sleep(15); return list(10, 20, 30); });"
-            "parent = task.spawn(() => { vals = task.join(child); return vals.length(); });"),
+            "child = task.spawn(async () => { await task.sleep(15); return list(10, 20, 30); });"
+            "parent = task.spawn(async () => { vals = await task.join(child); return vals.length(); });"),
         0);
     wait_for_tasks(ctx);
     check_equal(toad_script_task_active_count(ctx), (size_t)0);
@@ -56,8 +56,8 @@ suite("Toad Executor tasks") {
     check_equal(
         toad_script_run(
             ctx,
-            "slow = task.spawn(() => { task.sleep(2000); return 1; });"
-            "waiter = task.spawn(() => { return task.join(slow); });"),
+            "slow = task.spawn(async () => { await task.sleep(2000); return 1; });"
+            "waiter = task.spawn(async () => { return await task.join(slow); });"),
         0);
     check_equal(toad_script_set_task_capacity(ctx, 16), -1);
     check_equal(toad_script_run(ctx, "cancelled = task.cancel(slow);"), 0);
@@ -74,13 +74,13 @@ suite("Toad Executor tasks") {
     if (!ctx) return;
     check_equal(toad_script_set_task_capacity(ctx, 4), 0);
     toad_script_compiled_t *plan = toad_script_compile(ctx,
-        "answer=await new Promise<number>(async resolve=>{task.yield();resolve(42);});");
+        "answer=await new Promise<number>(async resolve=>{await task.yield();resolve(42);});");
     check_not_null(plan);
     for (int i = 0; i < 128; ++i) check_equal(toad_script_exec(ctx, plan), 0);
     toad_script_compiled_free(plan);
     check_equal(toad_script_get_num(ctx, "answer"), 42.0);
     check_equal(toad_script_run(ctx,
-        "try{await new Promise(async r=>{task.yield();throw {code:42};});}catch(e){code=e.code;}"
+        "try{await new Promise(async r=>{await task.yield();throw {code:42};});}catch(e){code=e.code;}"
         "first=await new Promise<number>(async r=>{r(42);throw 'ignored';});"
         "class Source{async send(r){let n=await Promise.resolve(40);r(n+2);}}"
         "let source=new Source();bound=await new Promise<number>(source.send);"), 0);
@@ -272,8 +272,8 @@ suite("Toad Executor tasks") {
     if (!ctx) return;
     check_equal(toad_script_run(
                     ctx,
-                    "id = task.spawn(() => {"
-                    "  task.sleep(18446744073709551616.0);"
+                    "id = task.spawn(async () => {"
+                    "  await task.sleep(18446744073709551616.0);"
                     "  return 1;"
                     "});"),
                 0);
@@ -388,6 +388,36 @@ suite("Toad Executor tasks") {
     check_equal(toad_script_get_num(ctx, "task_err"), 1.0);
     check_equal(toad_script_get_num(ctx, "mid_eq"), 0.0);
     check_equal(toad_script_get_num(ctx, "after_ok"), 1.0);
+    toad_script_free(ctx);
+  }
+
+  it("supports top-level Promise-returning task.sleep, task.yield, and task.join") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+    check_equal(
+        toad_script_run(
+            ctx,
+            "await task.yield();"
+            "await task.sleep(2);"
+            "from_then = await task.sleep(1).then(() => 40);"
+            "race_win = await Promise.race([task.sleep(2000), Promise.resolve(2)]);"
+            "slp = task.sleep(2000);"
+            "slp_cancelled = task.cancel(slp);"
+            "slp_err = 0;"
+            "try { await slp; } catch (e) { slp_err = 1; }"
+            "bg_id = task.spawn(async () => { await task.yield(); return 42; });"
+            "joined_val = await task.join(bg_id);"
+            "rel = task.release(bg_id);"),
+        0);
+    check_equal(toad_script_get_num(ctx, "from_then"), 40.0);
+    check_equal(toad_script_get_num(ctx, "race_win"), 2.0);
+    check_equal(toad_script_get_num(ctx, "slp_cancelled"), 1.0);
+    check_equal(toad_script_get_num(ctx, "slp_err"), 1.0);
+    check_equal(toad_script_get_num(ctx, "joined_val"), 42.0);
+    check_equal(toad_script_get_num(ctx, "rel"), 1.0);
+    wait_for_tasks(ctx);
+    check_equal(toad_script_task_active_count(ctx), (size_t)0);
     toad_script_free(ctx);
   }
 }

@@ -4765,7 +4765,7 @@ spec("toad_script_ast") {
       check_equal(toad_script_run(ctx,
           "class Base{constructor(public n:number){}"
           "*items():Generator<number>{yield this.n;}"
-          "async plus(x:number):Promise<number>{task.yield();return this.n+x;}}"
+          "async plus(x:number):Promise<number>{await task.yield();return this.n+x;}}"
           "class Sub extends Base{async *rows():AsyncGenerator<number>{"
           "yield* super.items();yield await super.plus(2);}}"
           "class Box<T>{constructor(public value:T){}"
@@ -4795,7 +4795,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_run(ctx,
           "let counter={n:40,async(){return 1;},*steps(){yield this.n;this.n+=2;yield this.n;},"
-          "async *\"read\"(){yield this.n;},async later(){task.yield();return this.n;}};"
+          "async *\"read\"(){yield this.n;},async later(){await task.yield();return this.n;}};"
           "let it=counter.steps();first=it.next().value;last=it.next().value;"
           "current=(await counter.read().next()).value;later=await counter.later();"
           "named=counter.async();let o={async *one<T>(v:T):AsyncGenerator<T>{yield v;},"
@@ -4857,7 +4857,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 5), 0);
       check_equal(toad_script_run(ctx,
-          "async function* row(n){task.yield();let input=yield n;yield input.x;return n+1;}"
+          "async function* row(n){await task.yield();let input=yield n;yield input.x;return n+1;}"
           "let left=row(1);let right=row(2);let data={x:42};"
           "let a=left.next();let b=left.next(data);let c=right.next();let d=left.next();"
           "data.x=0;let rows=await Promise.all([d,a,c,b]);"
@@ -4875,7 +4875,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_run_jit(ctx,
           "closed=0;async function* rows(){try{yield {x:40};yield {x:9};}"
-          "finally{task.yield();closed++;}}"
+          "finally{await task.yield();closed++;}}"
           "async function* source(){for await(const {x} of rows()){yield x;}}"
           "async function* outer(){yield* source();}"
           "total=0;for await(let v of outer()){total+=v;break;}"
@@ -4950,7 +4950,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 4), 0);
       check_equal(toad_script_run(ctx,
-          "async function* gen(){task.yield();yield 40;yield 2;}"
+          "async function* gen(){await task.yield();yield 40;yield 2;}"
           "let i=gen();let a=i.next();let b=i.next();let c=i.next();"
           "cancelled=task.cancel(b);let results=await Promise.allSettled([a,b,c]);"
           "status=results[1].status;sum=0;"
@@ -4959,7 +4959,7 @@ spec("toad_script_ast") {
       check_equal(toad_script_get_str(ctx, "status"), "rejected");
       check_equal(toad_script_get_num(ctx, "sum"), 42.0);
       check_equal(toad_script_task_active_count(ctx), (size_t)0);
-      check_equal(toad_script_run(ctx, "async function* slow(){task.sleep(2000);yield 1;}"
+      check_equal(toad_script_run(ctx, "async function* slow(){await task.sleep(2000);yield 1;}"
           "let it=slow();it.next();it.next();it.return(42);"), 0);
       toad_script_free(ctx);
     }
@@ -5087,7 +5087,7 @@ spec("toad_script_ast") {
       check_equal(toad_script_run(ctx,
           "let done:any;let p=new Promise<number>(r=>{done=r;});"
           "done(42);winner=await Promise.race([p,7]);"
-          "async function later(){task.yield();return 40;}"
+          "async function later(){await task.yield();return 40;}"
           "let child=later();let parent=new Promise<number>(r=>r(child));"
           "try{await child;}catch(e){claimed=e;}"
           "answer=await parent.then(n=>n+2);"
@@ -5400,7 +5400,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 3), 0);
       check_equal(toad_script_run(ctx,
-          "async function later(x) { task.yield(); return x; }"
+          "async function later(x) { await task.yield(); return x; }"
           "p=later(20); q=Promise.resolve(1); batch=[p,q,p,1];"
           "combined=Promise.all(batch);batch[3]=100;"
           "r=await combined; total=r[0]+r[1]+r[2]+r[3];"
@@ -5440,8 +5440,8 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 3), 0);
       check_equal(toad_script_run(ctx,
-          "async function slow(){ task.sleep(2000);return 1; }"
-          "async function quick(){ task.yield();return 42; }"
+          "async function slow(){ await task.sleep(2000);return 1; }"
+          "async function quick(){ await task.yield();return 42; }"
           "loser=slow(); result=await Promise.race([loser,quick()]);"
           "cancelled=task.cancel(loser);"
           "tick=await quick();"
@@ -5464,7 +5464,7 @@ spec("toad_script_ast") {
           "errors=try {await Promise.any([]);} catch(err){err.errors.length;};"
           "race=0;try{Promise.race([]);}catch(err){race=1;}"
           "scalar=0;try{Promise.all(1);}catch(err){scalar=1;}"
-          "async function delay(){task.sleep(2000);return 0;}"
+          "async function delay(){await task.sleep(2000);return 0;}"
           "cancelled=delay(); task.cancel(cancelled);"
           "finals=await Promise.allSettled([cancelled]); state=finals[0].status;"), 0);
       check_equal(toad_script_get_num(ctx, "invalid"), 1.0);
@@ -5482,11 +5482,11 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 3), 0);
       check_equal(toad_script_run(ctx,
-          "async function slow(){ task.sleep(2000);return 1; }"
+          "async function slow(){ await task.sleep(2000);return 1; }"
           "a=slow(); b=Promise.all([a]);"
           "busy=0;try{await a;}catch(err){busy=1;}"
           "task.cancel(b);stop=0;try{await b;}catch(err){stop=1;}"
-          "async function tick(){task.yield();return 42;}"
+          "async function tick(){await task.yield();return 42;}"
           "task.cancel(a);v=await tick();"
           "pending=Promise.allSettled([slow(),slow()]);"), 0);
       check_equal(toad_script_get_num(ctx, "busy"), 1.0);
@@ -5499,7 +5499,7 @@ spec("toad_script_ast") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
       int rc = toad_script_run(ctx,
-          "runs=0;async function inc(v){task.yield();return v+1;}"
+          "runs=0;async function inc(v){await task.yield();return v+1;}"
           "a=await Promise.resolve(20).then(v=>inc(v)).then(v=>v*2)"
           ".catch(e=>0).finally(()=>{runs++;return 0;});"
           "b=await Promise.reject({code:41}).finally(()=>{runs++;})"
@@ -5528,7 +5528,7 @@ spec("toad_script_ast") {
       toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       check_not_null(ctx);
       check_equal(toad_script_run(ctx,
-          "closed=0;async function* stream(){try{yield 1;yield 2;}finally{task.yield();closed++;}}"
+          "closed=0;async function* stream(){try{yield 1;yield 2;}finally{await task.yield();closed++;}}"
           "sum=0;outer:for(let i=0;i<3;i++){for await(let v of stream()){"
           "sum+=v;if(i==1)break outer;continue outer;}sum+=100;}atExit=closed;"
           "async function* source(){outer:for(let i=0;i<3;i++){for(let j=0;j<2;j++){"
@@ -5552,7 +5552,7 @@ spec("toad_script_ast") {
       check_equal(toad_script_run(ctx,
           "async function read<T>(v:T):Promise<Awaited<T>>{return await v;}"
           "async function take<T>(v:T):Promise<T extends {n:infer V}?V:never>{"
-          "task.yield();return v.n;}"
+          "await task.yield();return v.n;}"
           "let a:number=await read<Promise<number>>(Promise.resolve(40));"
           "let b:number=await take({n:2});answer=a+b;"), 0);
       check_equal(toad_script_get_num(ctx, "answer"), 42.0);
@@ -5569,7 +5569,7 @@ spec("toad_script_ast") {
       int rc = toad_script_run(ctx,
           "function later(x:number):Promise<number>{return Promise.resolve(x);}"
           "async function nested(x:number):Promise<number>{return later(x);}"
-          "async function finish():Promise<void>{task.yield();}"
+          "async function finish():Promise<void>{await task.yield();}"
           "let p:Promise<number>=nested(20).then(x=>x+1);"
           "let pair:[number,string]=await Promise.all([p,Promise.resolve('ok')]);"
           "let status:string=pair[1]; answer=pair[0]*2;await finish();");
@@ -5604,7 +5604,7 @@ spec("toad_script_ast") {
       toad_script_ctx_t *ctx_interp = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       toad_script_ctx_t *ctx_jit = toad_script_init(TOAD_SCRIPT_INIT_DEFAULT);
       const char *script =
-          "async function inner(x) { task.yield(); return map{value: x + 1}; }"
+          "async function inner(x) { await task.yield(); return map{value: x + 1}; }"
           "async function outer(x) { return await inner(x); }"
           "handle = outer(41);"
           "pending = task.active_count();"
@@ -5685,7 +5685,7 @@ spec("toad_script_ast") {
       check_not_null(ctx);
       check_equal(toad_script_set_task_capacity(ctx, 1), 0);
       check_equal(toad_script_run(ctx,
-          "async function value(delay) { if (delay) { task.sleep(delay); } return 42; }"
+          "async function value(delay) { if (delay) { await task.sleep(delay); } return 42; }"
           "first = value(10000);"
           "second = value(0);"), -1);
       check_contains(toad_script_get_error(ctx), "capacity exhausted");

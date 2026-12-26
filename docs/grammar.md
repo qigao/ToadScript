@@ -341,7 +341,7 @@ the executor shard.
 
 ```javascript
 async function calculate(x) {
-    task.sleep(5);
+    await task.sleep(5);
     return x * 2;
 }
 

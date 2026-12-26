@@ -353,30 +353,43 @@ static toad_value_t fn_worker_map(size_t count, toad_value_t *args, toad_env_t *
 
 static toad_script_status_t worker_join_request(toad_script_ctx_t *ctx, ts_worker_handle_t handle,
                                                 ts_worker_result_t *result) {
-  if (coro_executor_current() != ctx->executor)
-    return ts_worker_join(ctx->worker_pool, handle, result);
-  if (ts_task_execution_env(ctx) == &ctx->env)
+  if (ctx->event_loop && ts_event_loop_is_current(ctx->event_loop))
     return TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC;
-  coro_executor_await_t await;
-  if (coro_executor_await_begin(&await) != SALTS_OK) return TOAD_SCRIPT_STATUS_INVALID_STATE;
-  toad_script_status_t status =
-      ts_worker_await_begin(ctx->worker_pool, handle, ctx->executor, await);
-  if (status != TOAD_SCRIPT_STATUS_OK) {
-    (void)coro_executor_await_abort(await);
-    return status;
-  }
-  int completed = 0;
-  int rc = ts_task_wait_await(ctx, await, &completed);
-  int success = rc == SALTS_OK && completed == SALTS_OK;
-  status = ts_worker_await_finish(ctx->worker_pool, handle, await, success ? result : NULL);
-  if (!success) return TOAD_SCRIPT_STATUS_INTERRUPTED;
-  return status;
+  return ts_worker_join(ctx->worker_pool, handle, result);
 }
 
 static int worker_get_handle(toad_script_ctx_t *ctx, toad_value_t value, ts_worker_handle_t *out) {
   return ts_worker_is_handle(value) && value.data.enum_val.value > 0 &&
          ts_worker_find(ctx->worker_pool, (uint64_t)value.data.enum_val.value, out) ==
              TOAD_SCRIPT_STATUS_OK;
+}
+
+int ts_worker_extract_handle(toad_script_ctx_t *ctx, toad_value_t value, ts_worker_handle_t *out) {
+  return worker_get_handle(ctx, value, out);
+}
+
+toad_value_t ts_worker_convert_result(toad_script_ctx_t *ctx, toad_env_t *env,
+                                      ts_worker_result_t *result) {
+  if (result->status != TOAD_SCRIPT_STATUS_OK) {
+    char message[360];
+    if (result->line) {
+      snprintf(message, sizeof(message), "worker.join: line %u, col %u: %s", result->line,
+               result->column, result->message);
+    } else {
+      snprintf(message, sizeof(message), "worker.join: %s", result->message);
+    }
+    ts_worker_result_dispose(result);
+    return worker_error(env, message);
+  }
+  toad_script_value_view_t view;
+  toad_value_t converted;
+  ts_host_value_limits_t limits = worker_limits(ctx);
+  toad_script_status_t status = ts_worker_result_get_value(result, &view);
+  if (status == TOAD_SCRIPT_STATUS_OK)
+    status = ts_host_value_from_view_in_env(env, &view, &limits, &converted);
+  ts_worker_result_dispose(result);
+  return status == TOAD_SCRIPT_STATUS_OK ? converted
+      : worker_error(env, "worker.join: result does not fit the receiving value budget");
 }
 
 toad_value_t ts_worker_join_value(toad_script_ctx_t *ctx, toad_env_t *env, toad_value_t value) {
@@ -387,30 +400,11 @@ toad_value_t ts_worker_join_value(toad_script_ctx_t *ctx, toad_env_t *env, toad_
   ts_worker_result_t result = {0};
   toad_script_status_t status = worker_join_request(ctx, handle, &result);
   if (status == TOAD_SCRIPT_STATUS_UNSUPPORTED_BACKEND_SEMANTIC)
-    return worker_error(env, "worker.join: use task.spawn to await from an executor callback");
+    return worker_error(env, "worker.join: use await inside an async function on the event loop");
   if (status != TOAD_SCRIPT_STATUS_OK)
     return worker_error(env, status == TOAD_SCRIPT_STATUS_INTERRUPTED
                              ? "worker.join: interrupted" : "worker.join: handle is already being joined");
-  if (result.status != TOAD_SCRIPT_STATUS_OK) {
-    char message[360];
-    if (result.line) {
-      snprintf(message, sizeof(message), "worker.join: line %u, col %u: %s", result.line,
-               result.column, result.message);
-    } else {
-      snprintf(message, sizeof(message), "worker.join: %s", result.message);
-    }
-    ts_worker_result_dispose(&result);
-    return worker_error(env, message);
-  }
-  toad_script_value_view_t view;
-  toad_value_t converted;
-  ts_host_value_limits_t limits = worker_limits(ctx);
-  status = ts_worker_result_get_value(&result, &view);
-  if (status == TOAD_SCRIPT_STATUS_OK)
-    status = ts_host_value_from_view_in_env(env, &view, &limits, &converted);
-  ts_worker_result_dispose(&result);
-  return status == TOAD_SCRIPT_STATUS_OK ? converted
-      : worker_error(env, "worker.join: result does not fit the receiving value budget");
+  return ts_worker_convert_result(ctx, env, &result);
 }
 
 static toad_value_t fn_worker_join(size_t count, toad_value_t *args, toad_env_t *env, void *data) {

@@ -8,9 +8,9 @@ var second = task.spawn(() => {
     return http.get("https://www.iana.org/", map { timeout: 5000, transport: "auto" });
 });
 
-var report = task.spawn(() => {
-    var first_response = task.join(first);
-    var second_response = task.join(second);
+var report = task.spawn(async () => {
+    var first_response = await task.join(first);
+    var second_response = await task.join(second);
     print(first_response);
     print(second_response);
     task.release(first);

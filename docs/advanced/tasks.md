@@ -1,15 +1,15 @@
 # 调度型 Task
 
-`toad_script_init()` 创建的普通上下文拥有一个单工作线程的协程执行器。
-`async` 函数、Promise、`task.spawn` 和定时器共享该执行器。各任务有独立的调用环境。
-等待时会释放上下文执行锁，恢复后再取得。宿主不需要提供事件循环。
+`toad_script_init()` 创建的普通上下文拥有一个按需懒启动的单线程轻量事件循环（FIFO 就绪队列 + $O(\log N)$ 最小堆定时器），**无原生有栈协程依赖（已移除 `coro_executor` / `minicoro`）**。
+`async` 函数、Promise、`task.spawn` 和定时器共享该事件循环。各任务以无栈状态机（协程帧）运行，拥有独立的调用环境。
+挂起 `await` 时直接返回事件循环并释放上下文执行锁，恢复后再取得。宿主不需要提供事件循环；纯同步脚本上下文完全不创建后台线程。
 隔离 Worker 的子上下文不启用这套调度器。
 
 ## async、await 和 Promise
 
 ```javascript
 async function read(n: number): Promise<number> {
-    task.yield();
+    await task.yield();
     return n;
 }
 let left = read(20);
@@ -89,10 +89,10 @@ let answer = pair[0] + pair[1];
 
 | API | 返回值 | 错误条件 |
 | --- | --- | --- |
-| `task.spawn(callback)` | 正整数 task ID | 回调无效、上下文正在关闭或容量耗尽 |
-| `task.yield()` | `0` | 只能在托管任务内调用 |
-| `task.sleep(delay_ms)` | `0` | 只能在 task 内调用；delay 必须是 `0..4294967294` 的整数 |
-| `task.join(task_id)` | 目标 task 的结果 | 只能在 task 内调用；不能 join 自身；目标失败时当前 task 也失败 |
+| `task.spawn(callback)` | 正整数 task ID | 回调无效、上下文正在关闭或容量耗尽；传入 `async () => { ... }` 或普通函数，无栈挂起必须显式 `await` |
+| `task.yield()` | `Promise<void>` (`AsyncHandle`) | 返回在下一轮事件循环完成的 Promise，须配合 `await` 使用；顶层、`async` 函数和 `task.spawn` 均可调用 |
+| `task.sleep(delay_ms)` | `Promise<void>` (`AsyncHandle`) | 返回在 `delay_ms`（`0..4294967294` 整数）后完成的 Promise，须配合 `await` 使用 |
+| `task.join(task_id)` | `Promise<any>` (`AsyncHandle`) | 返回等待目标 task 终态的 Promise，须配合 `await` 使用；不能 join 自身；目标失败或取消时 reject |
 | `task.status(task_id)` | 状态字符串 | ID 类型非法时终止当前执行；未知或已 release 的 ID 返回 `"invalid"` |
 | `task.result(task_id)` | 已完成 task 的结果 | 目标尚未完成、失败、取消或 ID 无效 |
 | `task.cancel(idOrHandle)` | 请求是否被接受 | 未知或已终止的任务返回 `false` |
@@ -116,9 +116,9 @@ var second = task.spawn(() => {
     return http.get("https://www.iana.org/", map { timeout: 5000, transport: "h2" });
 });
 
-var report = task.spawn(() => {
-    var first_response = task.join(first);
-    var second_response = task.join(second);
+var report = task.spawn(async () => {
+    var first_response = await task.join(first);
+    var second_response = await task.join(second);
     print(first_response);
     print(second_response);
     task.release(first);

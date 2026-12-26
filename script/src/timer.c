@@ -33,8 +33,7 @@ typedef struct ts_timer_job_s {
   int active;
   int in_flight;
   int cancelled;
-  int await_active;
-  coro_executor_await_t await;
+  ts_loop_deadline_t deadline;
   uint64_t interval;
   toad_value_t callback;
   char error[TS_TIMER_ERROR_SIZE];
@@ -124,206 +123,154 @@ static void inactive_locked(ts_timer_scheduler_t *s, tjob *j) {
   }
 }
 
-static int is_cancelled(tjob *j) {
-  int r;
-  sync_mutex_lock(&j->s->mutex);
-  r = j->cancelled;
-  sync_mutex_unlock(&j->s->mutex);
-  return r;
+static void finalize_timer(tjob *j, tstate state, const char *err) {
+  ts_timer_scheduler_t *s = j->s;
+  dropcb(j);
+  sync_mutex_lock(&s->mutex);
+  j->state = state;
+  if (err) cp(j->error, sizeof(j->error), err);
+  j->in_flight = 0;
+  inactive_locked(s, j);
+  sync_mutex_unlock(&s->mutex);
 }
 
-static int request_locked(tjob *j, coro_executor_await_t *wake_out, int *wake_flag) {
-  *wake_flag = 0;
-  if (!j || term(j->state) || j->cancelled) return SALTS_EALREADY;
-  j->cancelled = 1;
-  if (j->state != T_RESERVED) j->state = T_CANCELLING;
-  if (j->await_active) {
-    *wake_out = j->await;
-    *wake_flag = 1;
+static void timer_on_fire(void *arg) {
+  tjob *j = (tjob *)arg;
+  if (!j || !j->s) return;
+  ts_timer_scheduler_t *s = j->s;
+  toad_script_ctx_t *c = s->ctx;
+
+  sync_mutex_lock(&s->mutex);
+  if (j->cancelled || s->closing ||
+      atomic_load_explicit(&c->closing, memory_order_acquire)) {
+    sync_mutex_unlock(&s->mutex);
+    ts_env_lock(c);
+    finalize_timer(j, T_CANCELLED, "timer was cancelled");
+    ts_env_unlock(c);
+    return;
   }
-  return SALTS_OK;
+  j->state = T_RUNNING;
+  sync_mutex_unlock(&s->mutex);
+
+  ts_env_lock(c);
+  if (c->memory_exhausted) {
+    finalize_timer(j, T_FAILED, "memory policy: context is exhausted");
+    ts_env_unlock(c);
+    return;
+  }
+
+  int saved_aborted = c->env.aborted;
+  toad_flow_t saved_flow = c->env.flow;
+  toad_value_t saved_exception = c->env.error_value;
+  c->env.error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+  int saved_line = c->env.error_line, saved_column = c->env.error_column;
+  int last_line = c->env.last_line, last_column = c->env.last_column;
+  uint32_t saved_nodes = c->env.curr_nodes;
+  uint32_t saved_loops = c->env.curr_loop_iterations;
+  uint32_t saved_recursion = c->env.curr_recursion;
+  char saved_error[sizeof(c->env.error_msg)];
+  memcpy(saved_error, c->env.error_msg, sizeof(saved_error));
+
+  c->env.aborted = 0;
+  c->env.flow = toad_FLOW_NORMAL;
+  c->env.curr_nodes = 0;
+  c->env.curr_loop_iterations = 0;
+  c->env.curr_recursion = 0;
+  c->env.error_msg[0] = '\0';
+
+  toad_value_t r = toad_call_function_value(j->callback, 0, NULL, &c->env);
+  toad_value_destroy(&r);
+
+  int callback_failed = 0;
+  char err[TS_TIMER_ERROR_SIZE];
+  if (c->env.aborted || c->env.flow != toad_FLOW_NORMAL) {
+    callback_failed = 1;
+    cp(err, sizeof(err), c->env.error_msg[0] ? c->env.error_msg : "timer callback failed");
+  }
+
+  toad_value_destroy(&c->env.error_value);
+  c->env.error_value = saved_exception;
+  c->env.error_line = saved_line;
+  c->env.error_column = saved_column;
+  c->env.last_line = last_line;
+  c->env.last_column = last_column;
+  toad_env_sweep_closures(&c->env);
+
+  if (!callback_failed) {
+    size_t env_bytes = toad_context_retained_bytes(&c->env);
+    if (env_bytes == SIZE_MAX || env_bytes > c->memory_policy.max_context_bytes) {
+      c->memory_exhausted = 1;
+      callback_failed = 1;
+      cp(err, sizeof(err), "memory policy: context quota exceeded");
+    }
+  }
+
+  c->env.aborted = saved_aborted;
+  c->env.flow = saved_flow;
+  c->env.curr_nodes = saved_nodes;
+  c->env.curr_loop_iterations = saved_loops;
+  c->env.curr_recursion = saved_recursion;
+  memcpy(c->env.error_msg, saved_error, sizeof(saved_error));
+
+  if (callback_failed) {
+    finalize_timer(j, T_FAILED, err);
+    ts_env_unlock(c);
+    return;
+  }
+
+  if (j->kind == T_AFTER) {
+    finalize_timer(j, T_COMPLETED, NULL);
+    ts_env_unlock(c);
+    return;
+  }
+
+  /* T_EVERY: reschedule unless cancelled or closing. */
+  sync_mutex_lock(&s->mutex);
+  int stop = j->cancelled || s->closing ||
+             atomic_load_explicit(&c->closing, memory_order_acquire);
+  if (!stop) j->state = T_SCHEDULED;
+  uint64_t interval = j->interval ? j->interval : 1u;
+  sync_mutex_unlock(&s->mutex);
+
+  if (stop) {
+    finalize_timer(j, T_CANCELLED, "timer was cancelled");
+    ts_env_unlock(c);
+    return;
+  }
+
+  if (ts_event_loop_schedule_deadline(c->event_loop, &j->deadline, interval, timer_on_fire, j) !=
+      0) {
+    finalize_timer(j, T_CANCELLED, "timer was cancelled");
+  }
+  ts_env_unlock(c);
 }
 
 static int request_by_id(ts_timer_scheduler_t *s, int64_t id) {
-  coro_executor_await_t h = {0};
-  int wake = 0;
-  int rc;
   if (!s) return SALTS_EINVAL;
   sync_mutex_lock(&s->mutex);
   tjob *j = find_locked(s, id);
-  rc = j ? request_locked(j, &h, &wake) : SALTS_EALREADY;
-  sync_mutex_unlock(&s->mutex);
-  if (wake) (void)coro_executor_await_complete(s->ctx->executor, h, SALTS_ECANCELED);
-  return rc;
-}
-
-static int ts_timer_wait(tjob *j, uint32_t ms) {
-  coro_executor_await_t h = {0};
-  int status = 0;
-  int rc = coro_executor_await_begin(&h);
-  int stop;
-  if (rc) return rc;
-
-  sync_mutex_lock(&j->s->mutex);
-  j->await = h;
-  j->await_active = 1;
-  j->state = j->cancelled ? T_CANCELLING : T_SCHEDULED;
-  stop = j->cancelled;
-  sync_mutex_unlock(&j->s->mutex);
-
-  if (stop) (void)coro_executor_await_complete(j->s->ctx->executor, h, SALTS_ECANCELED);
-  rc = coro_executor_await_for(h, ms ? ms : 1, &status);
-
-  sync_mutex_lock(&j->s->mutex);
-  j->await_active = 0;
-  if (!term(j->state) && !j->cancelled) j->state = T_PENDING;
-  stop = j->cancelled;
-  sync_mutex_unlock(&j->s->mutex);
-
-  return rc ? rc : (stop || status == SALTS_ECANCELED ? SALTS_ECANCELED : SALTS_OK);
-}
-
-static void mark_terminal(tjob *j, tstate state, const char *err) {
-  sync_mutex_lock(&j->s->mutex);
-  j->await_active = 0;
-  j->state = state;
-  if (err) cp(j->error, sizeof(j->error), err);
-  sync_mutex_unlock(&j->s->mutex);
-}
-
-static void timer_run(coro_t *co, void *arg) {
-  tjob *j = (tjob *)arg;
-  toad_script_ctx_t *c;
-  (void)co;
-  if (!j || !j->s) return;
-  c = j->s->ctx;
-
-  for (;;) {
-    int saved_aborted;
-    toad_flow_t saved_flow;
-    uint32_t saved_nodes;
-    uint32_t saved_loops;
-    uint32_t saved_recursion;
-    char saved_error[sizeof(c->env.error_msg)];
-    toad_value_t r;
-    int callback_failed = 0;
-    char err[TS_TIMER_ERROR_SIZE];
-
-    if (is_cancelled(j) || j->s->closing ||
-        atomic_load_explicit(&c->closing, memory_order_acquire)) {
-      mark_terminal(j, T_CANCELLED, "timer was cancelled");
-      return;
-    }
-    if (ts_timer_wait(j, (uint32_t)j->interval) != SALTS_OK) {
-      mark_terminal(j, T_CANCELLED, "timer was cancelled");
-      return;
-    }
-
-    sync_mutex_lock(&j->s->mutex);
-    if (j->cancelled || j->s->closing ||
-        atomic_load_explicit(&c->closing, memory_order_acquire)) {
-      sync_mutex_unlock(&j->s->mutex);
-      mark_terminal(j, T_CANCELLED, "timer was cancelled");
-      return;
-    }
-    j->state = T_RUNNING;
-    sync_mutex_unlock(&j->s->mutex);
-
-    ts_env_lock(c);
-    if (c->memory_exhausted) {
-      ts_env_unlock(c);
-      mark_terminal(j, T_FAILED, "memory policy: context is exhausted");
-      return;
-    }
-
-    saved_aborted = c->env.aborted;
-    saved_flow = c->env.flow;
-    toad_value_t saved_exception = c->env.error_value;
-    c->env.error_value = (toad_value_t){.type = TOAD_VAL_NULL};
-    int saved_line = c->env.error_line, saved_column = c->env.error_column;
-    int last_line = c->env.last_line, last_column = c->env.last_column;
-    saved_nodes = c->env.curr_nodes;
-    saved_loops = c->env.curr_loop_iterations;
-    saved_recursion = c->env.curr_recursion;
-    memcpy(saved_error, c->env.error_msg, sizeof(saved_error));
-
-    c->env.aborted = 0;
-    c->env.flow = toad_FLOW_NORMAL;
-    c->env.curr_nodes = 0;
-    c->env.curr_loop_iterations = 0;
-    c->env.curr_recursion = 0;
-    c->env.error_msg[0] = '\0';
-
-    r = toad_call_function_value(j->callback, 0, NULL, &c->env);
-    toad_value_destroy(&r);
-
-    if (c->env.aborted || c->env.flow != toad_FLOW_NORMAL) {
-      callback_failed = 1;
-      cp(err, sizeof(err), c->env.error_msg[0] ? c->env.error_msg : "timer callback failed");
-    }
-
-    toad_value_destroy(&c->env.error_value);
-    c->env.error_value = saved_exception;
-    c->env.error_line = saved_line;
-    c->env.error_column = saved_column;
-    c->env.last_line = last_line;
-    c->env.last_column = last_column;
-    toad_env_sweep_closures(&c->env);
-
-    if (!callback_failed) {
-      size_t env_bytes = toad_context_retained_bytes(&c->env);
-      if (env_bytes == SIZE_MAX || env_bytes > c->memory_policy.max_context_bytes) {
-        c->memory_exhausted = 1;
-        callback_failed = 1;
-        cp(err, sizeof(err), "memory policy: context quota exceeded");
-      }
-    }
-
-    c->env.aborted = saved_aborted;
-    c->env.flow = saved_flow;
-    c->env.curr_nodes = saved_nodes;
-    c->env.curr_loop_iterations = saved_loops;
-    c->env.curr_recursion = saved_recursion;
-    memcpy(c->env.error_msg, saved_error, sizeof(saved_error));
-    ts_env_unlock(c);
-
-    if (callback_failed) {
-      mark_terminal(j, T_FAILED, err);
-      return;
-    }
-
-    if (j->kind == T_AFTER) {
-      mark_terminal(j, T_COMPLETED, NULL);
-      return;
-    }
+  if (!j || term(j->state) || j->cancelled) {
+    sync_mutex_unlock(&s->mutex);
+    return SALTS_EALREADY;
   }
-}
+  j->cancelled = 1;
+  if (j->state != T_RESERVED) j->state = T_CANCELLING;
+  sync_mutex_unlock(&s->mutex);
 
-static void timer_cancel(void *arg, int status) {
-  tjob *j = (tjob *)arg;
-  (void)status;
-  if (j) mark_terminal(j, T_CANCELLED, "timer was cancelled");
-}
-
-static void timer_finalize(void *arg) {
-  tjob *j = (tjob *)arg;
-  if (!j || !j->s) return;
-  dropcb(j);
-  sync_mutex_lock(&j->s->mutex);
-  j->in_flight = 0;
-  inactive_locked(j->s, j);
-  sync_mutex_unlock(&j->s->mutex);
+  if (ts_event_loop_cancel_deadline(s->ctx->event_loop, &j->deadline)) {
+    /* Removed before firing; caller holds env_mutex during script cancel(). */
+    finalize_timer(j, T_CANCELLED, "timer was cancelled");
+  }
+  return SALTS_OK;
 }
 
 static int start(toad_script_ctx_t *c, tkind kind, uint64_t interval, toad_value_t cb,
                  int64_t *out) {
   ts_timer_scheduler_t *s = c ? c->timer_scheduler : NULL;
   tjob *j = NULL;
-  coro_executor_task_t t;
-  int rc;
 
-  if (!s || !c->executor) {
-    failctx(c, TOAD_SCRIPT_ERROR_STATE, "timer: executor is unavailable");
+  if (!s || !c->event_loop) {
+    failctx(c, TOAD_SCRIPT_ERROR_STATE, "timer: event loop is unavailable");
     return -1;
   }
   if (cb.data.function.closure_env) {
@@ -352,6 +299,7 @@ static int start(toad_script_ctx_t *c, tkind kind, uint64_t interval, toad_value
 
   memset(j, 0, sizeof(*j));
   j->s = s;
+  ts_loop_deadline_init(&j->deadline);
   if (s->next_id == INT64_MAX) s->next_id = 0;
   j->id = ++s->next_id;
   if (j->id <= 0) j->id = s->next_id = 1;
@@ -366,20 +314,12 @@ static int start(toad_script_ctx_t *c, tkind kind, uint64_t interval, toad_value
   *out = j->id;
   sync_mutex_unlock(&s->mutex);
 
-  t = (coro_executor_task_t){timer_run, timer_cancel, timer_finalize, j};
-  rc = coro_executor_try_submit_to(c->executor, 0, &t);
-  if (rc == SALTS_OK) return 0;
+  uint64_t delay = interval ? interval : 1u;
+  if (ts_event_loop_schedule_deadline(c->event_loop, &j->deadline, delay, timer_on_fire, j) == 0)
+    return 0;
 
-  dropcb(j);
-  sync_mutex_lock(&s->mutex);
-  j->in_flight = 0;
-  inactive_locked(s, j);
-  j->state = T_FAILED;
-  cp(j->error, sizeof(j->error), "timer: executor rejected callback");
-  sync_mutex_unlock(&s->mutex);
-
-  failctx(c, rc == SALTS_ENOMEM ? TOAD_SCRIPT_ERROR_OOM : TOAD_SCRIPT_ERROR_STATE,
-          "timer: executor queue is full");
+  finalize_timer(j, T_FAILED, "timer: event loop rejected callback");
+  failctx(c, TOAD_SCRIPT_ERROR_STATE, "timer: event loop rejected callback");
   return -1;
 }
 
@@ -451,7 +391,10 @@ int ts_timer_scheduler_init(toad_script_ctx_t *c, size_t cap) {
   s->ctx = c;
   s->capacity = cap;
   sync_mutex_init(&s->mutex);
-  for (size_t i = 0; i < cap; ++i) s->jobs[i].s = s;
+  for (size_t i = 0; i < cap; ++i) {
+    s->jobs[i].s = s;
+    ts_loop_deadline_init(&s->jobs[i].deadline);
+  }
   c->timer_scheduler = s;
   return 0;
 }
@@ -463,12 +406,16 @@ void ts_timer_scheduler_shutdown(toad_script_ctx_t *c) {
   sync_mutex_lock(&s->mutex);
   s->closing = 1;
   for (size_t i = 0; i < s->capacity; ++i) {
-    coro_executor_await_t h = {0};
-    int wake = 0;
-    (void)request_locked(&s->jobs[i], &h, &wake);
-    if (wake) {
+    tjob *j = &s->jobs[i];
+    if (!term(j->state) && !j->cancelled) {
+      j->cancelled = 1;
+      if (j->state != T_RESERVED) j->state = T_CANCELLING;
       sync_mutex_unlock(&s->mutex);
-      (void)coro_executor_await_complete(c->executor, h, SALTS_ECANCELED);
+      if (ts_event_loop_cancel_deadline(c->event_loop, &j->deadline)) {
+        ts_env_lock(c);
+        finalize_timer(j, T_CANCELLED, "timer was cancelled");
+        ts_env_unlock(c);
+      }
       sync_mutex_lock(&s->mutex);
     }
   }
@@ -500,11 +447,13 @@ int toad_script_set_timer_capacity(toad_script_ctx_t *c, size_t cap) {
   size_t old_capacity;
 
   if (!c || !c->timer_scheduler || !cap || cap > TS_TIMER_MAX_CAPACITY) return -1;
-  if (ts_executor_ensure_capacity(c, cap) != 0) return -1;
   new_jobs = (tjob *)calloc(cap, sizeof(*new_jobs));
   if (!new_jobs) return -1;
   s = c->timer_scheduler;
-  for (size_t i = 0; i < cap; ++i) new_jobs[i].s = s;
+  for (size_t i = 0; i < cap; ++i) {
+    new_jobs[i].s = s;
+    ts_loop_deadline_init(&new_jobs[i].deadline);
+  }
 
   sync_mutex_lock(&s->mutex);
   if (s->closing || s->active_count != 0) {

@@ -537,11 +537,11 @@ suite("Script Worker pool") {
     ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
     check_not_null(ctx);
     check_equal(toad_script_run(ctx,
-        "task_id = task.spawn(() => {"
+        "task_id = task.spawn(async () => {"
         "  h = worker.spawn(x => x * 2, [21]);"
-        "  task.yield();"
+        "  await task.yield();"
         "  result = await h;"
-        "  task.yield();"
+        "  await task.yield();"
         "  return result;"
         "});"), 0);
     for (int i = 0; i < 500 && toad_script_task_active_count(ctx); ++i) sleep_ms(2);
@@ -571,7 +571,7 @@ suite("Script Worker pool") {
     check_not_null(ctx);
     check_equal(toad_script_run(ctx,
         "h = worker.spawn(x => x * 2, [21]);"
-        "waiter = task.spawn(() => { return await h; });"), 0);
+        "waiter = task.spawn(async () => { return await h; });"), 0);
     check_equal(toad_script_result_create(ctx, &host_result), TOAD_SCRIPT_STATUS_OK);
     toad_script_free(ctx);
     ctx = NULL;
@@ -816,7 +816,7 @@ suite("Script Worker pool") {
     ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
     check_not_null(ctx);
     check_equal(toad_script_run(ctx,
-        "task_id = task.spawn(() => {"
+        "task_id = task.spawn(async () => {"
         "  h = worker.map([1,2,3,4,5,6], x => x+1, {chunk_size: 1});"
         "  values = await h;"
         "  return values[0]*100 + values[5];"

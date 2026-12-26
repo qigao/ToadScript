@@ -95,40 +95,6 @@ void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth) {
   ctx->env_lock_depth = saved_depth;
 }
 
-int ts_executor_ensure_capacity(toad_script_ctx_t *ctx, size_t required_capacity) {
-  size_t queue_cap = 256u;
-  coro_executor_config_t executor_config = CORO_EXECUTOR_CONFIG_DEFAULT;
-  coro_executor_t *replacement;
-  coro_executor_t *previous;
-
-  if (!ctx || !ctx->executor) return -1;
-  if (required_capacity <= ctx->executor_queue_capacity) return 0;
-  if (atomic_load_explicit(&ctx->closing, memory_order_acquire) ||
-      coro_executor_current() == ctx->executor ||
-      toad_script_task_active_count(ctx) != 0 ||
-      toad_script_timer_active_count(ctx) != 0)
-    return -1;
-
-  while (queue_cap < required_capacity) {
-    if (queue_cap > SIZE_MAX / 2u) return -1;
-    queue_cap *= 2u;
-  }
-
-  executor_config.worker_count = 1;
-  executor_config.queue_capacity_per_worker = queue_cap;
-  executor_config.coroutine_pool.max_capacity = queue_cap > 1024u ? 1024u : queue_cap;
-  replacement = coro_executor_create(&executor_config);
-  if (!replacement) return -1;
-
-  previous = ctx->executor;
-  ctx->executor = replacement;
-  ctx->executor_queue_capacity = queue_cap;
-  (void)coro_executor_shutdown(previous);
-  (void)coro_executor_wait(previous);
-  (void)coro_executor_destroy(previous);
-  return 0;
-}
-
 const char *toad_script_version(void) { return TOAD_SCRIPT_VERSION_STRING; }
 
 static int ts_copy_path(char *dst, size_t dst_size, const char *src) {
@@ -191,9 +157,9 @@ static void ts_context_destroy_final(toad_script_ctx_t *ctx) {
   ts_task_scheduler_destroy(ctx);
   ts_timer_scheduler_destroy(ctx);
   ts_worker_pool_destroy(ctx->worker_pool);
-  if (ctx->executor) {
-    (void)coro_executor_destroy(ctx->executor);
-    ctx->executor = NULL;
+  if (ctx->event_loop) {
+    ts_event_loop_destroy(ctx->event_loop);
+    ctx->event_loop = NULL;
   }
 
   ts_ast_programs_destroy(ctx);
@@ -241,9 +207,8 @@ void ts_context_release(toad_script_ctx_t *ctx) {
 
 void toad_script_free(toad_script_ctx_t *ctx) {
   if (!ctx) return;
-  /* Guard against self-deadlock if called from an executor callback on the
-   * context's own shard. */
-  if (ctx->executor && coro_executor_current() == ctx->executor) {
+  /* Guard against self-deadlock if called from an event-loop callback. */
+  if (ctx->event_loop && ts_event_loop_is_current(ctx->event_loop)) {
     set_error(ctx, TOAD_SCRIPT_ERROR_STATE,
               "toad_script_free cannot be called from an executor callback");
     return;
@@ -251,14 +216,11 @@ void toad_script_free(toad_script_ctx_t *ctx) {
   if (atomic_exchange_explicit(&ctx->closing, 1, memory_order_acq_rel)) return;
   ts_timer_scheduler_shutdown(ctx);
   ts_task_scheduler_shutdown(ctx);
-  if (ctx->executor) {
+  if (ctx->event_loop) {
     ts_env_lock(ctx);
     ts_worker_pool_shutdown(ctx->worker_pool);
     ts_env_unlock(ctx);
-  }
-  if (ctx->executor) {
-    (void)coro_executor_shutdown(ctx->executor);
-    (void)coro_executor_wait(ctx->executor);
+    ts_event_loop_shutdown_and_join(ctx->event_loop);
   }
   /* Task waiters have detached. Join Worker threads before releasing the
    * context, even when a Host module or result still retains it. */
@@ -1186,13 +1148,8 @@ static toad_script_ctx_t *ts_script_init_context(
   mem_init(&ctx->scratch_arena, 4096);
 
   if (enable_scheduler) {
-    coro_executor_config_t executor_config = CORO_EXECUTOR_CONFIG_DEFAULT;
-    executor_config.worker_count = 1;
-    executor_config.queue_capacity_per_worker = 256;
-    executor_config.coroutine_pool.max_capacity = 128;
-    ctx->executor = coro_executor_create(&executor_config);
-    ctx->executor_queue_capacity = executor_config.queue_capacity_per_worker;
-    if (!ctx->executor ||
+    ctx->event_loop = ts_event_loop_create(ctx);
+    if (!ctx->event_loop ||
         ts_timer_scheduler_init(ctx, TS_TIMER_DEFAULT_CAPACITY) != 0 ||
         ts_task_scheduler_init(ctx, TS_TASK_DEFAULT_CAPACITY) != 0) {
       toad_script_free(ctx);

@@ -9,7 +9,7 @@
 #include <toad/module.h>
 #include <toad/plugin_loader.h>
 #include "memory/buffer.h"
-#include "coro/coro_executor.h"
+#include "event_loop.h"
 #include "threads/threads.h"
 #include <toad/script.h>
 #include <cstl.h>
@@ -109,9 +109,8 @@ struct toad_script_ctx_s {
   size_t peak_context_bytes;
   int memory_exhausted;
 
-  /* The context owns one serialized Executor shard for all script callbacks. */
-  coro_executor_t *executor;
-  size_t executor_queue_capacity;
+  /* The context owns one lazy-started single-threaded event loop for async tasks & timers. */
+  ts_event_loop_t *event_loop;
   sync_mutex_t env_mutex;
   int env_mutex_initialized;
   _Atomic(const void *) env_lock_owner;
@@ -193,7 +192,6 @@ void ts_env_unlock(toad_script_ctx_t *ctx);
 size_t ts_env_suspend_unlock(toad_script_ctx_t *ctx);
 size_t ts_env_suspend_unlock_no_flush(toad_script_ctx_t *ctx);
 void ts_env_resume_lock(toad_script_ctx_t *ctx, size_t saved_depth);
-int ts_executor_ensure_capacity(toad_script_ctx_t *ctx, size_t required_capacity);
 
 /* Returns the caller environment owned by the currently running managed task,
  * or the root environment when execution is not inside one. */

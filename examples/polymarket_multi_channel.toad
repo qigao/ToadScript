@@ -22,10 +22,10 @@ var sports_task = task.spawn(() => {
     return command.execute();
 });
 
-var report_task = task.spawn(() => {
+var report_task = task.spawn(async () => {
     try {
-        var market = task.join(market_task);
-        var sports = task.join(sports_task);
+        var market = await task.join(market_task);
+        var sports = await task.join(sports_task);
         print("processed market events=" + market.events
               + " bytes=" + market.bytes
               + " payload=" + market.payload_type);

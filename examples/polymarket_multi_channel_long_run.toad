@@ -34,27 +34,27 @@ function long_run_options() {
     };
 }
 
-var market_task = task.spawn(() => {
+var market_task = task.spawn(async () => {
     var metrics = MetricsObserver();
     var bus = EventBus();
     bus.attach(SamplingPreviewObserver(10, 160));
     bus.attach(metrics);
     var command = MarketSubscriptionCommand(market_subscription, bus, metrics);
-    return command.execute_until(long_run_options());
+    return await command.execute_until(long_run_options());
 });
-var sports_task = task.spawn(() => {
+var sports_task = task.spawn(async () => {
     var metrics = MetricsObserver();
     var bus = EventBus();
     bus.attach(SamplingPreviewObserver(10, 160));
     bus.attach(metrics);
     var command = SportsSubscriptionCommand(bus, metrics);
-    return command.execute_until(long_run_options());
+    return await command.execute_until(long_run_options());
 });
 
-var report_task = task.spawn(() => {
+var report_task = task.spawn(async () => {
     try {
-        var market = task.join(market_task);
-        var sports = task.join(sports_task);
+        var market = await task.join(market_task);
+        var sports = await task.join(sports_task);
         print("long-run market events=" + market.events
               + " data=" + market.data_events
               + " bytes=" + market.bytes

@@ -22,6 +22,7 @@ typedef struct {
     int is_async;
     uint8_t is_async_fn;
     uint8_t stackless_await;
+    uint8_t awaiting_resume;
     const toad_type_t *contract; /* Bound in the suspended frame. */
     mem_buffer_t *syntax_storage; /* Retained AST buffer for standalone async coroutines. */
     size_t count;
@@ -1521,8 +1522,10 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
     const toad_type_t *contract = (!state->is_async_fn && annotation) ? annotation->children : NULL;
     const toad_type_t *returned = state->is_async_fn ? annotation : (contract ? contract->next : NULL);
     toad_value_t sent = empty;
-    if (!state->is_async_fn && g->state == TOAD_CORO_SUSPENDED && action == TOAD_GEN_NEXT &&
-        returned && returned->next && input.type != TOAD_VAL_NULL) {
+    int was_awaiting = state->awaiting_resume;
+    state->awaiting_resume = 0;
+    if (!state->is_async_fn && !was_awaiting && g->state == TOAD_CORO_SUSPENDED &&
+        action == TOAD_GEN_NEXT && returned && returned->next && input.type != TOAD_VAL_NULL) {
         const toad_type_t *type = returned->next;
         if (!toad_check_value(type, input, caller, g->body, "Generator input")) return -1;
         if (input.type == TOAD_VAL_VECTOR || input.type == TOAD_VAL_LIST ||
@@ -1549,8 +1552,10 @@ static int generator_step(toad_coroutine_t *g, toad_generator_action_t action,
     toad_env_t *env = suspended ? top(g)->active : g->env;
     caller->curr_loop_iterations = env->curr_loop_iterations;
     caller->curr_nodes = env->curr_nodes;
-    if (suspended) g->state = TOAD_CORO_SUSPENDED;
-    else {
+    if (suspended) {
+        g->state = TOAD_CORO_SUSPENDED;
+        state->awaiting_resume = (suspended == TOAD_STEP_AWAITING) ? 1u : 0u;
+    } else {
         toad_value_t result = env->flow == toad_FLOW_RETURN
                                   ? env->return_value
                                   : (state->is_async_fn ? toad_val_num(0.0) : empty);
@@ -1602,6 +1607,14 @@ toad_value_t toad_async_coro_create(toad_value_t fn, toad_env_t *caller_env) {
         (fn.flags & TOAD_FUNC_FLAG_PROMISE_SETTLER) || toad_func_arg_count(fn) != 0)
         return empty;
     toad_node_t *body = fn.data.function.body;
+    if (toad_async_wrapper(body)) {
+        const toad_node_t *call = body->data.block.statements[0]->data.flow.value;
+        if (call->data.function.arg_count == 1 && call->data.function.args[0] &&
+            call->data.function.args[0]->type == TOAD_NODE_FUNCTION_EXPRESSION &&
+            call->data.function.args[0]->data.func_def.body) {
+            body = call->data.function.args[0]->data.func_def.body;
+        }
+    }
     toad_env_t *definition = fn.data.function.closure_env ? fn.data.function.closure_env : caller_env;
     toad_env_t *frame = malloc(sizeof(*frame));
     if (!frame) return throw_error(caller_env, body, "Cannot allocate async coroutine frame");
