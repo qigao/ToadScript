@@ -16,6 +16,31 @@
     `GETUPVAL`/`SETUPVAL`/`CALL_FREE` 闭包上值读写与变量闭包调用（`closure_pool` 懒堆分配避免栈帧
     `_chkstk` 开销）；编译 OOP `get`/`set` 属性访问器与 `++`/`--`（新增 `VM_PRIM_VOID`）；调用点单态化
     标量泛型函数与方法（`is_generic`、`vm_bind_resolved_contracts`）。
+  - **Micro-VM 分派融合与代码生成优化（零 ABI 变更）**：
+    - `engine/src/vm/{vm_internal.h, vm_compile.c, vm_exec.c}`：新增 7 条融合指令
+      `JGE_K`/`JGT_K`/`JLE_K`/`JLT_K`（常量右操作数比较并跳转）、`MODK_JNZ`/`MODK_JZ`
+      （`(x % K) == 0 / != 0` 融合，保留 `%` 节点为除零报错位置）与 `LOOP_JMP`（对 `while`
+      及一般 `for` 循环做循环倒置，消除每轮无条件 `JMP`）；`DIV`/`DIVK`/`MOD`/`MODK` 新增
+      2 的幂位运算/精确 IEEE-754 倒数 `(1023 - sh) << 52` 与 32 位无符号快路径（`INT64_MIN`
+      经无符号取负避免 UB）。
+    - `engine/src/internal.h` + `engine/src/class.c`：移除未使用的 `toad_vm_field_binding_t::declared_type`，
+      将字段绑定表步长由 40B 压至 32B（2 的幂）。
+    - `engine/src/vm/vm_exec.c` 汇编级调优与踩坑记录：
+      1. Windows x64 ABI 下 16B `toad_reg_t` 值返回/值传参会触发栈槽中转与 store-to-load forwarding
+         停顿（`vm_fast_i64_div` 改为 `void` 输出指针后恢复 ~320 us；`vm_reg_truthy`/`vm_reg_to_double`/
+         `vm_reg_*`/`vm_write_scalar_value` 改为 `const toad_reg_t *`、`GETFIELD_IC`/`GETUPVAL` 改用
+         `vm_reg_from_value_ptr` 消除 48B `toad_value_t` 拷贝）；
+      2. 向 `VM_NOINLINE` 慢路径直接传 `&loops_rem`/`&nodes_rem` 会迫使 LLVM 将预算计数器溢出到栈，
+         改在 `VM_UNLIKELY` 块内使用局部临时变量回写；
+      3. 缩小热路径 handler 后，LLVM `BranchFolding` 会把 62/98 个 computed-goto `VM_NEXT()` 尾部合并为
+         共享间接跳转，导致 BTB 预测失效；在 `VM_NEXT()` 加入零字节 `__asm__ volatile("" : "+r"(vm_tgt_) : "i"(__LINE__))`
+         后恢复 158 个独立间接跳转，`Loop Binding Pair (10k)` 由 `201.8 -> 104.7 us`、`OOP Direct Field R/W (10k)`
+         由 `259.6 -> 130.5 us`（**1.99×**）、`Typed Array Callbacks (1k)` `43.1 -> 31.1 us`（**1.39×**）、
+         `Closure Updates (1k)` `36.0 -> 26.8 us`（**1.34×**）、`Declared Host Vector (1k)` `43.5 -> 32.4 us`（**1.34×**）、
+         `Break/Continue (100k)` `681.5 -> 507.8 us`（**1.34×**）、`OOP Method Field R/W (10k)` `340.1 -> 256.7 us`（**1.32×**）、
+         `OOP Method Calls (10k)` `255.1 -> 209.2 us`（**1.22×**）。
+    - `engine/test/test_engine.c`：新增 `matches interpreter for VM fast div/mod and fused constant-compare branches`
+      回归，比对 VM 开关一致性并验证 `MODK_JNZ` 模零 fail-fast。
   - 踩坑记录：
     - `body->data.block.is_readonly_body` 为只读纯函数标记（非禁止编译），`bind_receiver` 对所有普通
       `function` 均为 1，均不得误拦截；

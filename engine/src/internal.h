@@ -133,9 +133,9 @@ typedef struct {
     toad_value_t *slot_val;
     uint64_t *entry_rev;
     bool *cmeta_bool_slot;
-    const char *declared_type;
     uint8_t is_cmeta_bool;
     uint8_t prim;
+    uint8_t pad[6];
 } toad_vm_field_binding_t;
 
 int toad_instance_bind_vm_scalar_field(toad_instance_t *instance, const char *name,

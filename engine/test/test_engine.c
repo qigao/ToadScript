@@ -3340,5 +3340,53 @@ suite("toad_grammar") {
             toad_free(root);
             toad_env_free(&env);
         }
+
+        it("matches interpreter for VM fast div/mod and fused constant-compare branches") {
+            const char *src =
+                "let sum = 0;\n"
+                "let i = -20;\n"
+                "while (i < 30) {\n"
+                "  i += 1;\n"
+                "  if (i % 4 == 0) { sum += i / 4; continue; }\n"
+                "  if (i % 3 != 0) { sum += (i * 2 + 1) / 4; }\n"
+                "  if (i > 25) { break; }\n"
+                "  if (i >= 10) { sum += i % 10; }\n"
+                "  if (i <= -10) { sum -= (-i) % 4; }\n"
+                "}\n"
+                "sum;\n";
+            double ref = 0.0, vm_res = 0.0;
+            for (int mode = 0; mode < 2; ++mode) {
+                toad_vm_set_enabled(mode);
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                toad_node_t *root = toad_parse(src, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_value_t r = toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_NORMAL);
+                double val = r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number;
+                if (mode == 0) ref = val; else vm_res = val;
+                toad_free(root);
+                toad_env_free(&env);
+            }
+            toad_vm_set_enabled(1);
+            check_true(fabs(vm_res - ref) < 1e-9);
+
+            /* Modulo by zero in fused MODK_JNZ must still fail fast */
+            {
+                toad_env_t env;
+                toad_env_init(&env);
+                char err[256] = {0};
+                const char *bad = "let s = 0; for (let i = 1; i < 3; i++) { if (i % 0 == 0) s += 1; } s;";
+                toad_node_t *root = toad_parse(bad, 0);
+                check_not_null(root);
+                check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+                toad_eval(root, &env);
+                check_equal(env.flow, toad_FLOW_THROW);
+                toad_free(root);
+                toad_env_free(&env);
+            }
+        }
     }
 }

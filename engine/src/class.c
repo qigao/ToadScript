@@ -3209,7 +3209,6 @@ int toad_instance_bind_vm_scalar_field(
     out->slot_val = &instance->field_slots[index];
     out->entry_rev = rev_ptr;
     out->cmeta_bool_slot = instance->cmeta_bool_slots ? &instance->cmeta_bool_slots[index] : NULL;
-    out->declared_type = declared_type;
     out->is_cmeta_bool = (uint8_t)(declared_type &&
                                    (!strcmp(declared_type, "bool") || !strcmp(declared_type, "boolean")));
     out->prim = prim;

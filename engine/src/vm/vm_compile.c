@@ -1196,6 +1196,23 @@ static int vm_compile_branch_if_false(vm_compiler_t *c, const toad_node_t *cond,
             vm_node_scalar_const(rhs, &rk) &&
             ((rk.tag == TOAD_REG_INT && rk.u.i == 0) ||
              (rk.tag == TOAD_REG_NUM && rk.u.n == 0.0))) {
+            /* Fused (x % K) == 0 / (x % K) != 0 */
+            toad_reg_t mk;
+            if (lhs->type == TOAD_NODE_BINARY_OP && lhs->data.binary.left &&
+                lhs->data.binary.op == toad_TOKEN_MOD &&
+                vm_node_scalar_const(lhs->data.binary.right, &mk)) {
+                int kidx = vm_add_const(c, mk);
+                if (kidx >= 0 && kidx <= 255) {
+                    uint8_t saved_top = c->reg_top;
+                    int ltmp = 0;
+                    uint8_t lreg = vm_compile_operand(c, lhs->data.binary.left, &ltmp);
+                    uint8_t jop = (op == toad_TOKEN_EQ) ? VM_OP_MODK_JNZ : VM_OP_MODK_JZ;
+                    int jpc = vm_emit(c, VM_INS_ABC(jop, lreg, (uint8_t)kidx, 0), lhs);
+                    c->reg_top = saved_top;
+                    *is_short8 = 1;
+                    return jpc;
+                }
+            }
             uint8_t saved_top = c->reg_top;
             int ltmp = 0;
             uint8_t lreg = vm_compile_operand(c, lhs, &ltmp);
@@ -1204,6 +1221,26 @@ static int vm_compile_branch_if_false(vm_compiler_t *c, const toad_node_t *cond,
             int jpc = vm_emit(c, VM_INS_ASBX(jop, lreg, 0), NULL);
             c->reg_top = saved_top;
             return jpc;
+        }
+
+        /* Constant-RHS relational compare-and-jump: x < K, x <= K, x > K, x >= K */
+        if ((op == toad_TOKEN_LT || op == toad_TOKEN_LE ||
+             op == toad_TOKEN_GT || op == toad_TOKEN_GE) &&
+            vm_node_scalar_const(rhs, &rk)) {
+            int kidx = vm_add_const(c, rk);
+            if (kidx >= 0 && kidx <= 255) {
+                uint8_t saved_top = c->reg_top;
+                int ltmp = 0;
+                uint8_t lreg = vm_compile_operand(c, lhs, &ltmp);
+                uint8_t jop = VM_OP_JGE_K;
+                if (op == toad_TOKEN_LE) jop = VM_OP_JGT_K;
+                else if (op == toad_TOKEN_GT) jop = VM_OP_JLE_K;
+                else if (op == toad_TOKEN_GE) jop = VM_OP_JLT_K;
+                int jpc = vm_emit(c, VM_INS_ABC(jop, lreg, (uint8_t)kidx, 0), NULL);
+                c->reg_top = saved_top;
+                *is_short8 = 1;
+                return jpc;
+            }
         }
 
         if (op == toad_TOKEN_LT || op == toad_TOKEN_LE ||
@@ -1482,18 +1519,24 @@ static void vm_compile_for(vm_compiler_t *c, const toad_node_t *node,
     /* General for loop */
     if (init) vm_compile_stmt(c, init, 0, 0);
 
+    uint32_t tick_nodes = vm_count_ast_nodes(node->data.for_loop.condition) +
+                          vm_count_ast_nodes(node->data.for_loop.post) +
+                          vm_count_ast_nodes(node->data.for_loop.body);
+    if (tick_nodes == 0) tick_nodes = 1;
+    if (tick_nodes > UINT16_MAX) tick_nodes = UINT16_MAX;
+
+    int invert = (tick_nodes <= 255u) &&
+                 (!node->data.for_loop.condition ||
+                  vm_count_ast_nodes(node->data.for_loop.condition) <= 8u);
+
     int cond_pc = (int)c->code_count;
     int exit_patch = -1;
     int exit_short8 = 0;
     if (node->data.for_loop.condition)
         exit_patch = vm_compile_branch_if_false(c, node->data.for_loop.condition, &exit_short8);
 
-    uint32_t tick_nodes = vm_count_ast_nodes(node->data.for_loop.condition) +
-                          vm_count_ast_nodes(node->data.for_loop.post) +
-                          vm_count_ast_nodes(node->data.for_loop.body);
-    if (tick_nodes == 0) tick_nodes = 1;
-    if (tick_nodes > UINT16_MAX) tick_nodes = UINT16_MAX;
     vm_emit(c, VM_INS_ABX(VM_OP_LOOP_TICK, 0, (uint16_t)tick_nodes), node);
+    int body_pc = (int)c->code_count;
 
     vm_loop_ctx_t *lctx = &c->loops[c->loop_depth++];
     lctx->break_count = 0;
@@ -1509,11 +1552,21 @@ static void vm_compile_for(vm_compiler_t *c, const toad_node_t *node,
     if (node->data.for_loop.post)
         vm_compile_stmt(c, node->data.for_loop.post, 0, 0);
 
-    int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_JMP, 0, 0), NULL);
-    vm_patch_sbx(c, back_pc, cond_pc);
+    int exit_patch2 = -1;
+    int exit_short8_2 = 0;
+    if (invert) {
+        if (node->data.for_loop.condition)
+            exit_patch2 = vm_compile_branch_if_false(c, node->data.for_loop.condition, &exit_short8_2);
+        int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_LOOP_JMP, (uint8_t)tick_nodes, 0), node);
+        vm_patch_sbx(c, back_pc, body_pc);
+    } else {
+        int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_JMP, 0, 0), NULL);
+        vm_patch_sbx(c, back_pc, cond_pc);
+    }
 
     int exit_pc = (int)c->code_count;
     if (exit_patch >= 0) vm_patch_branch(c, exit_patch, exit_short8, exit_pc);
+    if (exit_patch2 >= 0) vm_patch_branch(c, exit_patch2, exit_short8_2, exit_pc);
     for (int i = 0; i < lctx->break_count; ++i)
         vm_patch_sbx(c, lctx->break_patches[i], exit_pc);
 
@@ -1531,28 +1584,45 @@ static void vm_compile_while(vm_compiler_t *c, const toad_node_t *node,
     if (want_val)
         vm_emit_load_const(c, dst, vm_reg_num(0.0));
 
-    int cond_pc = (int)c->code_count;
-    int exit_short8 = 0;
-    int exit_patch = vm_compile_branch_if_false(c, node->data.while_loop.condition, &exit_short8);
-
     uint32_t tick_nodes = vm_count_ast_nodes(node->data.while_loop.condition) +
                           vm_count_ast_nodes(node->data.while_loop.body);
     if (tick_nodes == 0) tick_nodes = 1;
     if (tick_nodes > UINT16_MAX) tick_nodes = UINT16_MAX;
+
+    int invert = (tick_nodes <= 255u) &&
+                 vm_count_ast_nodes(node->data.while_loop.condition) <= 8u;
+
+    int cond_pc = (int)c->code_count;
+    int exit_short8 = 0;
+    int exit_patch = vm_compile_branch_if_false(c, node->data.while_loop.condition, &exit_short8);
+
     vm_emit(c, VM_INS_ABX(VM_OP_LOOP_TICK, 0, (uint16_t)tick_nodes), node);
+    int body_pc = (int)c->code_count;
 
     vm_loop_ctx_t *lctx = &c->loops[c->loop_depth++];
     lctx->break_count = 0;
     lctx->continue_count = 0;
-    lctx->continue_target = cond_pc;
+    lctx->continue_target = invert ? -1 : cond_pc;
 
     vm_compile_stmt(c, node->data.while_loop.body, want_val, dst);
 
-    int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_JMP, 0, 0), NULL);
-    vm_patch_sbx(c, back_pc, cond_pc);
+    int exit_patch2 = -1;
+    int exit_short8_2 = 0;
+    if (invert) {
+        int tail_cond_pc = (int)c->code_count;
+        for (int i = 0; i < lctx->continue_count; ++i)
+            vm_patch_sbx(c, lctx->continue_patches[i], tail_cond_pc);
+        exit_patch2 = vm_compile_branch_if_false(c, node->data.while_loop.condition, &exit_short8_2);
+        int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_LOOP_JMP, (uint8_t)tick_nodes, 0), node);
+        vm_patch_sbx(c, back_pc, body_pc);
+    } else {
+        int back_pc = vm_emit(c, VM_INS_ASBX(VM_OP_JMP, 0, 0), NULL);
+        vm_patch_sbx(c, back_pc, cond_pc);
+    }
 
     int exit_pc = (int)c->code_count;
     vm_patch_branch(c, exit_patch, exit_short8, exit_pc);
+    if (exit_patch2 >= 0) vm_patch_branch(c, exit_patch2, exit_short8_2, exit_pc);
     for (int i = 0; i < lctx->break_count; ++i)
         vm_patch_sbx(c, lctx->break_patches[i], exit_pc);
 

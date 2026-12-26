@@ -134,11 +134,18 @@ typedef enum {
     VM_OP_JGT_S,         /* A, B, s8(C) : if (!(R[A] <= R[B])) pc += s8(C) */
     VM_OP_JNE_S,         /* A, B, s8(C) : if (!(R[A] == R[B])) pc += s8(C) */
     VM_OP_JEQ_S,         /* A, B, s8(C) : if (R[A] == R[B]) pc += s8(C) */
+    VM_OP_JGE_K,         /* A, B, s8(C) : if (!(R[A] < K[B])) pc += s8(C) */
+    VM_OP_JGT_K,         /* A, B, s8(C) : if (!(R[A] <= K[B])) pc += s8(C) */
+    VM_OP_JLE_K,         /* A, B, s8(C) : if (!(R[A] > K[B])) pc += s8(C) */
+    VM_OP_JLT_K,         /* A, B, s8(C) : if (!(R[A] >= K[B])) pc += s8(C) */
+    VM_OP_MODK_JNZ,      /* A, B, s8(C) : if ((R[A] % K[B]) != 0) pc += s8(C) */
+    VM_OP_MODK_JZ,       /* A, B, s8(C) : if ((R[A] % K[B]) == 0) pc += s8(C) */
     VM_OP_JNZ_S,         /* A, sBx    : if (!(R[A] == 0)) pc += sBx */
     VM_OP_JZ_S,          /* A, sBx    : if (R[A] == 0) pc += sBx */
 
     /* Loop budget & Lua-style super-loop */
     VM_OP_LOOP_TICK,     /* A=0, Bx=nodes : check loop limit + node cost */
+    VM_OP_LOOP_JMP,      /* A=nodes(u8), sBx=back_off : tick + unconditional jump */
     VM_OP_FORPREP_I,     /* A=meta, sBx=exit_off : init check + first tick */
     VM_OP_FORLOOP_I,     /* A=meta, sBx=back_off : step + bound + tick + jump */
 
@@ -319,14 +326,18 @@ static inline toad_value_t vm_reg_to_value(toad_reg_t r) {
     }
 }
 
-static inline int vm_reg_from_value(toad_value_t v, toad_reg_t *out) {
-    switch (v.type) {
-        case TOAD_VAL_INTEGER: *out = vm_reg_int(v.data.integer); return 1;
-        case TOAD_VAL_NUMBER:  *out = vm_reg_num(v.data.number);  return 1;
-        case TOAD_VAL_BOOL:    *out = vm_reg_bool(v.data.boolean); return 1;
-        case TOAD_VAL_NULL:    *out = vm_reg_null(); return 1;
+static inline int vm_reg_from_value_ptr(const toad_value_t *v, toad_reg_t *out) {
+    switch (v->type) {
+        case TOAD_VAL_INTEGER: out->tag = TOAD_REG_INT;  out->u.i = v->data.integer; return 1;
+        case TOAD_VAL_NUMBER:  out->tag = TOAD_REG_NUM;  out->u.n = v->data.number;  return 1;
+        case TOAD_VAL_BOOL:    out->tag = TOAD_REG_BOOL; out->u.b = v->data.boolean != 0; return 1;
+        case TOAD_VAL_NULL:    out->tag = TOAD_REG_NULL; out->u.i = 0; return 1;
         default: return 0;
     }
+}
+
+static inline int vm_reg_from_value(toad_value_t v, toad_reg_t *out) {
+    return vm_reg_from_value_ptr(&v, out);
 }
 
 static inline int vm_classify_prim_contract(const toad_type_t *contract, uint8_t *out_prim) {
@@ -351,15 +362,19 @@ static inline int vm_classify_prim_contract(const toad_type_t *contract, uint8_t
     return 0;
 }
 
-static inline int vm_reg_matches_prim(uint8_t prim, toad_reg_t r) {
+static inline int vm_reg_tag_matches_prim(uint8_t prim, uint8_t tag) {
     switch (prim) {
         case VM_PRIM_ANY:    return 1;
-        case VM_PRIM_NUMBER: return r.tag == TOAD_REG_INT || r.tag == TOAD_REG_NUM;
-        case VM_PRIM_INT:    return r.tag == TOAD_REG_INT;
-        case VM_PRIM_FLOAT:  return r.tag == TOAD_REG_NUM;
-        case VM_PRIM_BOOL:   return r.tag == TOAD_REG_BOOL;
+        case VM_PRIM_NUMBER: return tag == TOAD_REG_INT || tag == TOAD_REG_NUM;
+        case VM_PRIM_INT:    return tag == TOAD_REG_INT;
+        case VM_PRIM_FLOAT:  return tag == TOAD_REG_NUM;
+        case VM_PRIM_BOOL:   return tag == TOAD_REG_BOOL;
         default:             return 0;
     }
+}
+
+static inline int vm_reg_matches_prim(uint8_t prim, toad_reg_t r) {
+    return vm_reg_tag_matches_prim(prim, r.tag);
 }
 
 enum {

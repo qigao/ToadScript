@@ -17,12 +17,90 @@
 #if defined(__GNUC__) || defined(__clang__)
 #define VM_LIKELY(x)   __builtin_expect(!!(x), 1)
 #define VM_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define VM_NOINLINE    __attribute__((noinline))
+#define VM_INLINE      static inline __attribute__((always_inline))
 #define VM_USE_COMPUTED_GOTO 1
 #else
 #define VM_LIKELY(x)   (x)
 #define VM_UNLIKELY(x) (x)
+#if defined(_MSC_VER)
+#define VM_NOINLINE    __declspec(noinline)
+#define VM_INLINE      static __forceinline
+#include <intrin.h>
+#else
+#define VM_NOINLINE
+#define VM_INLINE      static inline
+#endif
 #define VM_USE_COMPUTED_GOTO 0
 #endif
+
+static inline unsigned vm_ctz64(uint64_t x) {
+#if defined(__GNUC__) || defined(__clang__)
+    return (unsigned)__builtin_ctzll(x);
+#elif defined(_MSC_VER) && defined(_M_X64)
+    unsigned long idx = 0;
+    _BitScanForward64(&idx, x);
+    return (unsigned)idx;
+#else
+    unsigned n = 0;
+    while ((x & 1u) == 0u) { x >>= 1; ++n; }
+    return n;
+#endif
+}
+
+static VM_NOINLINE void vm_slow_i64_div(int64_t l, int64_t r, toad_reg_t *dst) {
+    if (VM_LIKELY(r > 0 && ((uint64_t)l | (uint64_t)r) <= UINT32_MAX)) {
+        uint32_t ul = (uint32_t)l, ur = (uint32_t)r;
+        uint32_t q = ul / ur;
+        if (q * ur == ul) { *dst = vm_reg_int((int64_t)q); return; }
+        *dst = vm_reg_num((double)l / (double)r);
+        return;
+    }
+    if (l % r == 0) *dst = vm_reg_int(l / r);
+    else *dst = vm_reg_num((double)l / (double)r);
+}
+
+static VM_NOINLINE int64_t vm_slow_i64_mod(int64_t l, int64_t r) {
+    return r == -1 ? 0 : l % r;
+}
+
+VM_INLINE void vm_fast_i64_div(int64_t l, int64_t r, toad_reg_t *dst) {
+    if (VM_LIKELY(r > 0 && (r & (r - 1)) == 0)) {
+        int64_t mask = r - 1;
+        unsigned sh = vm_ctz64((uint64_t)r);
+        if ((l & mask) == 0) {
+            dst->tag = TOAD_REG_INT;
+            if (r == 1) { dst->u.i = l; return; }
+            if (VM_LIKELY(l >= 0)) { dst->u.i = (int64_t)((uint64_t)l >> sh); return; }
+            uint64_t mag = (uint64_t)0 - (uint64_t)l;
+            dst->u.i = -(int64_t)(mag >> sh);
+            return;
+        }
+        /* Exact IEEE-754 power-of-2 reciprocal: exponent = 1023 - sh (sh in 1..62). */
+        uint64_t inv_bits = (uint64_t)(1023u - sh) << 52;
+        double inv;
+        memcpy(&inv, &inv_bits, sizeof(inv));
+        dst->tag = TOAD_REG_NUM;
+        dst->u.n = (double)l * inv;
+        return;
+    }
+    vm_slow_i64_div(l, r, dst);
+}
+
+VM_INLINE int64_t vm_fast_i64_mod(int64_t l, int64_t r) {
+    if (VM_LIKELY(r > 0)) {
+        if (VM_LIKELY((r & (r - 1)) == 0)) {
+            uint64_t mask = (uint64_t)(r - 1);
+            if (VM_LIKELY(l >= 0)) return (int64_t)((uint64_t)l & mask);
+            uint64_t mag = (uint64_t)0 - (uint64_t)l;
+            return -(int64_t)(mag & mask);
+        }
+        if (VM_LIKELY(((uint64_t)l | (uint64_t)r) <= UINT32_MAX)) {
+            return (int64_t)((uint32_t)l % (uint32_t)r);
+        }
+    }
+    return vm_slow_i64_mod(l, r);
+}
 
 static int g_toad_vm_enabled = TOAD_VM_ENABLED;
 
@@ -70,71 +148,87 @@ typedef struct {
 
 typedef struct {
     const uint32_t *pc;
+    toad_reg_t *regs;
     size_t frame_bytes;
-    uint16_t base;
     uint8_t fn_id;
     uint8_t ret_dst;
 } vm_call_info_t;
 
-static inline int vm_reg_truthy(toad_reg_t r) {
-    switch (r.tag) {
-        case TOAD_REG_INT:  return r.u.i != 0;
-        case TOAD_REG_NUM:  return r.u.n != 0.0 && !isnan(r.u.n);
-        case TOAD_REG_BOOL: return r.u.b != 0;
+VM_INLINE int vm_reg_truthy(const toad_reg_t *r) {
+    switch (r->tag) {
+        case TOAD_REG_INT:  return r->u.i != 0;
+        case TOAD_REG_NUM:  return r->u.n != 0.0 && !isnan(r->u.n);
+        case TOAD_REG_BOOL: return r->u.b != 0;
         default:            return 0;
     }
 }
 
-static inline double vm_reg_to_double(toad_reg_t r) {
-    switch (r.tag) {
-        case TOAD_REG_NUM:  return r.u.n;
-        case TOAD_REG_INT:  return (double)r.u.i;
-        case TOAD_REG_BOOL: return r.u.b ? 1.0 : 0.0;
+VM_INLINE double vm_reg_to_double(const toad_reg_t *r) {
+    switch (r->tag) {
+        case TOAD_REG_NUM:  return r->u.n;
+        case TOAD_REG_INT:  return (double)r->u.i;
+        case TOAD_REG_BOOL: return r->u.b ? 1.0 : 0.0;
         default:            return 0.0;
     }
 }
 
-static inline int vm_reg_eq(toad_reg_t l, toad_reg_t r) {
-    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
-        return l.u.i == r.u.i;
-    if (l.tag == TOAD_REG_NULL || r.tag == TOAD_REG_NULL)
-        return l.tag == TOAD_REG_NULL && r.tag == TOAD_REG_NULL;
+static VM_NOINLINE int vm_reg_eq_slow(const toad_reg_t *l, const toad_reg_t *r) {
+    if (l->tag == TOAD_REG_NULL || r->tag == TOAD_REG_NULL)
+        return l->tag == TOAD_REG_NULL && r->tag == TOAD_REG_NULL;
     double dl = vm_reg_to_double(l);
     double dr = vm_reg_to_double(r);
     return fabs(dl - dr) < 1e-9;
 }
 
-static inline int vm_reg_strict_eq(toad_reg_t l, toad_reg_t r) {
-    if (l.tag == r.tag) {
-        switch (l.tag) {
-            case TOAD_REG_INT:  return l.u.i == r.u.i;
-            case TOAD_REG_NUM:  return l.u.n == r.u.n;
-            case TOAD_REG_BOOL: return (l.u.b != 0) == (r.u.b != 0);
+VM_INLINE int vm_reg_eq(const toad_reg_t *l, const toad_reg_t *r) {
+    if (VM_LIKELY(l->tag == TOAD_REG_INT && r->tag == TOAD_REG_INT))
+        return l->u.i == r->u.i;
+    return vm_reg_eq_slow(l, r);
+}
+
+static VM_NOINLINE int vm_reg_strict_eq(const toad_reg_t *l, const toad_reg_t *r) {
+    if (l->tag == r->tag) {
+        switch (l->tag) {
+            case TOAD_REG_INT:  return l->u.i == r->u.i;
+            case TOAD_REG_NUM:  return l->u.n == r->u.n;
+            case TOAD_REG_BOOL: return (l->u.b != 0) == (r->u.b != 0);
             case TOAD_REG_NULL: return 1;
             default:            return 0;
         }
     }
-    if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_NUM) {
-        double n = r.u.n;
-        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == l.u.i;
+    if (l->tag == TOAD_REG_INT && r->tag == TOAD_REG_NUM) {
+        double n = r->u.n;
+        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == l->u.i;
     }
-    if (l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_INT) {
-        double n = l.u.n;
-        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == r.u.i;
+    if (l->tag == TOAD_REG_NUM && r->tag == TOAD_REG_INT) {
+        double n = l->u.n;
+        return n >= -0x1p63 && n < 0x1p63 && trunc(n) == n && (int64_t)n == r->u.i;
     }
     return 0;
 }
 
-static inline int vm_reg_lt(toad_reg_t l, toad_reg_t r) {
-    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
-        return l.u.i < r.u.i;
+static VM_NOINLINE int vm_reg_lt_slow(const toad_reg_t *l, const toad_reg_t *r) {
     return vm_reg_to_double(l) < vm_reg_to_double(r);
 }
 
-static inline int vm_reg_le(toad_reg_t l, toad_reg_t r) {
-    if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT))
-        return l.u.i <= r.u.i;
+static VM_NOINLINE int vm_reg_le_slow(const toad_reg_t *l, const toad_reg_t *r) {
     return vm_reg_to_double(l) <= vm_reg_to_double(r);
+}
+
+VM_INLINE int vm_reg_lt(const toad_reg_t *l, const toad_reg_t *r) {
+    if (VM_LIKELY(l->tag == TOAD_REG_INT && r->tag == TOAD_REG_INT))
+        return l->u.i < r->u.i;
+    if (VM_LIKELY(l->tag == TOAD_REG_NUM && r->tag == TOAD_REG_NUM))
+        return l->u.n < r->u.n;
+    return vm_reg_lt_slow(l, r);
+}
+
+VM_INLINE int vm_reg_le(const toad_reg_t *l, const toad_reg_t *r) {
+    if (VM_LIKELY(l->tag == TOAD_REG_INT && r->tag == TOAD_REG_INT))
+        return l->u.i <= r->u.i;
+    if (VM_LIKELY(l->tag == TOAD_REG_NUM && r->tag == TOAD_REG_NUM))
+        return l->u.n <= r->u.n;
+    return vm_reg_le_slow(l, r);
 }
 
 static inline int vm_i64_add(int64_t l, int64_t r, int64_t *out) {
@@ -725,11 +819,11 @@ static inline void vm_sync_budgets(toad_env_t *env, int has_safe_point,
     env->curr_nodes = env->max_nodes - nodes_rem;
 }
 
-static inline void vm_write_scalar_value(toad_value_t *dst, toad_reg_t r) {
-    switch (r.tag) {
-        case TOAD_REG_INT:  dst->type = TOAD_VAL_INTEGER; dst->data.integer = r.u.i; break;
-        case TOAD_REG_NUM:  dst->type = TOAD_VAL_NUMBER;  dst->data.number  = r.u.n; break;
-        case TOAD_REG_BOOL: dst->type = TOAD_VAL_BOOL;    dst->data.boolean = r.u.b != 0; break;
+VM_INLINE void vm_write_scalar_value(toad_value_t *dst, const toad_reg_t *r) {
+    switch (r->tag) {
+        case TOAD_REG_INT:  dst->type = TOAD_VAL_INTEGER; dst->data.integer = r->u.i; break;
+        case TOAD_REG_NUM:  dst->type = TOAD_VAL_NUMBER;  dst->data.number  = r->u.n; break;
+        case TOAD_REG_BOOL: dst->type = TOAD_VAL_BOOL;    dst->data.boolean = r->u.b != 0; break;
         default:            dst->type = TOAD_VAL_NULL;    break;
     }
 }
@@ -771,6 +865,77 @@ typedef struct {
 /* Shared execution core for compiled loops (entry_is_func == 0), direct
  * function/method invocations (entry_is_func == 1, seq == NULL), and batch
  * vector sequence callbacks (entry_is_func == 1, seq != NULL). */
+static VM_NOINLINE int vm_slow_call_fallback(
+    const vm_resolved_fn_t *callee_rf, uint8_t argc, const toad_reg_t *arg_regs,
+    const toad_node_t *call_site, uint32_t call_depth, int entry_is_func,
+    int has_safe_point, uint32_t *loops_rem, uint32_t *nodes_rem,
+    int need_result, toad_env_t *env, toad_reg_t *out_reg, const char **err_msg) {
+    toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
+    for (uint8_t p = 0; p < argc; ++p)
+        slow_args[p] = vm_reg_to_value(arg_regs[p]);
+    uint32_t saved_rec = env->curr_recursion;
+    env->curr_recursion = saved_rec + call_depth + (uint32_t)entry_is_func;
+    vm_sync_budgets(env, has_safe_point, *loops_rem, *nodes_rem);
+    toad_value_t rval = eval_call_frame(
+        callee_rf->func, argc, argc ? slow_args : NULL,
+        callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
+        env, callee_rf->bound_instance, NULL, call_site);
+    env->curr_recursion = saved_rec;
+    if (!has_safe_point) {
+        *loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
+                         ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
+        *nodes_rem = env->curr_nodes <= env->max_nodes
+                         ? env->max_nodes - env->curr_nodes : 0u;
+    }
+    if (env->aborted || env->flow != toad_FLOW_NORMAL) {
+        toad_value_destroy(&rval);
+        return -1; /* fail_aborted */
+    }
+    if (need_result) {
+        if (!vm_reg_from_value(rval, out_reg)) {
+            toad_value_destroy(&rval);
+            *err_msg = "Type error: unexpected non-scalar return value";
+            return -2; /* fail_error */
+        }
+    } else {
+        toad_value_destroy(&rval);
+    }
+    return 1;
+}
+
+static VM_NOINLINE void vm_report_setfield_error(
+    toad_instance_t *target_inst, const char *fname, toad_reg_t val,
+    const toad_node_t *site, toad_env_t *env) {
+    char err_buf[256];
+    err_buf[0] = '\0';
+    (void)toad_instance_set_field_checked(target_inst, fname,
+                                          vm_reg_to_value(val),
+                                          err_buf, sizeof(err_buf));
+    throw_error(env, site, "%s", err_buf[0] ? err_buf : "Invalid field value");
+}
+
+static VM_NOINLINE void vm_report_call_param_error(
+    const vm_resolved_fn_t *callee_rf, uint8_t argc, const toad_reg_t *arg_regs,
+    uint8_t bad_idx, const toad_node_t *call_site, toad_env_t *env) {
+    const toad_bc_chunk_t *callee = callee_rf->chunk;
+    if (callee->is_generic) {
+        toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
+        for (uint8_t q = 0; q < argc; ++q)
+            slow_args[q] = vm_reg_to_value(arg_regs[q]);
+        toad_value_t rval = eval_call_frame(
+            callee_rf->func, argc, argc ? slow_args : NULL,
+            callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
+            env, callee_rf->bound_instance, NULL, call_site);
+        toad_value_destroy(&rval);
+    } else if (callee->param_contracts[bad_idx]) {
+        toad_check_value(callee->param_contracts[bad_idx],
+                         vm_reg_to_value(arg_regs[bad_idx]),
+                         env, callee->param_sites[bad_idx], "Parameter");
+    } else {
+        throw_error(env, callee->param_sites[bad_idx], "Type error for parameter");
+    }
+}
+
 static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *root_func,
                                toad_instance_t *root_instance,
                                int entry_is_func, size_t entry_argc, const toad_value_t *entry_args,
@@ -1013,13 +1178,11 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
     uint8_t cur_fn_id = 0;
     const vm_resolved_fn_t *cur_fn = &resolved[0];
     const toad_bc_chunk_t *cur_chunk = root_chunk;
-    uint16_t cur_base = 0;
     toad_reg_t *regs = reg_stack;
-    const uint32_t *code = cur_chunk->code;
+    toad_reg_t *const reg_stack_end = reg_stack + TOAD_VM_STACK_REGS;
     const toad_reg_t *consts = cur_chunk->consts;
-    const toad_vm_for_meta_t *for_meta = cur_chunk->for_meta;
     const toad_vm_field_binding_t *fields = cur_fn->fields;
-    const uint32_t *pc = code;
+    const uint32_t *pc = cur_chunk->code;
     uint32_t ins;
 
 #if VM_USE_COMPUTED_GOTO
@@ -1060,9 +1223,16 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         [VM_OP_JGT_S]          = &&op_JGT_S,
         [VM_OP_JNE_S]          = &&op_JNE_S,
         [VM_OP_JEQ_S]          = &&op_JEQ_S,
+        [VM_OP_JGE_K]          = &&op_JGE_K,
+        [VM_OP_JGT_K]          = &&op_JGT_K,
+        [VM_OP_JLE_K]          = &&op_JLE_K,
+        [VM_OP_JLT_K]          = &&op_JLT_K,
+        [VM_OP_MODK_JNZ]       = &&op_MODK_JNZ,
+        [VM_OP_MODK_JZ]        = &&op_MODK_JZ,
         [VM_OP_JNZ_S]          = &&op_JNZ_S,
         [VM_OP_JZ_S]           = &&op_JZ_S,
         [VM_OP_LOOP_TICK]      = &&op_LOOP_TICK,
+        [VM_OP_LOOP_JMP]       = &&op_LOOP_JMP,
         [VM_OP_FORPREP_I]      = &&op_FORPREP_I,
         [VM_OP_FORLOOP_I]      = &&op_FORLOOP_I,
         [VM_OP_VEC_GET_F]      = &&op_VEC_GET_F,
@@ -1082,7 +1252,16 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         [VM_OP_RETURN]         = &&op_RETURN,
         [VM_OP_HALT]           = &&op_HALT
     };
+#if defined(__x86_64__) || defined(__aarch64__) || defined(__i386__)
+#define VM_NEXT() do {                                                        \
+    ins = *pc++;                                                              \
+    const void *vm_tgt_ = dispatch_table[VM_OP(ins)];                         \
+    __asm__ volatile("" : "+r"(vm_tgt_) : "i"(__LINE__));                     \
+    goto *vm_tgt_;                                                            \
+} while (0)
+#else
 #define VM_NEXT() do { ins = *pc++; goto *dispatch_table[VM_OP(ins)]; } while (0)
+#endif
 #define VM_CASE(name) op_##name:
 #define VM_DISPATCH_BEGIN() VM_NEXT();
 #define VM_DISPATCH_END()
@@ -1124,230 +1303,234 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
     }
 
     VM_CASE(ADD) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_add(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_add(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 addition overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
-        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
-            regs[VM_A(ins)] = vm_reg_num(l.u.n + r.u.n);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n + rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) + vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(SUB) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_sub(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_sub(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 subtraction overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
-        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
-            regs[VM_A(ins)] = vm_reg_num(l.u.n - r.u.n);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n - rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) - vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) - vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(MUL) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_mul(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 multiplication overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
-        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM && r.tag == TOAD_REG_NUM)) {
-            regs[VM_A(ins)] = vm_reg_num(l.u.n * r.u.n);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n * rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) * vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(DIV) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
-            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
-            if (VM_UNLIKELY(l.u.i == INT64_MIN && r.u.i == -1)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
+            if (VM_UNLIKELY(lp->u.i == INT64_MIN && rp->u.i == -1)) {
                 err_msg = "int64 division overflow";
                 goto fail_error;
             }
-            if (l.u.i % r.u.i == 0) regs[VM_A(ins)] = vm_reg_int(l.u.i / r.u.i);
-            else regs[VM_A(ins)] = vm_reg_num((double)l.u.i / (double)r.u.i);
+            vm_fast_i64_div(lp->u.i, rp->u.i, &regs[VM_A(ins)]);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            double dl = vm_reg_to_double(l);
-            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dl = vm_reg_to_double(lp);
+            double dr = vm_reg_to_double(rp);
             if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Division by zero"; goto fail_error; }
             regs[VM_A(ins)] = vm_reg_num(dl / dr);
         }
         VM_NEXT();
     }
     VM_CASE(MOD) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
-            regs[VM_A(ins)] = vm_reg_int(r.u.i == -1 ? 0 : l.u.i % r.u.i);
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_int(vm_fast_i64_mod(lp->u.i, rp->u.i));
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            double dl = vm_reg_to_double(l);
-            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dl = vm_reg_to_double(lp);
+            double dr = vm_reg_to_double(rp);
             if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
             regs[VM_A(ins)] = vm_reg_num(fmod(dl, dr));
         }
         VM_NEXT();
     }
     VM_CASE(POW) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_num(pow(vm_reg_to_double(l), vm_reg_to_double(r)));
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_num(pow(vm_reg_to_double(lp), vm_reg_to_double(rp)));
         VM_NEXT();
     }
 
     VM_CASE(ADDI) {
-        toad_reg_t l = regs[VM_B(ins)];
+        const toad_reg_t *lp = &regs[VM_B(ins)];
         int64_t imm = (int64_t)VM_C_S8(ins);
-        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_add(l.u.i, imm, &res))) {
+            if (VM_UNLIKELY(!vm_i64_add(lp->u.i, imm, &res))) {
                 err_msg = imm >= 0 ? "int64 addition overflow" : "int64 subtraction overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
-        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM)) {
-            regs[VM_A(ins)] = vm_reg_num(l.u.n + (double)imm);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n + (double)imm);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + (double)imm);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) + (double)imm);
         }
         VM_NEXT();
     }
     VM_CASE(MULI) {
-        toad_reg_t l = regs[VM_B(ins)];
+        const toad_reg_t *lp = &regs[VM_B(ins)];
         int64_t imm = (int64_t)VM_C_S8(ins);
-        if (VM_LIKELY(l.tag == TOAD_REG_INT)) {
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, imm, &res))) {
+            if (VM_UNLIKELY(!vm_i64_mul(lp->u.i, imm, &res))) {
                 err_msg = "int64 multiplication overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
-        } else if (VM_LIKELY(l.tag == TOAD_REG_NUM)) {
-            regs[VM_A(ins)] = vm_reg_num(l.u.n * (double)imm);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n * (double)imm);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * (double)imm);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) * (double)imm);
         }
         VM_NEXT();
     }
     VM_CASE(ADDK) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = consts[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &consts[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_add(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_add(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 addition overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n + rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) + vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) + vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(SUBK) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = consts[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &consts[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_sub(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_sub(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 subtraction overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n - rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) - vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) - vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(MULK) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = consts[VM_C(ins)];
-        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &consts[VM_C(ins)];
+        if (lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT) {
             int64_t res;
-            if (VM_UNLIKELY(!vm_i64_mul(l.u.i, r.u.i, &res))) {
+            if (VM_UNLIKELY(!vm_i64_mul(lp->u.i, rp->u.i, &res))) {
                 err_msg = "int64 multiplication overflow";
                 goto fail_error;
             }
             regs[VM_A(ins)] = vm_reg_int(res);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            regs[VM_A(ins)] = vm_reg_num(lp->u.n * rp->u.n);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) * vm_reg_to_double(r));
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) * vm_reg_to_double(rp));
         }
         VM_NEXT();
     }
     VM_CASE(DIVK) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = consts[VM_C(ins)];
-        if (l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT) {
-            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
-            if (VM_UNLIKELY(l.u.i == INT64_MIN && r.u.i == -1)) {
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &consts[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Division by zero"; goto fail_error; }
+            if (VM_UNLIKELY(lp->u.i == INT64_MIN && rp->u.i == -1)) {
                 err_msg = "int64 division overflow";
                 goto fail_error;
             }
-            if (l.u.i % r.u.i == 0) regs[VM_A(ins)] = vm_reg_int(l.u.i / r.u.i);
-            else regs[VM_A(ins)] = vm_reg_num((double)l.u.i / (double)r.u.i);
+            vm_fast_i64_div(lp->u.i, rp->u.i, &regs[VM_A(ins)]);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(rp);
             if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Division by zero"; goto fail_error; }
-            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(l) / dr);
+            regs[VM_A(ins)] = vm_reg_num(vm_reg_to_double(lp) / dr);
         }
         VM_NEXT();
     }
     VM_CASE(MODK) {
-        toad_reg_t l = regs[VM_B(ins)];
-        toad_reg_t r = consts[VM_C(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (VM_UNLIKELY(r.u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
-            regs[VM_A(ins)] = vm_reg_int(r.u.i == -1 ? 0 : l.u.i % r.u.i);
+        const toad_reg_t *lp = &regs[VM_B(ins)];
+        const toad_reg_t *rp = &consts[VM_C(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            regs[VM_A(ins)] = vm_reg_int(vm_fast_i64_mod(lp->u.i, rp->u.i));
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET)) goto fail_unset;
-            double dr = vm_reg_to_double(r);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(rp);
             if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
-            regs[VM_A(ins)] = vm_reg_num(fmod(vm_reg_to_double(l), dr));
+            regs[VM_A(ins)] = vm_reg_num(fmod(vm_reg_to_double(lp), dr));
         }
         VM_NEXT();
     }
 
     VM_CASE(NEG) {
-        toad_reg_t r = regs[VM_B(ins)];
-        if (r.tag == TOAD_REG_INT) {
-            if (VM_UNLIKELY(r.u.i == INT64_MIN)) regs[VM_A(ins)] = vm_reg_num(-(double)r.u.i);
-            else regs[VM_A(ins)] = vm_reg_int(-r.u.i);
-        } else if (r.tag == TOAD_REG_NUM) {
-            regs[VM_A(ins)] = vm_reg_num(-r.u.n);
-        } else if (r.tag == TOAD_REG_BOOL) {
-            regs[VM_A(ins)] = vm_reg_num(r.u.b ? -1.0 : -0.0);
-        } else if (r.tag == TOAD_REG_NULL) {
+        const toad_reg_t *rp = &regs[VM_B(ins)];
+        if (rp->tag == TOAD_REG_INT) {
+            if (VM_UNLIKELY(rp->u.i == INT64_MIN)) regs[VM_A(ins)] = vm_reg_num(-(double)rp->u.i);
+            else regs[VM_A(ins)] = vm_reg_int(-rp->u.i);
+        } else if (rp->tag == TOAD_REG_NUM) {
+            regs[VM_A(ins)] = vm_reg_num(-rp->u.n);
+        } else if (rp->tag == TOAD_REG_BOOL) {
+            regs[VM_A(ins)] = vm_reg_num(rp->u.b ? -1.0 : -0.0);
+        } else if (rp->tag == TOAD_REG_NULL) {
             regs[VM_A(ins)] = vm_reg_num(-0.0);
         } else {
             goto fail_unset;
@@ -1355,60 +1538,60 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         VM_NEXT();
     }
     VM_CASE(POS) {
-        toad_reg_t r = regs[VM_B(ins)];
-        if (r.tag == TOAD_REG_INT || r.tag == TOAD_REG_NUM) regs[VM_A(ins)] = r;
-        else if (r.tag == TOAD_REG_BOOL) regs[VM_A(ins)] = vm_reg_num(r.u.b ? 1.0 : 0.0);
-        else if (r.tag == TOAD_REG_NULL) regs[VM_A(ins)] = vm_reg_num(0.0);
+        const toad_reg_t *rp = &regs[VM_B(ins)];
+        if (rp->tag == TOAD_REG_INT || rp->tag == TOAD_REG_NUM) regs[VM_A(ins)] = *rp;
+        else if (rp->tag == TOAD_REG_BOOL) regs[VM_A(ins)] = vm_reg_num(rp->u.b ? 1.0 : 0.0);
+        else if (rp->tag == TOAD_REG_NULL) regs[VM_A(ins)] = vm_reg_num(0.0);
         else goto fail_unset;
         VM_NEXT();
     }
     VM_CASE(NOT) {
-        toad_reg_t r = regs[VM_B(ins)];
-        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_truthy(r));
+        const toad_reg_t *rp = &regs[VM_B(ins)];
+        if (VM_UNLIKELY(rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_truthy(rp));
         VM_NEXT();
     }
     VM_CASE(TOBOOL) {
-        toad_reg_t r = regs[VM_B(ins)];
-        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(vm_reg_truthy(r));
+        const toad_reg_t *rp = &regs[VM_B(ins)];
+        if (VM_UNLIKELY(rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_truthy(rp));
         VM_NEXT();
     }
 
     VM_CASE(LT) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(vm_reg_lt(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_lt(lp, rp));
         VM_NEXT();
     }
     VM_CASE(LE) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(vm_reg_le(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_le(lp, rp));
         VM_NEXT();
     }
     VM_CASE(EQ) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(vm_reg_eq(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_eq(lp, rp));
         VM_NEXT();
     }
     VM_CASE(NE) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_eq(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_eq(lp, rp));
         VM_NEXT();
     }
     VM_CASE(STRICT_EQ) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(vm_reg_strict_eq(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(vm_reg_strict_eq(lp, rp));
         VM_NEXT();
     }
     VM_CASE(STRICT_NE) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_strict_eq(l, r));
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        regs[VM_A(ins)] = vm_reg_bool(!vm_reg_strict_eq(lp, rp));
         VM_NEXT();
     }
 
@@ -1417,60 +1600,138 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         VM_NEXT();
     }
     VM_CASE(JUMPIF) {
-        toad_reg_t r = regs[VM_A(ins)];
-        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        if (vm_reg_truthy(r)) pc += VM_SBX(ins);
+        const toad_reg_t *rp = &regs[VM_A(ins)];
+        if (VM_UNLIKELY(rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (vm_reg_truthy(rp)) pc += VM_SBX(ins);
         VM_NEXT();
     }
     VM_CASE(JUMPIFNOT) {
-        toad_reg_t r = regs[VM_A(ins)];
-        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        if (!vm_reg_truthy(r)) pc += VM_SBX(ins);
+        const toad_reg_t *rp = &regs[VM_A(ins)];
+        if (VM_UNLIKELY(rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (!vm_reg_truthy(rp)) pc += VM_SBX(ins);
         VM_NEXT();
     }
     VM_CASE(JMPNOTNULL) {
-        toad_reg_t r = regs[VM_A(ins)];
-        if (VM_UNLIKELY(r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        if (r.tag != TOAD_REG_NULL) pc += VM_SBX(ins);
+        const toad_reg_t *rp = &regs[VM_A(ins)];
+        if (VM_UNLIKELY(rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (rp->tag != TOAD_REG_NULL) pc += VM_SBX(ins);
         VM_NEXT();
     }
     VM_CASE(JGE_S) {
-        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (!(l.u.i < r.u.i)) pc += VM_C_S8(ins);
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &regs[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i < rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n < rp->u.n)) pc += VM_C_S8(ins);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            if (!vm_reg_lt(l, r)) pc += VM_C_S8(ins);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_lt_slow(lp, rp)) pc += VM_C_S8(ins);
         }
         VM_NEXT();
     }
     VM_CASE(JGT_S) {
-        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (!(l.u.i <= r.u.i)) pc += VM_C_S8(ins);
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &regs[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i <= rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n <= rp->u.n)) pc += VM_C_S8(ins);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            if (!vm_reg_le(l, r)) pc += VM_C_S8(ins);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_le_slow(lp, rp)) pc += VM_C_S8(ins);
         }
         VM_NEXT();
     }
     VM_CASE(JNE_S) {
-        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (l.u.i != r.u.i) pc += VM_C_S8(ins);
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &regs[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (lp->u.i != rp->u.i) pc += VM_C_S8(ins);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            if (!vm_reg_eq(l, r)) pc += VM_C_S8(ins);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_eq_slow(lp, rp)) pc += VM_C_S8(ins);
         }
         VM_NEXT();
     }
     VM_CASE(JEQ_S) {
-        toad_reg_t l = regs[VM_A(ins)], r = regs[VM_B(ins)];
-        if (VM_LIKELY(l.tag == TOAD_REG_INT && r.tag == TOAD_REG_INT)) {
-            if (l.u.i == r.u.i) pc += VM_C_S8(ins);
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &regs[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (lp->u.i == rp->u.i) pc += VM_C_S8(ins);
         } else {
-            if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-            if (vm_reg_eq(l, r)) pc += VM_C_S8(ins);
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (vm_reg_eq_slow(lp, rp)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JGE_K) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i < rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n < rp->u.n)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_lt_slow(lp, rp)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JGT_K) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i <= rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n <= rp->u.n)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_le_slow(lp, rp)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JLE_K) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i > rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n > rp->u.n)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_lt_slow(rp, lp)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(JLT_K) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (!(lp->u.i >= rp->u.i)) pc += VM_C_S8(ins);
+        } else if (VM_LIKELY(lp->tag == TOAD_REG_NUM && rp->tag == TOAD_REG_NUM)) {
+            if (!(lp->u.n >= rp->u.n)) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            if (!vm_reg_le_slow(rp, lp)) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MODK_JNZ) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            if (vm_fast_i64_mod(lp->u.i, rp->u.i) != 0) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(rp);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
+            if (fabs(fmod(vm_reg_to_double(lp), dr)) >= 1e-9) pc += VM_C_S8(ins);
+        }
+        VM_NEXT();
+    }
+    VM_CASE(MODK_JZ) {
+        const toad_reg_t *lp = &regs[VM_A(ins)], *rp = &consts[VM_B(ins)];
+        if (VM_LIKELY(lp->tag == TOAD_REG_INT && rp->tag == TOAD_REG_INT)) {
+            if (VM_UNLIKELY(rp->u.i == 0)) { err_msg = "Modulo by zero"; goto fail_error; }
+            if (vm_fast_i64_mod(lp->u.i, rp->u.i) == 0) pc += VM_C_S8(ins);
+        } else {
+            if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET)) goto fail_unset;
+            double dr = vm_reg_to_double(rp);
+            if (VM_UNLIKELY(fabs(dr) < 1e-15)) { err_msg = "Modulo by zero"; goto fail_error; }
+            if (fabs(fmod(vm_reg_to_double(lp), dr)) < 1e-9) pc += VM_C_S8(ins);
         }
         VM_NEXT();
     }
@@ -1517,8 +1778,21 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         VM_NEXT();
     }
 
+    VM_CASE(LOOP_JMP) {
+        uint32_t cost = VM_A(ins);
+        if (VM_UNLIKELY(loops_rem == 0)) {
+            if (!vm_slow_loop_tick(env, cost)) goto fail_aborted;
+        } else {
+            --loops_rem;
+            if (VM_UNLIKELY(nodes_rem < cost)) goto fail_node_limit;
+            nodes_rem -= cost;
+        }
+        pc += VM_SBX(ins);
+        VM_NEXT();
+    }
+
     VM_CASE(FORPREP_I) {
-        const toad_vm_for_meta_t *m = &for_meta[VM_A(ins)];
+        const toad_vm_for_meta_t *m = &cur_chunk->for_meta[VM_A(ins)];
         int64_t idx = regs[m->var_reg].u.i;
         int64_t lim = regs[m->limit_reg].u.i;
         int cont = 0;
@@ -1543,7 +1817,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
     }
 
     VM_CASE(FORLOOP_I) {
-        const toad_vm_for_meta_t *m = &for_meta[VM_A(ins)];
+        const toad_vm_for_meta_t *m = &cur_chunk->for_meta[VM_A(ins)];
         int64_t cur = regs[m->var_reg].u.i;
         int64_t lim = regs[m->limit_reg].u.i;
         int64_t next;
@@ -1688,16 +1962,16 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
             goto fail_error;
         }
         if (VM_UNLIKELY(valr.tag == TOAD_REG_UNSET)) goto fail_unset;
-        v->data[pos] += vm_reg_to_double(valr);
+        v->data[pos] += vm_reg_to_double(&valr);
         VM_NEXT();
     }
 
     VM_CASE(MATH1) {
-        toad_reg_t arg = regs[VM_B(ins)];
-        if (VM_LIKELY(arg.tag == TOAD_REG_INT || arg.tag == TOAD_REG_NUM)) {
-            double x = arg.tag == TOAD_REG_INT ? (double)arg.u.i : arg.u.n;
+        const toad_reg_t *arg = &regs[VM_B(ins)];
+        if (VM_LIKELY(arg->tag == TOAD_REG_INT || arg->tag == TOAD_REG_NUM)) {
+            double x = arg->tag == TOAD_REG_INT ? (double)arg->u.i : arg->u.n;
             regs[VM_A(ins)] = vm_reg_num(vm_eval_math1(VM_C(ins), x));
-        } else if (arg.tag == TOAD_REG_UNSET) {
+        } else if (arg->tag == TOAD_REG_UNSET) {
             goto fail_unset;
         } else {
             int mid = VM_C(ins);
@@ -1706,18 +1980,18 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         VM_NEXT();
     }
     VM_CASE(MATH_MIN) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        double dl = vm_reg_to_double(l);
-        double dr = vm_reg_to_double(r);
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        double dl = vm_reg_to_double(lp);
+        double dr = vm_reg_to_double(rp);
         regs[VM_A(ins)] = vm_reg_num(dr < dl ? dr : dl);
         VM_NEXT();
     }
     VM_CASE(MATH_MAX) {
-        toad_reg_t l = regs[VM_B(ins)], r = regs[VM_C(ins)];
-        if (VM_UNLIKELY(l.tag == TOAD_REG_UNSET || r.tag == TOAD_REG_UNSET)) goto fail_unset;
-        double dl = vm_reg_to_double(l);
-        double dr = vm_reg_to_double(r);
+        const toad_reg_t *lp = &regs[VM_B(ins)], *rp = &regs[VM_C(ins)];
+        if (VM_UNLIKELY(lp->tag == TOAD_REG_UNSET || rp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        double dl = vm_reg_to_double(lp);
+        double dr = vm_reg_to_double(rp);
         regs[VM_A(ins)] = vm_reg_num(dr > dl ? dr : dl);
         VM_NEXT();
     }
@@ -1725,48 +1999,44 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
     VM_CASE(GETFIELD_IC) {
         const toad_vm_field_binding_t *fb = &fields[VM_B(ins)];
         if (VM_UNLIKELY(!fb->slot_val)) goto slow_prop_get;
-        toad_reg_t r;
-        if (VM_UNLIKELY(!vm_reg_from_value(*fb->slot_val, &r))) {
+        if (VM_UNLIKELY(!vm_reg_from_value_ptr(fb->slot_val, &regs[VM_A(ins)]))) {
             err_msg = "Unexpected non-scalar field value";
             goto fail_error;
         }
-        regs[VM_A(ins)] = r;
         VM_NEXT();
     }
 
     VM_CASE(SETFIELD_IC) {
         uint8_t fidx = VM_A(ins);
         const toad_vm_field_binding_t *fb = &fields[fidx];
-        toad_reg_t val = regs[VM_B(ins)];
-        if (VM_UNLIKELY(val.tag == TOAD_REG_UNSET)) goto fail_unset;
+        const toad_reg_t *vp = &regs[VM_B(ins)];
+        if (VM_UNLIKELY(vp->tag == TOAD_REG_UNSET)) goto fail_unset;
         if (VM_UNLIKELY(!fb->slot_val)) goto slow_prop_set;
-        if (VM_UNLIKELY(val.tag != TOAD_REG_NULL && !vm_reg_matches_prim(fb->prim, val)))
+        if (VM_UNLIKELY(vp->tag != TOAD_REG_NULL && !vm_reg_tag_matches_prim(fb->prim, vp->tag)))
             goto fail_setfield_type;
-        vm_write_scalar_value(fb->slot_val, val);
+        vm_write_scalar_value(fb->slot_val, vp);
         if (*fb->entry_rev != UINT64_MAX) ++(*fb->entry_rev);
         if (VM_UNLIKELY(fb->is_cmeta_bool && fb->cmeta_bool_slot))
-            *fb->cmeta_bool_slot = (val.tag == TOAD_REG_BOOL && val.u.b != 0);
+            *fb->cmeta_bool_slot = (vp->tag == TOAD_REG_BOOL && vp->u.b != 0);
         VM_NEXT();
     }
 
     VM_CASE(GETUPVAL) {
         const vm_upval_binding_t *uv = &cur_fn->upvals[VM_B(ins)];
-        toad_reg_t r;
-        if (VM_UNLIKELY(!vm_reg_from_value(uv->slot->value, &r))) {
+        if (VM_UNLIKELY(!vm_reg_from_value_ptr(&uv->slot->value, &regs[VM_A(ins)]))) {
             err_msg = "Unexpected non-scalar captured value";
             goto fail_error;
         }
-        regs[VM_A(ins)] = r;
         VM_NEXT();
     }
 
     VM_CASE(SETUPVAL) {
         uint8_t uidx = VM_A(ins);
         const vm_upval_binding_t *uv = &cur_fn->upvals[uidx];
-        toad_reg_t val = regs[VM_B(ins)];
-        if (VM_UNLIKELY(val.tag == TOAD_REG_UNSET)) goto fail_unset;
-        if (VM_UNLIKELY(!vm_reg_matches_prim(uv->prim, val))) {
-            uint32_t err_pc = (uint32_t)(pc - code - 1);
+        const toad_reg_t *vp = &regs[VM_B(ins)];
+        if (VM_UNLIKELY(vp->tag == TOAD_REG_UNSET)) goto fail_unset;
+        if (VM_UNLIKELY(!vm_reg_tag_matches_prim(uv->prim, vp->tag))) {
+            uint32_t err_pc = (uint32_t)(pc - cur_chunk->code - 1);
             const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
             const toad_type_t *contract = uv->slot->contract;
             vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
@@ -1775,14 +2045,14 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
             vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
             if (seq && seq->has_vec_out) toad_value_destroy(&seq->vec_out);
             if (contract) {
-                toad_check_value(contract, vm_reg_to_value(val), env, site, uv->name);
+                toad_check_value(contract, vm_reg_to_value(*vp), env, site, uv->name);
             } else {
                 throw_error(env, site, "Type error for '%s'", uv->name);
             }
             *out = toad_val_num(0.0);
             return 1;
         }
-        vm_write_scalar_value(&uv->slot->value, val);
+        vm_write_scalar_value(&uv->slot->value, vp);
         if (uv->slot->revision != UINT64_MAX) ++uv->slot->revision;
         VM_NEXT();
     }
@@ -1795,7 +2065,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         const vm_resolved_fn_t *callee_rf = &resolved[callee_id];
         const toad_bc_chunk_t *callee = callee_rf->chunk;
         uint8_t argc = callee->param_count;
-        uint32_t next_base = (uint32_t)cur_base + (uint32_t)cur_chunk->num_regs;
+        toad_reg_t *callee_regs = regs + cur_chunk->num_regs;
         size_t call_frame_bytes = 0;
 
         if (VM_UNLIKELY(recursion_rem == 0)) {
@@ -1809,8 +2079,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         }
 
         if (VM_UNLIKELY(call_depth >= TOAD_VM_MAX_CALL_DEPTH ||
-                        next_base + (uint32_t)callee->num_regs > TOAD_VM_STACK_REGS)) {
-            /* Deep recursion beyond inline VM stack: delegate to eval_call_frame. */
+                        callee_regs + callee->num_regs > reg_stack_end)) {
             if (has_safe_point) {
                 (void)env->safe_point(env->safe_point_user_data,
                                       TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
@@ -1818,38 +2087,21 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                 ++recursion_rem;
                 nodes_rem += callee->entry_nodes;
             }
-            toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
-            for (uint8_t p = 0; p < argc; ++p)
-                slow_args[p] = vm_reg_to_value(regs[arg_base + p]);
-            uint32_t saved_rec = env->curr_recursion;
-            env->curr_recursion = saved_rec + call_depth + (uint32_t)entry_is_func;
-            vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
-            toad_value_t rval = eval_call_frame(
-                callee_rf->func, argc, slow_args,
-                callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
-                env, callee_rf->bound_instance, NULL, cur_chunk->call_sites[site_idx].site);
-            env->curr_recursion = saved_rec;
-            if (!has_safe_point) {
-                loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
-                                ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
-                nodes_rem = env->curr_nodes <= env->max_nodes
-                                ? env->max_nodes - env->curr_nodes : 0u;
-            }
-            if (env->aborted || env->flow != toad_FLOW_NORMAL) {
-                toad_value_destroy(&rval);
-                goto fail_aborted;
-            }
             toad_reg_t rr;
-            if (!vm_reg_from_value(rval, &rr)) {
-                toad_value_destroy(&rval);
-                err_msg = "Type error: unexpected non-scalar return value";
-                goto fail_error;
-            }
+            uint32_t tmp_loops = loops_rem, tmp_nodes = nodes_rem;
+            const char *tmp_err = NULL;
+            int rc = vm_slow_call_fallback(
+                callee_rf, argc, &regs[arg_base], cur_chunk->call_sites[site_idx].site,
+                call_depth, entry_is_func, has_safe_point, &tmp_loops, &tmp_nodes,
+                1, env, &rr, &tmp_err);
+            loops_rem = tmp_loops;
+            nodes_rem = tmp_nodes;
+            if (rc == -1) goto fail_aborted;
+            if (rc == -2) { err_msg = tmp_err; goto fail_error; }
             regs[dst] = rr;
             VM_NEXT();
         }
 
-        toad_reg_t *callee_regs = reg_stack + next_base;
         if (VM_UNLIKELY(callee_rf->has_param_contracts)) {
             for (uint8_t p = 0; p < argc; ++p) {
                 toad_reg_t av = regs[arg_base + p];
@@ -1862,34 +2114,24 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                     vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
                                           entry_entered, entry_frame_bytes);
                     vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
-                    if (callee->is_generic) {
-                        toad_value_t slow_args[TOAD_VM_MAX_PARAMS];
-                        for (uint8_t q = 0; q < argc; ++q)
-                            slow_args[q] = vm_reg_to_value(regs[arg_base + q]);
-                        toad_value_t rval = eval_call_frame(
-                            callee_rf->func, argc, slow_args,
-                            callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
-                            env, callee_rf->bound_instance, NULL, cur_chunk->call_sites[site_idx].site);
-                        toad_value_destroy(&rval);
-                    } else if (callee->param_contracts[p]) {
-                        toad_check_value(callee->param_contracts[p], vm_reg_to_value(av),
-                                         env, callee->param_sites[p], "Parameter");
-                    } else {
-                        throw_error(env, callee->param_sites[p], "Type error for parameter");
-                    }
+                    vm_report_call_param_error(
+                        callee_rf, argc, &regs[arg_base], p,
+                        cur_chunk->call_sites[site_idx].site, env);
                     *out = toad_val_num(0.0);
                     return 1;
                 }
                 callee_regs[p] = av;
             }
+        } else if (VM_LIKELY(argc == 1)) {
+            callee_regs[0] = regs[arg_base];
         } else {
             for (uint8_t p = 0; p < argc; ++p)
                 callee_regs[p] = regs[arg_base + p];
         }
 
         call_stack[call_depth].pc = pc;
+        call_stack[call_depth].regs = regs;
         call_stack[call_depth].frame_bytes = call_frame_bytes;
-        call_stack[call_depth].base = cur_base;
         call_stack[call_depth].fn_id = cur_fn_id;
         call_stack[call_depth].ret_dst = dst;
         ++call_depth;
@@ -1897,13 +2139,10 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         cur_fn_id = callee_id;
         cur_fn = callee_rf;
         cur_chunk = callee;
-        cur_base = (uint16_t)next_base;
         regs = callee_regs;
-        code = callee->code;
         consts = callee->consts;
-        for_meta = callee->for_meta;
         fields = callee_rf->fields;
-        pc = code;
+        pc = callee->code;
         VM_NEXT();
     }
 
@@ -1919,7 +2158,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         uint8_t eidx = VM_B(ins);
         toad_reg_t r = regs[VM_A(ins)];
         if (VM_UNLIKELY(!vm_reg_matches_prim(ext_prim[eidx], r))) {
-            uint32_t err_pc = (uint32_t)(pc - code - 1);
+            uint32_t err_pc = (uint32_t)(pc - cur_chunk->code - 1);
             const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
             const toad_type_t *contract = ext_slots[eidx] ? ext_slots[eidx]->contract : NULL;
             vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
@@ -1981,11 +2220,8 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
             cur_fn_id = ci->fn_id;
             cur_fn = &resolved[cur_fn_id];
             cur_chunk = cur_fn->chunk;
-            cur_base = ci->base;
-            regs = reg_stack + cur_base;
-            code = cur_chunk->code;
+            regs = ci->regs;
             consts = cur_chunk->consts;
-            for_meta = cur_chunk->for_meta;
             fields = cur_fn->fields;
             pc = ci->pc;
             if (ci->ret_dst != 0xFF) regs[ci->ret_dst] = ret_r;
@@ -2004,7 +2240,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
             }
             switch (seq->op) {
                 case TOAD_SEQ_FILTER:
-                    if (vm_reg_truthy(ret_r))
+                    if (vm_reg_truthy(&ret_r))
                         seq->dst_data[seq->dst_len++] = seq->src_data[seq->cur_i];
                     break;
                 case TOAD_SEQ_MAP:
@@ -2026,14 +2262,14 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                     seq->acc = ret_r;
                     break;
                 case TOAD_SEQ_EVERY:
-                    if (!vm_reg_truthy(ret_r)) {
+                    if (!vm_reg_truthy(&ret_r)) {
                         vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
                         *out = toad_val_bool(0);
                         return 1;
                     }
                     break;
                 case TOAD_SEQ_SOME:
-                    if (vm_reg_truthy(ret_r)) {
+                    if (vm_reg_truthy(&ret_r)) {
                         vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
                         *out = toad_val_bool(1);
                         return 1;
@@ -2041,7 +2277,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                     break;
                 case TOAD_SEQ_FIND:
                 case TOAD_SEQ_FIND_LAST:
-                    if (vm_reg_truthy(ret_r)) {
+                    if (vm_reg_truthy(&ret_r)) {
                         vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
                         *out = toad_val_num(seq->src_data[seq->cur_i]);
                         return 1;
@@ -2049,7 +2285,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                     break;
                 case TOAD_SEQ_FIND_INDEX:
                 case TOAD_SEQ_FIND_LAST_INDEX:
-                    if (vm_reg_truthy(ret_r)) {
+                    if (vm_reg_truthy(&ret_r)) {
                         vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
                         *out = toad_val_int((int64_t)seq->cur_i);
                         return 1;
@@ -2113,7 +2349,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
                 if (pc_cnt >= 1) regs[0] = vm_reg_num(seq->src_data[next_i]);
                 if (pc_cnt >= 2) regs[1] = vm_reg_int((int64_t)next_i);
             }
-            pc = code;
+            pc = cur_chunk->code;
             VM_NEXT();
         }
         toad_value_t ret = vm_reg_to_value(ret_r);
@@ -2148,7 +2384,7 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
 fail_setfield_type: {
     uint8_t fidx = VM_A(ins);
     toad_reg_t val = regs[VM_B(ins)];
-    uint32_t err_pc = (uint32_t)(pc - code - 1);
+    uint32_t err_pc = (uint32_t)(pc - cur_chunk->code - 1);
     const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
     toad_instance_t *target_inst = cur_fn->field_instances[fidx];
     const char *fname = cur_chunk->field_sites[fidx].member;
@@ -2156,12 +2392,7 @@ fail_setfield_type: {
     vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
                           entry_entered, entry_frame_bytes);
     vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
-    char err_buf[256];
-    err_buf[0] = '\0';
-    (void)toad_instance_set_field_checked(target_inst, fname,
-                                          vm_reg_to_value(val),
-                                          err_buf, sizeof(err_buf));
-    throw_error(env, site, "%s", err_buf[0] ? err_buf : "Invalid field value");
+    vm_report_setfield_error(target_inst, fname, val, site, env);
     *out = toad_val_num(0.0);
     return 1;
 }
@@ -2174,7 +2405,7 @@ slow_prop_set: {
     uint8_t callee_id = is_set ? cur_fn->prop_setters[fidx] : cur_fn->prop_getters[fidx];
     const vm_resolved_fn_t *callee_rf = &resolved[callee_id];
     const toad_bc_chunk_t *callee = callee_rf->chunk;
-    uint32_t next_base = (uint32_t)cur_base + (uint32_t)cur_chunk->num_regs;
+    toad_reg_t *callee_regs = regs + cur_chunk->num_regs;
     size_t call_frame_bytes = 0;
 
     if (VM_UNLIKELY(recursion_rem == 0)) {
@@ -2188,7 +2419,7 @@ slow_prop_set: {
     }
 
     if (VM_UNLIKELY(call_depth >= TOAD_VM_MAX_CALL_DEPTH ||
-                    next_base + (uint32_t)callee->num_regs > TOAD_VM_STACK_REGS)) {
+                    callee_regs + callee->num_regs > reg_stack_end)) {
         if (has_safe_point) {
             (void)env->safe_point(env->safe_point_user_data,
                                   TOAD_SAFE_POINT_FUNCTION_LEAVE, call_frame_bytes);
@@ -2196,40 +2427,22 @@ slow_prop_set: {
             ++recursion_rem;
             nodes_rem += callee->entry_nodes;
         }
-        toad_value_t slow_arg = is_set ? vm_reg_to_value(regs[VM_B(ins)]) : toad_val_num(0.0);
-        uint32_t saved_rec = env->curr_recursion;
-        env->curr_recursion = saved_rec + call_depth + (uint32_t)entry_is_func;
-        vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
-        toad_value_t rval = eval_call_frame(
-            callee_rf->func, is_set ? 1u : 0u, is_set ? &slow_arg : NULL,
-            callee_rf->func->closure_env ? callee_rf->func->closure_env : env,
-            env, callee_rf->bound_instance, NULL, cur_chunk->field_sites[fidx].site);
-        env->curr_recursion = saved_rec;
-        if (!has_safe_point) {
-            loops_rem = env->curr_loop_iterations <= env->max_loop_iterations
-                            ? env->max_loop_iterations - env->curr_loop_iterations : 0u;
-            nodes_rem = env->curr_nodes <= env->max_nodes
-                            ? env->max_nodes - env->curr_nodes : 0u;
-        }
-        if (env->aborted || env->flow != toad_FLOW_NORMAL) {
-            toad_value_destroy(&rval);
-            goto fail_aborted;
-        }
-        if (!is_set) {
-            toad_reg_t rr;
-            if (!vm_reg_from_value(rval, &rr)) {
-                toad_value_destroy(&rval);
-                err_msg = "Type error: unexpected non-scalar return value";
-                goto fail_error;
-            }
-            regs[dst] = rr;
-        } else {
-            toad_value_destroy(&rval);
-        }
+        toad_reg_t rr;
+        uint32_t tmp_loops = loops_rem, tmp_nodes = nodes_rem;
+        const char *tmp_err = NULL;
+        int rc = vm_slow_call_fallback(
+            callee_rf, is_set ? 1u : 0u, is_set ? &regs[VM_B(ins)] : NULL,
+            cur_chunk->field_sites[fidx].site,
+            call_depth, entry_is_func, has_safe_point, &tmp_loops, &tmp_nodes,
+            !is_set, env, &rr, &tmp_err);
+        loops_rem = tmp_loops;
+        nodes_rem = tmp_nodes;
+        if (rc == -1) goto fail_aborted;
+        if (rc == -2) { err_msg = tmp_err; goto fail_error; }
+        if (!is_set) regs[dst] = rr;
         VM_NEXT();
     }
 
-    toad_reg_t *callee_regs = reg_stack + next_base;
     if (is_set) {
         toad_reg_t av = regs[VM_B(ins)];
         if (VM_UNLIKELY(callee_rf->has_param_contracts &&
@@ -2242,12 +2455,9 @@ slow_prop_set: {
             vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,
                                   entry_entered, entry_frame_bytes);
             vm_writeback_ext(root_chunk, env, ext_slots, init_vals, reg_stack);
-            if (callee->param_contracts[0]) {
-                toad_check_value(callee->param_contracts[0], vm_reg_to_value(av),
-                                 env, callee->param_sites[0], "Parameter");
-            } else {
-                throw_error(env, callee->param_sites[0], "Type error for parameter");
-            }
+            vm_report_call_param_error(
+                callee_rf, 1u, &regs[VM_B(ins)], 0,
+                cur_chunk->field_sites[fidx].site, env);
             *out = toad_val_num(0.0);
             return 1;
         }
@@ -2255,8 +2465,8 @@ slow_prop_set: {
     }
 
     call_stack[call_depth].pc = pc;
+    call_stack[call_depth].regs = regs;
     call_stack[call_depth].frame_bytes = call_frame_bytes;
-    call_stack[call_depth].base = cur_base;
     call_stack[call_depth].fn_id = cur_fn_id;
     call_stack[call_depth].ret_dst = dst;
     ++call_depth;
@@ -2264,13 +2474,10 @@ slow_prop_set: {
     cur_fn_id = callee_id;
     cur_fn = callee_rf;
     cur_chunk = callee;
-    cur_base = (uint16_t)next_base;
     regs = callee_regs;
-    code = callee->code;
     consts = callee->consts;
-    for_meta = callee->for_meta;
     fields = callee_rf->fields;
-    pc = code;
+    pc = callee->code;
     VM_NEXT();
 }
 
@@ -2300,7 +2507,7 @@ fail_unset:
     /* fall through */
 
 fail_error: {
-    uint32_t err_pc = (uint32_t)(pc - code - 1);
+    uint32_t err_pc = (uint32_t)(pc - cur_chunk->code - 1);
     const toad_node_t *site = vm_find_site(cur_chunk, err_pc);
     vm_sync_budgets(env, has_safe_point, loops_rem, nodes_rem);
     vm_unwind_safe_points(env, has_safe_point, call_stack, call_depth,

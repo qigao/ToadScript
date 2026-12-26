@@ -531,12 +531,20 @@ clears `bytecode` to `NULL` so concurrent worker clones stay independent).
   128-frame `CallInfo` stack. Deep recursion delegates back to `eval_call_frame` with exact
   quota/safe-point synchronization.
 - **Covered constructs**:
-  - Hot `for`/`while` scalar loops with fused `FORPREP_I`/`FORLOOP_I`, math intrinsics
-    (`MATH1`/`MATH_MIN`/`MATH_MAX`), and COW-checked vector indexing (`VEC_GET_F`/`VEC_SET_F`/`VEC_ADD_F`).
+  - Hot `for`/`while` scalar loops with fused `FORPREP_I`/`FORLOOP_I`, inverted `while`/general-`for`
+    loops with fused `LOOP_JMP`, constant-RHS compare-and-jump (`JGE_K`/`JGT_K`/`JLE_K`/`JLT_K`),
+    fused modulo-branch (`MODK_JNZ`/`MODK_JZ`), fast power-of-2/32-bit integer `DIV`/`MOD`,
+    math intrinsics (`MATH1`/`MATH_MIN`/`MATH_MAX`), and COW-checked vector indexing
+    (`VEC_GET_F`/`VEC_SET_F`/`VEC_ADD_F`).
   - Scalar functions (`CALL_VM`), closure upvalue cells (`GETUPVAL`/`SETUPVAL`/`CALL_FREE`),
-    call-site monomorphized scalar generic functions and methods, OOP inline-cached scalar
-    fields (`GETFIELD_IC`/`SETFIELD_IC`), instance/super methods (`CALL_METHOD`/`CALL_SUPER`),
-    and compiled `get`/`set` property accessors (`++`/`--` included).
+    call-site monomorphized scalar generic functions and methods, 32-byte power-of-2 stride OOP
+    inline-cached scalar fields (`GETFIELD_IC`/`SETFIELD_IC`), instance/super methods
+    (`CALL_METHOD`/`CALL_SUPER`), and compiled `get`/`set` property accessors (`++`/`--` included).
+  - Dispatch & ABI hygiene in `vm_exec.c`: pointer-passed `toad_reg_t`/`toad_value_t` helpers
+    (preventing 16B/48B Windows x64 struct-by-value stack copies), outlined `VM_NOINLINE`
+    slow call/error helpers without taking the address of hot budget counters, and a zero-byte
+    per-site inline-asm barrier in `VM_NEXT()` to prevent LLVM tail-merging from collapsing
+    computed-goto indirect branches.
   - Batch vector sequence callbacks (`toad_vm_exec_vector_seq`) using stack-allocated ephemeral
     bytecode chunks without heap allocation.
 - **Semantics & kill switch**: preserves Toad float equality (`1e-9`), division-by-zero
