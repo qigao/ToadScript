@@ -121,6 +121,7 @@ static int init_var_table(toad_var_table_t *vars, toad_frame_slot_t *slots) {
         vars->trial_refs = 0;
         vars->pending = NULL;
         vars->object = NULL;
+        vars->owner_class = NULL;
         vars->generator = NULL;
         vars->writes = NULL;
         vars->type_arguments = NULL;
@@ -1626,6 +1627,8 @@ static void toad_var_table_free(toad_var_table_t *vars, toad_release_state_t *st
             toad_instance_destroy(vars->object->data.instance_val.instance);
         mem_buffer_release(vars->object->storage);
     }
+    if (vars->owner_class)
+        toad_release_value(vars->owner_class, state);
     if (vars->map.initialized) hash_map_raw_destroy_storage(&vars->map);
     free(vars->map_cache);
     vars->map_cache = NULL;
@@ -2831,6 +2834,15 @@ int toad_env_attach_object(toad_env_t *scope, toad_value_t object) {
     *slot = object;
     slot->storage = storage;
     ((toad_var_table_t *)scope->vars)->object = slot;
+    return 1;
+}
+
+int toad_env_retain_class(toad_env_t *scope, toad_class_t *klass) {
+    if (!scope || !scope->vars || !klass) return 0;
+    toad_value_t *slot = mem_alloc(&scope->arena, sizeof(*slot));
+    if (!slot) return 0;
+    *slot = toad_value_retain(toad_val_class(klass));
+    ((toad_var_table_t *)scope->vars)->owner_class = slot;
     return 1;
 }
 

@@ -131,7 +131,6 @@ toad_builtin_fn toad_resolve_unshadowed_builtin(toad_env_t *env, const char *nam
 
 typedef struct {
     toad_value_t *slot_val;
-    toad_value_t *entry_val;
     uint64_t *entry_rev;
     bool *cmeta_bool_slot;
     const char *declared_type;
@@ -189,6 +188,7 @@ int toad_env_bind_constant_borrowed_if_absent(toad_env_t *env, const char *name,
                                               toad_value_t value);
 toad_env_t *toad_env_new_capture_scope(toad_env_t *env);
 int toad_env_attach_object(toad_env_t *scope, toad_value_t object);
+int toad_env_retain_class(toad_env_t *scope, toad_class_t *klass);
 toad_value_t toad_call_promise(toad_env_t *env, const toad_node_t *site,
                                const char *name, size_t argc, toad_value_t *args);
 int toad_initializer_uses_receiver(const toad_node_t *node);

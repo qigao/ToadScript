@@ -100,6 +100,7 @@ typedef struct {
     size_t trial_refs;
     toad_env_t *pending;
     toad_value_t *object;
+    toad_value_t *owner_class;
     toad_coroutine_t *generator;
     toad_write_path_t *writes; /* Non-owning, only on the capture root. */
     const toad_type_t *type_arguments;

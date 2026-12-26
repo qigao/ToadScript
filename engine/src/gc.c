@@ -181,6 +181,8 @@ static void visit_capture_edges(toad_env_t *scope, toad_env_t *root, uintptr_t t
         capture_visitor_t visitor = {root, tid, pending};
         visit_object_fields(*vars->object, visit_field_capture, &visitor);
     }
+    if (vars->owner_class)
+        visit_capture_value(vars->owner_class, root, tid, pending, 0);
     for (size_t i = 0, end = var_capacity(vars); i < end; ++i) {
         toad_var_entry_t *entry = (toad_var_entry_t *)var_at(vars, i);
         if (!entry) continue;
@@ -477,6 +479,9 @@ static size_t toad_env_retained_bytes_inner(const toad_env_t *env, toad_measure_
         visit_object_fields(*vars->object, count_field_bytes, &fields);
         total = toad_add_bytes_sat(total, fields.bytes);
     }
+    if (vars->owner_class)
+        total = toad_add_bytes_sat(total,
+                                   toad_value_retained_bytes_inner(vars->owner_class, seen, depth));
     for (size_t slot = 0; slot < var_capacity(vars); ++slot) {
         const toad_var_entry_t *entry =
             var_at(vars, slot);

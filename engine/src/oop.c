@@ -182,7 +182,7 @@ static toad_instance_t *new_script_instance(toad_env_t *env, toad_class_t *klass
         return instance;
     }
     toad_env_t *scope = toad_env_new_capture_scope(env);
-    if (scope && toad_env_bind_constant(scope, "@class", toad_val_class(klass))) {
+    if (scope && toad_env_retain_class(scope, klass)) {
         toad_instance_t *instance = toad_instance_create(klass, &scope->arena);
         if (instance && toad_env_attach_object(scope, toad_val_instance(instance)))
             return toad_bind_instance_types(instance, arguments, env) &&

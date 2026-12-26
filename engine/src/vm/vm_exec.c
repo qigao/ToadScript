@@ -1743,7 +1743,6 @@ static int vm_run_engine_inner(const toad_bc_chunk_t *root_chunk, toad_func_t *r
         if (VM_UNLIKELY(val.tag != TOAD_REG_NULL && !vm_reg_matches_prim(fb->prim, val)))
             goto fail_setfield_type;
         vm_write_scalar_value(fb->slot_val, val);
-        vm_write_scalar_value(fb->entry_val, val);
         if (*fb->entry_rev != UINT64_MAX) ++(*fb->entry_rev);
         if (VM_UNLIKELY(fb->is_cmeta_bool && fb->cmeta_bool_slot))
             *fb->cmeta_bool_slot = (val.tag == TOAD_REG_BOOL && val.u.b != 0);

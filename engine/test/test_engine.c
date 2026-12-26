@@ -3304,5 +3304,41 @@ suite("toad_grammar") {
 
             toad_value_destroy(&obj);
         }
+
+        it("handles OOP inline instance slots, heap growth past 4 fields, and class retention") {
+            toad_env_t env;
+            toad_env_init(&env);
+            char err[256] = {0};
+            const char *src =
+                "class Wide {\n"
+                "  f1: number;\n"
+                "  f2: boolean;\n"
+                "  f3: string;\n"
+                "  constructor(a: number) {\n"
+                "    this.f1 = a;\n"
+                "    this.f2 = true;\n"
+                "    this.f3 = 'ok';\n"
+                "    this.f4 = a + 1;\n"
+                "    this.f5 = a + 2;\n"
+                "    this.f6 = a + 3;\n"
+                "    this.f7 = 'tail';\n"
+                "  }\n"
+                "  total(): number {\n"
+                "    return this.f1 + this.f4 + this.f5 + this.f6 + (this.f2 ? 10 : 0);\n"
+                "  }\n"
+                "}\n"
+                "let inst = new Wide(5);\n"
+                "for (let i = 0; i < 4; i++) { inst.f1 = inst.f1 + 1; }\n"
+                "inst.total() + (inst.f3 === 'ok' && inst.f7 === 'tail' ? 1 : 0);\n";
+            toad_node_t *root = toad_parse(src, 0);
+            check_not_null(root);
+            check_equal(toad_validate(root, &env, err, sizeof(err)), 0);
+            toad_value_t r = toad_eval(root, &env);
+            check_equal(env.flow, toad_FLOW_NORMAL);
+            /* f1=9, f4=6, f5=7, f6=8, f2=true(+10), strings(+1) => 41 */
+            check_equal(r.type == TOAD_VAL_INTEGER ? (double)r.data.integer : r.data.number, 41.0);
+            toad_free(root);
+            toad_env_free(&env);
+        }
     }
 }

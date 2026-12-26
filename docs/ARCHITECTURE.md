@@ -554,4 +554,9 @@ clears `bytecode` to `NULL` so concurrent worker clones stay independent).
   - `engine/src/generator.c` adds a 16-slot direct-mapped `contains_yield` cache per generator,
     avoids full-struct `memset` on recycled frames/expressions, and short-circuits inline
     scalar clones.
+  - `engine/src/class.c` replaces each instance's per-object CSTL `hash_map_t` (`field_table_t`)
+    with an arena-allocated `instance_meta_t` that holds up to 4 field slots, usage flags,
+    CMeta projections, and per-slot revisions inline (growing to heap arrays only past 4 fields),
+    and `engine/src/oop.c`/`runtime.c`/`gc.c` retain an instance's owning class directly in
+    `toad_var_table_t::owner_class` rather than binding `"@class"` into a heap variable map.
 

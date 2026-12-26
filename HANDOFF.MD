@@ -29,6 +29,12 @@
     接入 `toad_seq_fast_begin/call/end`，支持只读函数借用对象/字符串实参，并在空 arena 时零拷贝移动返回自有对象。
   - `engine/src/generator.c`：每生成器 16 槽直映 `contains_yield` 缓存（消除递归复制 128B `toad_node_t`）、
     帧/表达式复用池去除整块 `memset`（~450–650B/次）与标量值直返快路径。
+  - `engine/src/class.c` + `oop.c` + `runtime.c` + `gc.c` + `vm_exec.c`：移除每实例 CSTL `hash_map_t`
+    （`field_table_t`），所有实例字段（含动态字段）统一以 `field_slots[]` 为唯一事实源，并在 arena 分配的
+    `instance_meta_t` 内联 4 槽（含 `slot_revisions` 与 CMeta 投影，超 4 字段时自动升级为堆数组）；
+    实例捕获作用域改用 `toad_var_table_t::owner_class` 直接持有类引用，彻底免去 `"@class"` 触发的每实例
+    `hash_map_t` 分配；`VM_OP_SETFIELD_IC` 省去双写 `entry_val`。（`Generic Factory (100 instances)`
+    `625.7 -> 322.2 us` 提速 **1.94×**，单实例峰值内存降 ~3.9 KB）。
 - **验证证据（Windows x64 LLVM-MinGW Clang 23.1.4）**：
   - `slate test --preset tests`：**63/63 通过**；`slate build --preset release`：通过（0 告警）；
   - `slate test --preset asan-tests`（12 个核心/OOP/AST/limits/task/worker 目标，`ASAN_OPTIONS=detect_leaks=0:halt_on_error=1`）：

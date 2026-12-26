@@ -111,18 +111,29 @@ typedef struct {
     toad_type_t *instance_types;
     toad_type_t *static_types;
     toad_type_t *contract;
-    /* A class borrows its definition. An instance owns a concrete argument
-     * list and the field and interface projections derived from it. */
+    /* A class borrows its definition. */
     toad_node_t *definition;
-    instance_types_t *specializations;
     toad_func_t *initializers;
     int may_have_callables;
     uint64_t field_sync_epoch;
-    /* Lazily allocated direct pointers into map entries by class field index;
-     * zeroed whenever hash_map_put inserts a new field and may rehash map. */
-    field_entry_t **slot_entries;
-    size_t slot_entry_cap;
 } field_table_t;
+
+/* Every instance field (declared or dynamic) is indexed in klass->instance_field_names
+ * and stored directly in instance->field_slots[]. Up to TOAD_INST_INLINE_SLOTS fields
+ * live inline inside the arena-allocated instance_meta_t with zero heap allocations. */
+enum { TOAD_INST_INLINE_SLOTS = 4 };
+typedef struct {
+    mem_buffer_t *storage;
+    instance_types_t *specializations;
+    uint64_t *slot_revisions;
+    int may_have_callables;
+    unsigned char heap_slots;
+    toad_value_t inline_slots[TOAD_INST_INLINE_SLOTS];
+    unsigned char inline_used[TOAD_INST_INLINE_SLOTS];
+    bool inline_bools[TOAD_INST_INLINE_SLOTS];
+    toad_cmeta_string_slot_t inline_strings[TOAD_INST_INLINE_SLOTS];
+    uint64_t inline_revs[TOAD_INST_INLINE_SLOTS];
+} instance_meta_t;
 
 /* Receiver-dependent fields borrow their declaring method scope. Wrap
  * the expression in a return node so its own annotation (for example,
@@ -158,8 +169,8 @@ static int callable_field_type(toad_value_type_t type) {
 int toad_callable_field(toad_class_t *klass, toad_instance_t *instance, const char *name,
                         toad_value_t *callee) {
     if (instance) {
-        const field_table_t *table = instance->fields;
-        if (!table || !table->may_have_callables || !toad_instance_get_field(instance, name, callee))
+        const instance_meta_t *meta = (const instance_meta_t *)instance->fields;
+        if (!meta || !meta->may_have_callables || !toad_instance_get_field(instance, name, callee))
             return 0;
     } else {
         toad_class_t *owner = klass;
@@ -183,8 +194,8 @@ toad_node_t *toad_class_type_definition(const toad_class_t *klass) {
 static const instance_types_t *instance_types_for(const toad_instance_t *instance,
                                                    const toad_class_t *owner) {
     if (!instance || !owner) return NULL;
-    const field_table_t *fields = instance->fields;
-    for (const instance_types_t *p = fields ? fields->specializations : NULL; p; p = p->next)
+    const instance_meta_t *meta = (const instance_meta_t *)instance->fields;
+    for (const instance_types_t *p = meta ? meta->specializations : NULL; p; p = p->next)
         if (p->owner == owner || (owner->type_id && p->owner->type_id == owner->type_id)) return p;
     return NULL;
 }
@@ -206,7 +217,7 @@ const toad_type_t *toad_instance_contract(const toad_instance_t *instance, const
 
 int toad_bind_instance_types(toad_instance_t *instance, const toad_type_t *arguments,
                              toad_env_t *env) {
-    field_table_t *fields = instance->fields;
+    instance_meta_t *meta = (instance_meta_t *)instance->fields;
     instance_types_t *head = NULL;
     toad_type_t *actuals = arguments ? toad_copy_type_arguments(arguments, env, instance->arena) : NULL;
     if (arguments && !actuals) goto fail;
@@ -242,7 +253,7 @@ int toad_bind_instance_types(toad_instance_t *instance, const toad_type_t *argum
         head = types;
         actuals = next;
     }
-    fields->specializations = head;
+    meta->specializations = head;
     return 1;
 fail:
     throw_error(env, NULL, "Cannot resolve or retain class type arguments for '%s'",
@@ -302,47 +313,62 @@ const toad_type_t *toad_member_type(const toad_class_t *owner, const toad_instan
     return class_field_type(owner, instance, name, !instance);
 }
 
-static field_table_t *object_fields(toad_value_t value) {
+mem_buffer_t *toad_object_storage(toad_value_t value) {
     if (value.type == TOAD_VAL_CLASS) {
         toad_class_t *klass = value.data.class_val.klass;
-        return klass ? klass->static_fields : NULL;
+        field_table_t *fields = klass ? (field_table_t *)klass->static_fields : NULL;
+        return fields ? fields->storage : NULL;
     }
     toad_instance_t *instance = value.type == TOAD_VAL_BOUND_METHOD
         ? value.data.bound_method_val.instance
         : value.type == TOAD_VAL_INSTANCE ? value.data.instance_val.instance : NULL;
-    return instance ? instance->fields : NULL;
-}
-
-mem_buffer_t *toad_object_storage(toad_value_t value) {
-    field_table_t *fields = object_fields(value);
-    return fields ? fields->storage : NULL;
+    instance_meta_t *meta = instance ? (instance_meta_t *)instance->fields : NULL;
+    return meta ? meta->storage : NULL;
 }
 
 void toad_object_set_storage(toad_value_t value, mem_buffer_t *storage) {
-    object_fields(value)->storage = storage;
+    if (value.type == TOAD_VAL_CLASS) {
+        toad_class_t *klass = value.data.class_val.klass;
+        if (klass && klass->static_fields)
+            ((field_table_t *)klass->static_fields)->storage = storage;
+        return;
+    }
+    toad_instance_t *instance = value.type == TOAD_VAL_BOUND_METHOD
+        ? value.data.bound_method_val.instance
+        : value.type == TOAD_VAL_INSTANCE ? value.data.instance_val.instance : NULL;
+    if (instance && instance->fields)
+        ((instance_meta_t *)instance->fields)->storage = storage;
 }
 
-/* Count storage outside the owning scope's arena. Field slots project
- * the table values and never own a second copy of a nested container. */
+/* Count storage outside the owning scope's arena. Inline slots live in
+ * the arena; heap-grown slot arrays and owned CMeta string buffers do not. */
 static size_t add_storage(size_t total, size_t count, size_t stride) {
     if (stride && count > (SIZE_MAX - total) / stride) return SIZE_MAX;
     return total + count * stride;
 }
 
 size_t toad_object_storage_bytes(toad_value_t value) {
-    field_table_t *fields = object_fields(value);
-    if (!fields) return 0;
-    size_t bytes = add_storage(sizeof(*fields), 1, toad_table_storage_bytes(&fields->map));
     if (value.type == TOAD_VAL_INSTANCE) {
         toad_instance_t *obj = value.data.instance_val.instance;
-        size_t stride = sizeof(*obj->field_slots) + sizeof(*obj->field_slot_used) +
-                        sizeof(*obj->cmeta_bool_slots) + sizeof(*obj->cmeta_string_slots);
-        bytes = add_storage(bytes, obj->field_slot_capacity, stride);
+        instance_meta_t *meta = obj ? (instance_meta_t *)obj->fields : NULL;
+        if (!meta) return 0;
+        size_t bytes = 0;
+        if (meta->heap_slots) {
+            size_t stride = sizeof(*obj->field_slots) + sizeof(*obj->field_slot_used) +
+                            sizeof(*obj->cmeta_bool_slots) + sizeof(*obj->cmeta_string_slots) +
+                            sizeof(*meta->slot_revisions);
+            bytes = add_storage(bytes, obj->field_slot_capacity, stride);
+        }
         for (size_t i = 0; i < obj->field_slot_count; ++i)
-            if (obj->cmeta_string_slots[i].owned)
+            if (obj->cmeta_string_slots && obj->cmeta_string_slots[i].owned)
                 bytes = add_storage(bytes, obj->cmeta_string_slots[i].length, 1);
-    } else if (value.type == TOAD_VAL_CLASS) {
+        return bytes;
+    }
+    if (value.type == TOAD_VAL_CLASS) {
         toad_class_t *k = value.data.class_val.klass;
+        field_table_t *fields = k ? (field_table_t *)k->static_fields : NULL;
+        if (!fields) return 0;
+        size_t bytes = add_storage(sizeof(*fields), 1, toad_table_storage_bytes(&fields->map));
         method_table_t *tables[] = {k->constructors, k->methods, k->static_methods, k->abstract_methods};
         for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); ++i) {
             if (!tables[i]) continue;
@@ -354,8 +380,9 @@ size_t toad_object_storage_bytes(toad_value_t value) {
                         sizeof(*k->instance_field_defaults) + sizeof(*k->instance_field_has_default);
         bytes = add_storage(bytes, k->instance_field_capacity, stride);
         bytes = add_storage(bytes, k->interface_capacity, sizeof(*k->interfaces));
+        return bytes;
     }
-    return bytes;
+    return 0;
 }
 
 typedef enum { TABLE_FIND, TABLE_INSERT, TABLE_REPLACE, TABLE_DELETE } table_operation_t;
@@ -1254,57 +1281,85 @@ static int class_ensure_instance_field(toad_class_t *klass, const char *name,
 }
 
 static int instance_ensure_slot_capacity(toad_instance_t *instance, size_t needed) {
-    if (!instance) return 0;
+    if (!instance || !instance->fields) return 0;
     if (needed <= instance->field_slot_capacity) return 1;
 
-    size_t new_capacity = instance->field_slot_capacity > 0 ? instance->field_slot_capacity : 8;
+    instance_meta_t *meta = (instance_meta_t *)instance->fields;
+    size_t old_capacity = instance->field_slot_capacity;
+    size_t new_capacity = old_capacity > 0 ? old_capacity : 8;
     while (new_capacity < needed) {
         if (new_capacity > SIZE_MAX / 2) return 0;
         new_capacity *= 2;
     }
     if (new_capacity > SIZE_MAX / sizeof(toad_value_t) ||
-        new_capacity > SIZE_MAX / sizeof(toad_cmeta_string_slot_t)) return 0;
-
-    toad_value_t *new_slots =
-        (toad_value_t *)realloc(instance->field_slots, new_capacity * sizeof(*new_slots));
-    if (!new_slots) return 0;
-
-    unsigned char *new_used =
-        (unsigned char *)realloc(instance->field_slot_used, new_capacity * sizeof(*new_used));
-    if (!new_used) {
-        instance->field_slots = new_slots;
+        new_capacity > SIZE_MAX / sizeof(toad_cmeta_string_slot_t) ||
+        new_capacity > SIZE_MAX / sizeof(uint64_t))
         return 0;
-    }
 
-    bool *new_bools =
-        (bool *)realloc(instance->cmeta_bool_slots, new_capacity * sizeof(*new_bools));
-    if (!new_bools) {
-        instance->field_slots = new_slots;
-        instance->field_slot_used = new_used;
-        return 0;
-    }
+    toad_value_t *new_slots;
+    unsigned char *new_used;
+    bool *new_bools;
+    toad_cmeta_string_slot_t *new_strings;
+    uint64_t *new_revs;
 
-    toad_cmeta_string_slot_t *new_strings =
-        (toad_cmeta_string_slot_t *)realloc(
-            instance->cmeta_string_slots, new_capacity * sizeof(*new_strings));
-    if (!new_strings) {
+    if (!meta->heap_slots) {
+        new_slots = (toad_value_t *)malloc(new_capacity * sizeof(*new_slots));
+        new_used = (unsigned char *)malloc(new_capacity * sizeof(*new_used));
+        new_bools = (bool *)malloc(new_capacity * sizeof(*new_bools));
+        new_strings = (toad_cmeta_string_slot_t *)malloc(new_capacity * sizeof(*new_strings));
+        new_revs = (uint64_t *)malloc(new_capacity * sizeof(*new_revs));
+        if (!new_slots || !new_used || !new_bools || !new_strings || !new_revs) {
+            free(new_slots);
+            free(new_used);
+            free(new_bools);
+            free(new_strings);
+            free(new_revs);
+            return 0;
+        }
+        if (old_capacity > 0) {
+            memcpy(new_slots, instance->field_slots, old_capacity * sizeof(*new_slots));
+            memcpy(new_used, instance->field_slot_used, old_capacity * sizeof(*new_used));
+            memcpy(new_bools, instance->cmeta_bool_slots, old_capacity * sizeof(*new_bools));
+            memcpy(new_strings, instance->cmeta_string_slots, old_capacity * sizeof(*new_strings));
+            memcpy(new_revs, meta->slot_revisions, old_capacity * sizeof(*new_revs));
+        }
+        meta->heap_slots = 1;
+    } else {
+        new_slots = (toad_value_t *)realloc(instance->field_slots, new_capacity * sizeof(*new_slots));
+        if (!new_slots) return 0;
         instance->field_slots = new_slots;
+
+        new_used = (unsigned char *)realloc(instance->field_slot_used, new_capacity * sizeof(*new_used));
+        if (!new_used) return 0;
         instance->field_slot_used = new_used;
+
+        new_bools = (bool *)realloc(instance->cmeta_bool_slots, new_capacity * sizeof(*new_bools));
+        if (!new_bools) return 0;
         instance->cmeta_bool_slots = new_bools;
-        return 0;
+
+        new_strings = (toad_cmeta_string_slot_t *)realloc(
+            instance->cmeta_string_slots, new_capacity * sizeof(*new_strings));
+        if (!new_strings) return 0;
+        instance->cmeta_string_slots = new_strings;
+
+        new_revs = (uint64_t *)realloc(meta->slot_revisions, new_capacity * sizeof(*new_revs));
+        if (!new_revs) return 0;
+        meta->slot_revisions = new_revs;
     }
 
-    for (size_t i = instance->field_slot_capacity; i < new_capacity; ++i) {
+    for (size_t i = old_capacity; i < new_capacity; ++i) {
         memset(&new_slots[i], 0, sizeof(new_slots[i]));
         new_used[i] = 0;
         new_bools[i] = false;
         memset(&new_strings[i], 0, sizeof(new_strings[i]));
+        new_revs[i] = 0;
     }
 
     instance->field_slots = new_slots;
     instance->field_slot_used = new_used;
     instance->cmeta_bool_slots = new_bools;
     instance->cmeta_string_slots = new_strings;
+    meta->slot_revisions = new_revs;
     instance->field_slot_capacity = new_capacity;
     return 1;
 }
@@ -2108,20 +2163,32 @@ toad_func_t *toad_class_lookup_method_typed(
  * can acquire a new owner even when the two revision numbers coincide. */
 uint64_t toad_read_field_revision(toad_value_t receiver, const char *name,
                                   toad_value_t *value, const void **owner) {
-    int instance = receiver.type == TOAD_VAL_INSTANCE;
-    toad_class_t *klass = instance ? NULL : receiver.data.class_val.klass;
-    do {
-        field_table_t *fields = instance ? receiver.data.instance_val.instance->fields :
-                                          klass->static_fields;
+    if (receiver.type == TOAD_VAL_INSTANCE) {
+        toad_instance_t *inst = receiver.data.instance_val.instance;
+        instance_meta_t *meta = inst ? (instance_meta_t *)inst->fields : NULL;
+        size_t index = 0;
+        if (inst && meta && inst->klass &&
+            class_find_instance_field_index(inst->klass, name, &index) &&
+            index < inst->field_slot_count && inst->field_slot_used &&
+            inst->field_slot_used[index]) {
+            *value = toad_value_borrow(inst->field_slots[index]);
+            *owner = meta;
+            return meta->slot_revisions[index];
+        }
+        *owner = NULL;
+        return 0;
+    }
+    toad_class_t *klass = receiver.data.class_val.klass;
+    while (klass) {
+        field_table_t *fields = klass->static_fields;
         field_entry_t *entry = fields ? hash_map_get(&fields->map, &name) : NULL;
         if (entry) {
             *value = toad_value_borrow(entry->value);
             *owner = fields;
             return entry->revision;
         }
-        if (instance) break;
         klass = klass->prototype;
-    } while (klass);
+    }
     *owner = NULL;
     return 0;
 }
@@ -2671,27 +2738,34 @@ toad_instance_t *toad_instance_create(
     toad_instance_t *instance = (toad_instance_t *)mem_alloc(arena, sizeof(toad_instance_t));
     if (!instance) return NULL;
 
+    instance_meta_t *meta = (instance_meta_t *)mem_alloc(arena, sizeof(instance_meta_t));
+    if (!meta) return NULL;
+
+    meta->storage = NULL;
+    meta->specializations = NULL;
+    meta->slot_revisions = meta->inline_revs;
+    meta->may_have_callables = 0;
+    meta->heap_slots = 0;
+    memset(meta->inline_used, 0, sizeof(meta->inline_used));
+    memset(meta->inline_bools, 0, sizeof(meta->inline_bools));
+    memset(meta->inline_strings, 0, sizeof(meta->inline_strings));
+    memset(meta->inline_revs, 0, sizeof(meta->inline_revs));
+
     instance->klass = klass;
     instance->arena = arena;
-    instance->field_slots = NULL;
-    instance->field_slot_used = NULL;
-    instance->cmeta_bool_slots = NULL;
-    instance->cmeta_string_slots = NULL;
+    instance->fields = meta;
+    instance->field_slots = meta->inline_slots;
+    instance->field_slot_used = meta->inline_used;
+    instance->cmeta_bool_slots = meta->inline_bools;
+    instance->cmeta_string_slots = meta->inline_strings;
     instance->field_slot_count = 0;
-    instance->field_slot_capacity = 0;
+    instance->field_slot_capacity = TOAD_INST_INLINE_SLOTS;
     instance->field_version = 1;
 
-    // Instance-owned raw CSTL table; field names are arena-owned.
-    field_table_t *fields_htab = field_table_new(SIZE_MAX);
-
-    if (!fields_htab) {
-        return NULL;
-    }
-
-    instance->fields = fields_htab;
-
     if (klass->instance_field_count > 0) {
-        if (!instance_ensure_slot_capacity(instance, klass->instance_field_count)) goto fail;
+        if (klass->instance_field_count > TOAD_INST_INLINE_SLOTS &&
+            !instance_ensure_slot_capacity(instance, klass->instance_field_count))
+            goto fail;
         for (size_t i = 0; i < klass->instance_field_count; ++i) {
             if (!klass->instance_field_names[i]) continue;
             toad_value_t value;
@@ -2702,7 +2776,11 @@ toad_instance_t *toad_instance_create(
                 memset(&value, 0, sizeof(value));
                 value.type = TOAD_VAL_NULL;
             }
-            if (!toad_instance_set_field_checked(instance, klass->instance_field_names[i], value, NULL, 0))
+            const char *declared_type = klass->instance_field_types
+                                            ? klass->instance_field_types[i] : NULL;
+            if (!toad_instance_set_field_at_checked(
+                    instance, i, 1, klass->instance_field_names[i], declared_type,
+                    value, NULL, 0))
                 goto fail;
         }
     }
@@ -2726,20 +2804,6 @@ int toad_instance_get_field(
         *out_value = toad_value_borrow(instance->field_slots[index]);
         return 1;
     }
-
-    if (!instance->fields) return 0;
-
-    field_table_t *htab = instance->fields;
-
-    field_entry_t search;
-    field_entry_t result;
-    search.name = (char *)name;
-
-    if (field_table_apply(htab, search, TABLE_FIND, &result)) {
-        *out_value = toad_value_borrow(result.value);
-        return 1;
-    }
-
     return 0;
 }
 
@@ -2771,13 +2835,7 @@ int toad_instance_get_field_with_access(
         }
         return 1;
     }
-
-    if (!toad_instance_get_field(instance, name, out_value)) return 0;
-    if (out_access || out_owner) {
-        int access = toad_class_get_instance_field_access(klass, name, out_owner);
-        if (out_access) *out_access = access;
-    }
-    return 1;
+    return 0;
 }
 
 toad_value_t *toad_instance_get_field_slot(
@@ -2792,9 +2850,7 @@ toad_value_t *toad_instance_get_field_slot(
         instance->field_slot_used && instance->field_slot_used[index]) {
         return &instance->field_slots[index];
     }
-
-    if (!instance->fields) return NULL;
-    return field_table_find_slot(instance->fields, name);
+    return NULL;
 }
 
 static int store_instance_field_at(toad_instance_t *instance, size_t index, int has_index,
@@ -2811,53 +2867,26 @@ static int store_instance_field_at(toad_instance_t *instance, size_t index, int 
     }
     if (!instance_ensure_slot_capacity(instance, index + 1)) goto fail;
 
-    field_table_t *fields = instance->fields;
-    field_entry_t *slot = (index < fields->slot_entry_cap) ? fields->slot_entries[index] : NULL;
-    int cache_hit = slot != NULL;
-    if (!slot) slot = hash_map_get(&fields->map, &name);
-    if (slot) {
-        if (slot->revision == UINT64_MAX) goto fail;
-        toad_value_t old = slot->value;
-        slot->value = stored;
-        ++slot->revision;
+    instance_meta_t *meta = (instance_meta_t *)instance->fields;
+    if (instance->field_slot_used[index]) {
+        if (meta->slot_revisions[index] == UINT64_MAX) goto fail;
+        toad_value_t old = instance->field_slots[index];
+        instance->field_slots[index] = stored;
+        ++meta->slot_revisions[index];
         if (old.type != TOAD_VAL_INTEGER && old.type != TOAD_VAL_NUMBER &&
             old.type != TOAD_VAL_BOOL && old.type != TOAD_VAL_NULL)
             toad_value_destroy(&old);
-        if (!cache_hit) {
-            if (index >= fields->slot_entry_cap) {
-                size_t new_cap = instance->field_slot_capacity > index
-                                     ? instance->field_slot_capacity
-                                     : index + 1;
-                field_entry_t **grown = (field_entry_t **)realloc(
-                    fields->slot_entries, new_cap * sizeof(*grown));
-                if (grown) {
-                    memset(grown + fields->slot_entry_cap, 0,
-                           (new_cap - fields->slot_entry_cap) * sizeof(*grown));
-                    fields->slot_entries = grown;
-                    fields->slot_entry_cap = new_cap;
-                }
-            }
-            if (index < fields->slot_entry_cap) fields->slot_entries[index] = slot;
-        }
     } else {
         if (instance->field_version == UINT64_MAX) goto fail;
-        field_entry_t entry = {
-            .revision = 1,
-            .name = class_copy_string(instance->arena, name),
-            .value = stored, .access_level = TOAD_ACCESS_PUBLIC, .owner_class = instance->klass
-        };
-        if (!entry.name || hash_map_put(&fields->map, &entry.name, &entry) != STL_OK) goto fail;
-        if (fields->slot_entries)
-            memset(fields->slot_entries, 0,
-                   fields->slot_entry_cap * sizeof(*fields->slot_entries));
+        instance->field_slots[index] = stored;
+        instance->field_slot_used[index] = 1;
+        meta->slot_revisions[index] = 1;
+        if (index >= instance->field_slot_count) instance->field_slot_count = index + 1;
         ++instance->field_version;
     }
     /* Commit projections only once the owning field is installed. No
      * fallible operations may follow this point. */
-    if (!is_scalar && callable_field_type(stored.type)) fields->may_have_callables = 1;
-    instance->field_slots[index] = stored;
-    instance->field_slot_used[index] = 1;
-    if (index >= instance->field_slot_count) instance->field_slot_count = index + 1;
+    if (!is_scalar && callable_field_type(stored.type)) meta->may_have_callables = 1;
     instance->cmeta_bool_slots[index] = stored.type == TOAD_VAL_BOOL && stored.data.boolean &&
         declared_type && (!strcmp(declared_type, "bool") || !strcmp(declared_type, "boolean"));
     toad_cmeta_string_slot_t *projection = &instance->cmeta_string_slots[index];
@@ -2971,15 +3000,11 @@ void toad_instance_foreach_field(
     toad_instance_field_visitor_t visitor,
     void *user_data)
 {
-    if (!instance || !instance->fields || !visitor) return;
+    if (!instance || !instance->field_slots || !instance->field_slot_used || !visitor) return;
 
-    field_table_t *htab = instance->fields;
-    size_t bound = hash_map_capacity(&htab->map);
-
-    for (size_t i = 0; i < bound; ++i) {
-        field_entry_t *item = hash_map_value_at(&htab->map, i);
-        if (item) {
-            visitor(&item->value, user_data);
+    for (size_t i = 0; i < instance->field_slot_count; ++i) {
+        if (instance->field_slot_used[i]) {
+            visitor(&instance->field_slots[i], user_data);
         }
     }
 }
@@ -2989,15 +3014,18 @@ void toad_instance_foreach_named_field(
     toad_instance_named_field_visitor_t visitor,
     void *user_data)
 {
-    if (!instance || !instance->fields || !visitor) return;
+    if (!instance || !instance->klass || !instance->field_slots ||
+        !instance->field_slot_used || !visitor)
+        return;
 
-    field_table_t *htab = instance->fields;
-    size_t bound = hash_map_capacity(&htab->map);
-
-    for (size_t i = 0; i < bound; ++i) {
-        field_entry_t *item = hash_map_value_at(&htab->map, i);
-        if (item) {
-            visitor(item->name, &item->value, user_data);
+    toad_class_t *klass = instance->klass;
+    size_t limit = instance->field_slot_count < klass->instance_field_count
+                       ? instance->field_slot_count
+                       : klass->instance_field_count;
+    for (size_t i = 0; i < limit; ++i) {
+        if (instance->field_slot_used[i] && klass->instance_field_names &&
+            klass->instance_field_names[i]) {
+            visitor(klass->instance_field_names[i], &instance->field_slots[i], user_data);
         }
     }
 }
@@ -3068,18 +3096,11 @@ int toad_instance_of(
 void toad_instance_destroy(toad_instance_t *instance) {
     if (!instance) return;
 
-    // Free hash table
-    if (instance->fields) {
-        field_table_t *fields_htab = instance->fields;
-        for (size_t i = 0; i < hash_map_capacity(&fields_htab->map); ++i) {
-            field_entry_t *item = hash_map_value_at(&fields_htab->map, i);
-            if (item)
-                toad_value_destroy(&item->value);
+    if (instance->field_slots && instance->field_slot_used) {
+        for (size_t i = 0; i < instance->field_slot_count; ++i) {
+            if (instance->field_slot_used[i])
+                toad_value_destroy(&instance->field_slots[i]);
         }
-        free(fields_htab->slot_entries);
-        fields_htab->slot_entries = NULL;
-        fields_htab->slot_entry_cap = 0;
-        field_table_destroy(&fields_htab);
     }
     if (instance->cmeta_string_slots) {
         for (size_t i = 0; i < instance->field_slot_capacity; ++i) {
@@ -3087,10 +3108,17 @@ void toad_instance_destroy(toad_instance_t *instance) {
                 free(instance->cmeta_string_slots[i].data);
         }
     }
-    free(instance->field_slots);
-    free(instance->field_slot_used);
-    free(instance->cmeta_bool_slots);
-    free(instance->cmeta_string_slots);
+    instance_meta_t *meta = (instance_meta_t *)instance->fields;
+    if (meta && meta->heap_slots) {
+        free(instance->field_slots);
+        free(instance->field_slot_used);
+        free(instance->cmeta_bool_slots);
+        free(instance->cmeta_string_slots);
+        free(meta->slot_revisions);
+        meta->slot_revisions = NULL;
+        meta->heap_slots = 0;
+    }
+    instance->fields = NULL;
     instance->field_slots = NULL;
     instance->field_slot_used = NULL;
     instance->cmeta_bool_slots = NULL;
@@ -3098,7 +3126,7 @@ void toad_instance_destroy(toad_instance_t *instance) {
     instance->field_slot_count = 0;
     instance->field_slot_capacity = 0;
 
-    // Note: instance itself is arena-allocated
+    // Note: instance and instance_meta_t are arena-allocated
 }
 
 static int vm_classify_field_declared_type(const char *declared_type, uint8_t *out_prim) {
@@ -3167,38 +3195,19 @@ int toad_instance_bind_vm_scalar_field(
         return 0;
 
     uint8_t prim = 0;
-    field_entry_t *entry = NULL;
+    instance_meta_t *meta = (instance_meta_t *)instance->fields;
+    uint64_t *rev_ptr = NULL;
     if (for_write) {
         if (toad_member_type(owner ? owner : klass, instance, name) != NULL) return 0;
         if (!vm_classify_field_declared_type(declared_type, &prim)) return 0;
         if (instance->cmeta_string_slots && instance->cmeta_string_slots[index].data)
             return 0;
-        field_table_t *fields = (field_table_t *)instance->fields;
-        if (index < fields->slot_entry_cap) entry = fields->slot_entries[index];
-        if (!entry) {
-            entry = hash_map_get(&fields->map, &name);
-            if (!entry) return 0;
-            if (index >= fields->slot_entry_cap) {
-                size_t new_cap = instance->field_slot_capacity > index
-                                     ? instance->field_slot_capacity
-                                     : index + 1;
-                field_entry_t **grown = (field_entry_t **)realloc(
-                    fields->slot_entries, new_cap * sizeof(*grown));
-                if (grown) {
-                    memset(grown + fields->slot_entry_cap, 0,
-                           (new_cap - fields->slot_entry_cap) * sizeof(*grown));
-                    fields->slot_entries = grown;
-                    fields->slot_entry_cap = new_cap;
-                }
-            }
-            if (index < fields->slot_entry_cap) fields->slot_entries[index] = entry;
-        }
-        if (entry->revision == UINT64_MAX) return 0;
+        rev_ptr = &meta->slot_revisions[index];
+        if (*rev_ptr == UINT64_MAX) return 0;
     }
 
     out->slot_val = &instance->field_slots[index];
-    out->entry_val = entry ? &entry->value : NULL;
-    out->entry_rev = entry ? &entry->revision : NULL;
+    out->entry_rev = rev_ptr;
     out->cmeta_bool_slot = instance->cmeta_bool_slots ? &instance->cmeta_bool_slots[index] : NULL;
     out->declared_type = declared_type;
     out->is_cmeta_bool = (uint8_t)(declared_type &&
