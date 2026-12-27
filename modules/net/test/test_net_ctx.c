@@ -203,5 +203,14 @@ spec("net_ctx") {
         it("returns NULL task token outside managed tasks") {
             check_null(toad_script_current_task_token());
         }
+
+        it("fails fast on http.fetch when called on bare toad_env_t without event loop") {
+            toad_value_t arg = toad_val_str(vstr_from_cstr("http://127.0.0.1:1/test"));
+            toad_value_t res = toad_call_internal("http.fetch", 1u, &arg, &env);
+            check_equal(res.type, TOAD_VAL_NULL);
+            check_equal(env.flow, toad_FLOW_THROW);
+            check_contains(env.error_msg, "event loop");
+            toad_value_destroy(&res);
+        }
     }
 }

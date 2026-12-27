@@ -20,11 +20,19 @@ typedef struct net_ws_task_connection_s {
     chttp_websocket_client    *client;
 } net_ws_task_connection_t;
 
+typedef struct net_async_driver_s net_async_driver_t;
+typedef struct net_http_server_registry_s net_http_server_registry_t;
+typedef struct net_ws_async_registry_s net_ws_async_registry_t;
+
 typedef struct net_ctx_s {
     /* CHTTP is sequential and caller-driven. The context owns its one
-     * requests client and bounded WebSocket clients. */
+     * requests client, bounded WebSocket clients, lazy async HTTP driver,
+     * bounded async HTTP server registry, and bounded async WebSocket registry. */
     chttp_client *client;
     chttp_websocket_client *ws_client;
+    net_async_driver_t *async_driver;
+    net_http_server_registry_t *server_registry;
+    net_ws_async_registry_t *ws_async_registry;
     net_ws_task_connection_t ws_task_connections[NET_WS_TASK_CONNECTION_CAPACITY];
     size_t ws_task_connection_count;
     char           error_msg[256];

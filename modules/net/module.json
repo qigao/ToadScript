@@ -5,10 +5,10 @@
       "kind": "cmeta_plugin",
       "outputPrefix": "",
       "sources": {
-        "files": ["src/mod_http.c", "src/net_plugin.c"]
+        "files": ["src/mod_http.c", "src/mod_http_async.c", "src/mod_http_server.c", "src/mod_ws_async.c", "src/net_plugin.c"]
       },
       "public": {
-        "deps": ["toad_engine", "chttp_client", "data_bind", "json_parser", "toad_script"],
+        "deps": ["toad_engine", "chttp_client", "chttp_app", "chttp_server", "cmeta_cmeta", "data_bind", "json_parser", "toad_script"],
         "includeDirs": ["include"]
       },
       "private": {
@@ -40,10 +40,10 @@
       "kind": "static",
       "testOnly": true,
       "sources": {
-        "files": ["src/mod_http.c", "src/net_plugin.c"]
+        "files": ["src/mod_http.c", "src/mod_http_async.c", "src/mod_http_server.c", "src/mod_ws_async.c", "src/net_plugin.c"]
       },
       "public": {
-        "deps": ["toad_engine", "chttp_client", "data_bind", "json_parser", "toad_script"],
+        "deps": ["toad_engine", "chttp_client", "chttp_app", "chttp_server", "cmeta_cmeta", "data_bind", "json_parser", "toad_script"],
         "includeDirs": ["include"]
       },
       "private": {

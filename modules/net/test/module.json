@@ -28,6 +28,66 @@
       "test": {
         "name": "test_net_ctx"
       }
+    },
+    "test_http_async": {
+      "kind": "executable",
+      "testOnly": true,
+      "when": {
+        "native": true
+      },
+      "sources": {
+        "files": ["test_http_async.c"]
+      },
+      "private": {
+        "deps": ["tinytest", "toad_script", "toad_engine", "chttp_app", "chttp_server", "cmeta_cmeta", "salts"],
+        "defines": {
+          "TOAD_SCRIPT_USE_SHARED": null
+        }
+      },
+      "runtimeDeps": ["net"],
+      "variants": [
+        {
+          "when": {
+            "os": "android"
+          },
+          "private": {
+            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+          }
+        }
+      ],
+      "test": {
+        "name": "test_http_async"
+      }
+    },
+    "test_http_server": {
+      "kind": "executable",
+      "testOnly": true,
+      "when": {
+        "native": true
+      },
+      "sources": {
+        "files": ["test_http_server.c"]
+      },
+      "private": {
+        "deps": ["tinytest", "toad_script", "toad_engine", "salts"],
+        "defines": {
+          "TOAD_SCRIPT_USE_SHARED": null
+        }
+      },
+      "runtimeDeps": ["net"],
+      "variants": [
+        {
+          "when": {
+            "os": "android"
+          },
+          "private": {
+            "linkFlags": ["-Wl,-z,max-page-size=16384"]
+          }
+        }
+      ],
+      "test": {
+        "name": "test_http_server"
+      }
     }
   }
 }

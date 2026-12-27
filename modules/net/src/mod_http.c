@@ -2,7 +2,7 @@
  * @file mod_http.c
  * @brief HTTP and WebSocket module: http.* and ws.* for Toad.
  */
-#include "net_ctx.h"
+#include "net_internal.h"
 #include <toad/script.h>
 #include <toad/module.h>
 #include <json_parser.h>
@@ -18,7 +18,7 @@
 
 /* == Lifecycle ============================================================ */
 
-static native_io_backend_kind net_io_backend(void) {
+native_io_backend_kind net_internal_io_backend(void) {
 #if defined(_WIN32)
   return NATIVE_IO_BACKEND_IOCP;
 #elif defined(__linux__)
@@ -26,6 +26,10 @@ static native_io_backend_kind net_io_backend(void) {
 #else
   return NATIVE_IO_BACKEND_KQUEUE;
 #endif
+}
+
+static native_io_backend_kind net_io_backend(void) {
+  return net_internal_io_backend();
 }
 
 static cnet_client_config net_client_network_config(size_t connection_capacity) {
@@ -94,6 +98,18 @@ void net_ctx_destroy(void *p) {
   net_ctx_t *ctx = (net_ctx_t *)p;
   size_t i;
   if (!ctx) return;
+  if (ctx->ws_async_registry) {
+    net_ws_async_registry_destroy(ctx->ws_async_registry);
+    ctx->ws_async_registry = NULL;
+  }
+  if (ctx->server_registry) {
+    net_server_registry_destroy(ctx->server_registry);
+    ctx->server_registry = NULL;
+  }
+  if (ctx->async_driver) {
+    net_async_driver_destroy(ctx->async_driver);
+    ctx->async_driver = NULL;
+  }
   if (ctx->client) {
     /* The void module unload contract cannot transfer a failed drain to a
      * caller. Never free a live client or return permission to unload its DSO. */
@@ -116,14 +132,16 @@ void net_ctx_destroy(void *p) {
 
 /* == Helpers ============================================================== */
 
-static toad_value_t net_null_value(void) {
+toad_value_t net_internal_null_value(void) {
   toad_value_t value;
   memset(&value, 0, sizeof(value));
   value.type = TOAD_VAL_NULL;
   return value;
 }
 
-static toad_value_t net_make_string_value(toad_env_t *env, const char *data, size_t len) {
+static toad_value_t net_null_value(void) { return net_internal_null_value(); }
+
+toad_value_t net_internal_make_string_value(toad_env_t *env, const char *data, size_t len) {
   toad_value_t value;
   toad_value_t borrowed = toad_val_str(vstr_from_buf(data ? data : "", len));
   if (!env || (!data && len != 0)) return NET_ZERO;
@@ -137,6 +155,10 @@ static toad_value_t net_make_string_value(toad_env_t *env, const char *data, siz
   if (toad_value_copy_to_env(borrowed, env, &value) != 0)
     return NET_ZERO;
   return value;
+}
+
+static toad_value_t net_make_string_value(toad_env_t *env, const char *data, size_t len) {
+  return net_internal_make_string_value(env, data, len);
 }
 
 static toad_value_t copy_response_body(const chttp_response *resp, toad_env_t *env) {
@@ -276,7 +298,7 @@ static int net_truthy_value(const toad_value_t *value, int *out) {
   }
 }
 
-static toad_value_t net_json_to_toad_value(http_ud_t *ud, const json_value_t *value) {
+toad_value_t net_internal_json_to_toad_value(toad_env_t *env, const json_value_t *value) {
   size_t i;
 
   if (!value) return net_null_value();
@@ -289,12 +311,12 @@ static toad_value_t net_json_to_toad_value(http_ud_t *ud, const json_value_t *va
     case JSON_NUMBER:
       return toad_val_num(json_number(value));
     case JSON_STRING:
-      return net_make_string_value(ud->env, json_string(value), json_string_len(value));
+      return net_make_string_value(env, json_string(value), json_string_len(value));
     case JSON_ARRAY: {
       toad_value_t list = toad_val_list_empty();
       size_t count = json_array_size(value);
       for (i = 0; i < count; i++) {
-        toad_value_t item = net_json_to_toad_value(ud, json_array_get(value, i));
+        toad_value_t item = net_internal_json_to_toad_value(env, json_array_get(value, i));
         (void)toad_list_push(&list, item);
         toad_value_destroy(&item);
       }
@@ -305,7 +327,7 @@ static toad_value_t net_json_to_toad_value(http_ud_t *ud, const json_value_t *va
       size_t count = json_object_size(value);
       for (i = 0; i < count; i++) {
         const char *key = json_object_key(value, i);
-        toad_value_t item = net_json_to_toad_value(ud, json_object_value(value, i));
+        toad_value_t item = net_internal_json_to_toad_value(env, json_object_value(value, i));
         toad_map_set(&map, key ? key : "", item);
         toad_value_destroy(&item);
       }
@@ -314,6 +336,10 @@ static toad_value_t net_json_to_toad_value(http_ud_t *ud, const json_value_t *va
     default:
       return net_null_value();
   }
+}
+
+static toad_value_t net_json_to_toad_value(http_ud_t *ud, const json_value_t *value) {
+  return net_internal_json_to_toad_value(ud ? ud->env : NULL, value);
 }
 
 static toad_value_t net_response_headers_map(http_ud_t *ud, const chttp_response *resp) {
@@ -415,7 +441,7 @@ static int net_build_request_headers(http_ud_t *ud, const toad_value_t *headers_
 
   *items_out = NULL;
   *count_out = 0;
-  if (!headers_map || headers_map->type != TOAD_VAL_MAP) return 1;
+  if (!headers_map || !toad_value_is_object_like(headers_map)) return 1;
 
   it = toad_map_iter_begin(headers_map);
   while (toad_map_iter_next(&it, &key, &value)) {
@@ -439,16 +465,6 @@ static int net_build_request_headers(http_ud_t *ud, const toad_value_t *headers_
   *count_out = idx;
   return 1;
 }
-
-typedef struct net_http_request_config_s {
-  chttp_protocol protocol;
-  uint32_t timeout_ms;
-  chttp_header *headers;
-  size_t header_count;
-  const char *basic_user;
-  const char *basic_pass;
-  const char *bearer_token;
-} net_http_request_config_t;
 
 #define NET_MAX_EXACT_INTEGER 9007199254740991.0
 
@@ -485,8 +501,8 @@ static int net_http_transport_value(const toad_value_t *value, chttp_protocol *o
   return 0;
 }
 
-static int net_parse_request_options(http_ud_t *ud, const toad_value_t *options,
-                                     net_http_request_config_t *config) {
+int net_internal_parse_request_options(http_ud_t *ud, const toad_value_t *options,
+                                       net_http_request_config_t *config) {
   toad_value_t value;
   int bool_value;
 
@@ -494,7 +510,7 @@ static int net_parse_request_options(http_ud_t *ud, const toad_value_t *options,
   memset(config, 0, sizeof(*config));
   config->protocol = CHTTP_HTTP_1_1;
   if (!options) return 1;
-  if (options->type != TOAD_VAL_MAP) return 0;
+  if (!toad_value_is_object_like(options)) return 0;
 
   if (toad_map_has(options, "timeout")) {
     value = toad_map_get(options, "timeout");
@@ -515,7 +531,7 @@ static int net_parse_request_options(http_ud_t *ud, const toad_value_t *options,
 
   if (toad_map_has(options, "headers")) {
     value = toad_map_get(options, "headers");
-    if (value.type == TOAD_VAL_MAP &&
+    if (toad_value_is_object_like(&value) &&
         !net_build_request_headers(ud, &value, &config->headers,
                                    &config->header_count)) {
       return 0;
@@ -524,7 +540,7 @@ static int net_parse_request_options(http_ud_t *ud, const toad_value_t *options,
 
   if (toad_map_has(options, "basic_auth")) {
     value = toad_map_get(options, "basic_auth");
-    if (value.type == TOAD_VAL_MAP) {
+    if (toad_value_is_object_like(&value)) {
       toad_value_t user = toad_map_get(&value, "user");
       toad_value_t pass = toad_map_get(&value, "pass");
       if (user.type != TOAD_VAL_STRING || pass.type != TOAD_VAL_STRING) return 0;
@@ -544,13 +560,7 @@ static int net_parse_request_options(http_ud_t *ud, const toad_value_t *options,
   return !(config->basic_user && config->bearer_token);
 }
 
-typedef struct net_http_uri_s {
-  char *connection_uri;
-  char *authority;
-  char *target;
-} net_http_uri_t;
-
-static int net_http_uri_parse(mem_pool_t *scratch, const char *url, net_http_uri_t *out) {
+int net_internal_http_uri_parse(mem_pool_t *scratch, const char *url, net_http_uri_t *out) {
   const char *authority;
   const char *end;
   const char *target;
@@ -633,7 +643,7 @@ static int net_http_uri_parse(mem_pool_t *scratch, const char *url, net_http_uri
   return 1;
 }
 
-static int net_append_authorization(http_ud_t *ud, net_http_request_config_t *config) {
+int net_internal_append_authorization(http_ud_t *ud, net_http_request_config_t *config) {
   static const char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
   chttp_header *headers;
   char *authorization;
@@ -722,7 +732,7 @@ static toad_value_t net_http_request(http_ud_t *ud, chttp_method method, vstr ur
   call_ud.env = env;
   ud = &call_ud;
 
-  if (!net_parse_request_options(ud, options, &config)) {
+  if (!net_internal_parse_request_options(ud, options, &config)) {
     return structured_response ? net_error_response_value(ud, "invalid HTTP request options")
                                : NET_ZERO;
   }
@@ -732,7 +742,7 @@ static toad_value_t net_http_request(http_ud_t *ud, chttp_method method, vstr ur
     return structured_response ? net_error_response_value(ud, "URL allocation failed")
                                : NET_ZERO;
   }
-  if (!net_http_uri_parse(ud->scratch, url, &uri)) {
+  if (!net_internal_http_uri_parse(ud->scratch, url, &uri)) {
     return structured_response ? net_error_response_value(ud, "invalid HTTP URL") : NET_ZERO;
   }
 
@@ -741,7 +751,7 @@ static toad_value_t net_http_request(http_ud_t *ud, chttp_method method, vstr ur
     body_len = body_sv->len;
   }
 
-  if (!net_append_authorization(ud, &config)) {
+  if (!net_internal_append_authorization(ud, &config)) {
     return structured_response ? net_error_response_value(ud, "invalid HTTP authorization")
                                : NET_ZERO;
   }
@@ -775,7 +785,7 @@ static toad_value_t fn_http_get(size_t argc, toad_value_t *args, toad_env_t *env
   if (argc == 1 && args[0].type == TOAD_VAL_STRING) {
     return net_http_request(ud, CHTTP_METHOD_GET, args[0].data.string, NULL, NULL, 0, env);
   }
-  if (argc == 2 && args[0].type == TOAD_VAL_STRING && args[1].type == TOAD_VAL_MAP) {
+  if (argc == 2 && args[0].type == TOAD_VAL_STRING && toad_value_is_object_like(&args[1])) {
     return net_http_request(ud, CHTTP_METHOD_GET, args[0].data.string, NULL, &args[1], 1, env);
   }
 
@@ -790,7 +800,7 @@ static toad_value_t fn_http_post(size_t argc, toad_value_t *args, toad_env_t *en
                             env);
   }
   if (argc == 3 && args[0].type == TOAD_VAL_STRING && args[1].type == TOAD_VAL_STRING &&
-      args[2].type == TOAD_VAL_MAP) {
+      toad_value_is_object_like(&args[2])) {
     return net_http_request(ud, CHTTP_METHOD_POST, args[0].data.string, &args[1].data.string, &args[2], 1,
                             env);
   }
@@ -953,8 +963,11 @@ void net_load(void *p, void *e, void *s) {
 
   toad_env_register_func(env, "http.get", fn_http_get, ud);
   toad_env_register_func(env, "http.post", fn_http_post, ud);
+  net_async_register_functions(env, ud);
+  net_server_register_functions(env, ud);
   toad_env_register_func(env, "ws.connect", fn_ws_connect, ud);
   toad_env_register_func(env, "ws.send", fn_ws_send, ud);
   toad_env_register_func(env, "ws.consume", fn_ws_consume, ud);
   toad_env_register_func(env, "ws.close", fn_ws_close, ud);
+  net_ws_async_register_functions(env, ud);
 }
