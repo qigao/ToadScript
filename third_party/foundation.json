@@ -26,6 +26,12 @@
       ],
       "testOnly": true
     },
+    "unicode": {
+      "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/unicode/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/unicode/pkg.json"}}
+      ]
+    },
     "uri_parser": {
       "provider": {"path": "${envPath:SALTS_BASE_ROOT}/share/slate/uri_parser/pkg.json"},
       "variants": [

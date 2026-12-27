@@ -60,6 +60,12 @@
         {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_BASE_ROOT}/share/slate/xml_parser/pkg.json"}}
       ]
     },
+    "cmeta_ace": {
+      "provider": {"path": "${envPath:CMETA_ROOT}/share/slate/cmeta_ace/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_CMETA_ROOT}/share/slate/cmeta_ace/pkg.json"}}
+      ]
+    },
     "cmeta_cflow": {
       "provider": {"path": "${envPath:CMETA_ROOT}/share/slate/cmeta_cflow/pkg.json"},
       "variants": [
@@ -94,6 +100,12 @@
       "provider": {"path": "${envPath:SALTS_UTILS_ROOT}/share/slate/data_bind/pkg.json"},
       "variants": [
         {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/share/slate/data_bind/pkg.json"}}
+      ]
+    },
+    "jinja": {
+      "provider": {"path": "${envPath:SALTS_UTILS_ROOT}/share/slate/jinja/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_SALTS_UTILS_ROOT}/share/slate/jinja/pkg.json"}}
       ]
     },
     "mustache": {

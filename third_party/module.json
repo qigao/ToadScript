@@ -18,6 +18,18 @@
       "variants": [
         {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/share/slate/chttp_client/pkg.json"}}
       ]
+    },
+    "chttp_server": {
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_server/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/share/slate/chttp_server/pkg.json"}}
+      ]
+    },
+    "chttp_app": {
+      "provider": {"path": "${envPath:CHTTP_ROOT}/share/slate/chttp_app/pkg.json"},
+      "variants": [
+        {"when": {"driver": "msvc"}, "provider": {"path": "${envPath:TURBOSCRIPT_MSVC_CHTTP_ROOT}/share/slate/chttp_app/pkg.json"}}
+      ]
     }
   }
 }
