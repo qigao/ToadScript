@@ -131,10 +131,30 @@ typedef struct ts_task_job_s {
   ts_promise_group_t inline_promise;
   ts_task_completion_fn completion;
   void *completion_arg;
+  toad_script_promise_t *ext_promise;
+  struct ts_dispatch_call_s *native_observer;
   char error[TS_TASK_ERROR_SIZE];
   int env_cached;
   toad_env_t env;
 } ts_task_job_t;
+
+struct toad_script_promise_s {
+  atomic_uint refs;
+  sync_mutex_t lock;
+  toad_script_ctx_t *ctx;
+  int64_t ticket;
+  int closed;
+  int settled;
+  int is_reject;
+  toad_script_promise_cancel_fn on_cancel;
+  void *cancel_user_data;
+  uint64_t cancel_tag;
+  toad_script_promise_build_fn build_fn;
+  toad_script_promise_cleanup_fn cleanup_fn;
+  void *user_data;
+  char reject_msg[TS_TASK_ERROR_SIZE];
+  ts_loop_ready_t ready_node;
+};
 
 struct ts_task_scheduler_s {
   toad_script_ctx_t *ctx;
@@ -150,7 +170,13 @@ struct ts_task_scheduler_s {
   int64_t next_id;
   int closing;
   atomic_int has_ready;
+  toad_script_dispatcher_t *dispatchers;
 };
+
+static void dispatch_on_job_settled(toad_script_ctx_t *ctx, struct ts_dispatch_call_s *obs,
+                                    ts_task_job_t *j, ts_task_state_t st);
+static void dispatchers_shutdown(ts_task_scheduler_t *s);
+static void dispatchers_destroy(ts_task_scheduler_t *s);
 
 static SALTS_THREAD_LOCAL ts_task_job_t *ts_task_current_job;
 static const char async_handle_type[] = TOAD_ASYNC_HANDLE_TYPE;
@@ -388,7 +414,36 @@ typedef struct {
   int has_detach_worker;
   ts_worker_handle_t detach_worker;
   ts_task_job_t *detach_worker_job;
+  toad_script_promise_t *cancel_ext;
 } ts_task_cancel_t;
+
+static void ext_promise_release(toad_script_promise_t *p) {
+  if (!p) return;
+  if (atomic_fetch_sub_explicit(&p->refs, 1u, memory_order_acq_rel) == 1u) {
+    sync_mutex_destroy(&p->lock);
+    free(p);
+  }
+}
+
+static void ext_promise_close(toad_script_promise_t *p, int fire_cancel) {
+  toad_script_promise_cancel_fn cancel_fn = NULL;
+  void *cancel_arg = NULL;
+  uint64_t cancel_tag = 0;
+  if (!p) return;
+  sync_mutex_lock(&p->lock);
+  p->closed = 1;
+  p->ctx = NULL;
+  if (fire_cancel && !p->settled) {
+    cancel_fn = p->on_cancel;
+    cancel_arg = p->cancel_user_data;
+    cancel_tag = p->cancel_tag;
+  }
+  p->on_cancel = NULL;
+  p->cancel_user_data = NULL;
+  sync_mutex_unlock(&p->lock);
+  if (cancel_fn) cancel_fn(cancel_arg, cancel_tag);
+  ext_promise_release(p);
+}
 
 static void push_ready_locked(ts_task_scheduler_t *s, ts_task_job_t *j) {
   j->deferred_ready = 1;
@@ -486,6 +541,10 @@ static int request_cancel_locked(ts_task_job_t *j, ts_task_cancel_t *signal) {
       j->cancelled)
     return SALTS_EALREADY;
   j->cancelled = 1;
+  if (j->ext_promise) {
+    signal->cancel_ext = j->ext_promise;
+    j->ext_promise = NULL;
+  }
 
   if (j->deferred_ready) {
     unlink_ready_locked(j->scheduler, j);
@@ -565,6 +624,7 @@ static void release_terminal_slot(ts_task_scheduler_t *s, ts_task_job_t *slot) {
 }
 
 static void deliver_cancel(ts_task_scheduler_t *s, const ts_task_cancel_t *signal) {
+  if (signal->cancel_ext) ext_promise_close(signal->cancel_ext, 1);
   if (signal->has_detach_worker && s->ctx->worker_pool) {
     (void)ts_worker_await_finish(s->ctx->worker_pool, signal->detach_worker,
                                  signal->detach_worker_job, NULL);
@@ -1591,6 +1651,7 @@ static void finish(ts_task_job_t *j, int forced) {
   ts_task_job_t *join_list = NULL;
   ts_task_completion_fn done = NULL;
   void *done_arg = NULL;
+  toad_script_promise_t *ext = NULL;
   char err[TS_TASK_ERROR_SIZE];
 
   if (cancelled) copy_error(j->error, sizeof(j->error), "task was cancelled");
@@ -1610,6 +1671,8 @@ static void finish(ts_task_job_t *j, int forced) {
   ts_env_unlock(c);
 
   sync_mutex_lock(&s->mutex);
+  ext = j->ext_promise;
+  j->ext_promise = NULL;
   j->wait_kind = TS_WAIT_NONE;
   j->state = cancelled ? TS_TASK_CANCELLED : (failed ? TS_TASK_FAILED : TS_TASK_COMPLETED);
   join_list = j->join_waiters;
@@ -1626,6 +1689,8 @@ static void finish(ts_task_job_t *j, int forced) {
   done_arg = j->completion_arg;
   copy_error(err, sizeof(err), j->error);
   sync_mutex_unlock(&s->mutex);
+
+  if (ext) ext_promise_close(ext, cancelled);
 
   /* Post every TS_PROMISE_JOIN waiter to the event loop to clone result/error. */
   while (join_list) {
@@ -1668,6 +1733,16 @@ static void task_finalize(ts_task_job_t *j) {
 
   j->in_flight = 0;
   deactivate_locked(s, j);
+
+  if (j->native_observer) {
+    struct ts_dispatch_call_s *obs = j->native_observer;
+    ts_task_state_t st = j->state;
+    j->native_observer = NULL;
+    j->state = TS_TASK_RELEASING;
+    sync_mutex_unlock(&s->mutex);
+    dispatch_on_job_settled(s->ctx, obs, j, st);
+    return;
+  }
 
   /* Wake single stackless awaiter if one suspended directly on this AsyncHandle. */
   if (j->awaiter) {
@@ -2619,13 +2694,14 @@ void ts_task_scheduler_shutdown(toad_script_ctx_t *c) {
   ts_task_scheduler_t *s;
   if (!c || !c->task_scheduler) return;
   s = c->task_scheduler;
+  dispatchers_shutdown(s);
   sync_mutex_lock(&s->mutex);
   s->closing = 1;
   for (size_t i = 0; i < s->total_capacity; ++i) {
     ts_task_cancel_t signal = {0};
     (void)request_cancel_locked(&s->jobs[i], &signal);
     if (signal.finish_now || signal.finish_child || signal.release_terminal ||
-        signal.has_detach_worker) {
+        signal.has_detach_worker || signal.cancel_ext) {
       sync_mutex_unlock(&s->mutex);
       deliver_cancel(s, &signal);
       sync_mutex_lock(&s->mutex);
@@ -2639,9 +2715,19 @@ void ts_task_scheduler_destroy(toad_script_ctx_t *c) {
   if (!c || !c->task_scheduler) return;
   s = c->task_scheduler;
   for (size_t i = 0; i < s->total_capacity; ++i) {
+    if (s->jobs[i].ext_promise) {
+      ext_promise_close(s->jobs[i].ext_promise, 0);
+      s->jobs[i].ext_promise = NULL;
+    }
+    if (s->jobs[i].native_observer) {
+      struct ts_dispatch_call_s *obs = s->jobs[i].native_observer;
+      s->jobs[i].native_observer = NULL;
+      dispatch_on_job_settled(c, obs, &s->jobs[i], TS_TASK_CANCELLED);
+    }
     destroy_job_payloads(&s->jobs[i]);
     clear_job_header_locked(&s->jobs[i]);
   }
+  dispatchers_destroy(s);
   sync_cond_destroy(&s->changed);
   sync_mutex_destroy(&s->mutex);
   free(s->jobs);
@@ -2802,4 +2888,920 @@ size_t toad_script_task_failed_count(toad_script_ctx_t *c) {
   for (size_t i = 0; i < s->total_capacity; ++i) n += s->jobs[i].state == TS_TASK_FAILED;
   sync_mutex_unlock(&s->mutex);
   return n;
+}
+
+/* =========================================================================
+ * External Promise Bridge
+ * ========================================================================= */
+
+static void on_ext_promise_settle(void *arg) {
+  toad_script_promise_t *p = (toad_script_promise_t *)arg;
+  toad_script_ctx_t *ctx = NULL;
+  int64_t ticket = 0;
+  int closed = 0;
+  int is_reject = 0;
+  toad_script_promise_build_fn build_fn = NULL;
+  toad_script_promise_cleanup_fn cleanup_fn = NULL;
+  void *user_data = NULL;
+  char reject_msg[TS_TASK_ERROR_SIZE];
+
+  sync_mutex_lock(&p->lock);
+  closed = p->closed;
+  ctx = p->ctx;
+  ticket = p->ticket;
+  is_reject = p->is_reject;
+  build_fn = p->build_fn;
+  cleanup_fn = p->cleanup_fn;
+  user_data = p->user_data;
+  memcpy(reject_msg, p->reject_msg, sizeof(reject_msg));
+  p->build_fn = NULL;
+  p->cleanup_fn = NULL;
+  p->user_data = NULL;
+  sync_mutex_unlock(&p->lock);
+
+  if (closed || !ctx || atomic_load_explicit(&ctx->closing, memory_order_acquire)) {
+    if (cleanup_fn) cleanup_fn(user_data);
+    ext_promise_release(p);
+    return;
+  }
+
+  ts_env_lock(ctx);
+  toad_value_t value = (toad_value_t){.type = TOAD_VAL_NULL};
+  int reject = is_reject;
+  if (reject) {
+    const char *msg = reject_msg[0] ? reject_msg : "external async operation failed";
+    value = toad_val_str(vstr_from_cstr(msg));
+  } else if (build_fn) {
+    int prev_aborted = ctx->env.aborted;
+    toad_flow_t prev_flow = ctx->env.flow;
+    char prev_error[sizeof(ctx->env.error_msg)];
+    memcpy(prev_error, ctx->env.error_msg, sizeof(prev_error));
+    ctx->env.aborted = 0;
+    ctx->env.flow = toad_FLOW_NORMAL;
+    ctx->env.error_msg[0] = '\0';
+    int rc = build_fn(&ctx->env, user_data, &value);
+    if (rc != 0 || ctx->env.aborted || ctx->env.flow != toad_FLOW_NORMAL) {
+      char err_buf[TS_TASK_ERROR_SIZE];
+      if (ctx->env.error_msg[0]) copy_error(err_buf, sizeof(err_buf), ctx->env.error_msg);
+      else copy_error(err_buf, sizeof(err_buf), "external promise value build failed");
+      toad_value_destroy(&value);
+      toad_value_destroy(&ctx->env.error_value);
+      reject = 1;
+      value = toad_val_str(vstr_from_cstr(err_buf));
+    }
+    ctx->env.aborted = prev_aborted;
+    ctx->env.flow = prev_flow;
+    memcpy(ctx->env.error_msg, prev_error, sizeof(prev_error));
+  }
+  if (cleanup_fn) cleanup_fn(user_data);
+  settle_promise(ctx, ticket, reject, value);
+  toad_value_destroy(&value);
+  toad_env_sweep_closures(&ctx->env);
+  ts_env_unlock(ctx);
+  ext_promise_release(p);
+}
+
+toad_script_status_t toad_script_promise_create(
+    toad_env_t *env,
+    toad_script_promise_cancel_fn on_cancel,
+    void *cancel_user_data,
+    uint64_t cancel_tag,
+    toad_script_promise_t **out_promise,
+    toad_value_t *out_handle) {
+  toad_script_ctx_t *c;
+  ts_task_scheduler_t *s;
+  toad_script_promise_t *p;
+  ts_task_job_t *j = NULL;
+  int64_t id;
+
+  if (out_promise) *out_promise = NULL;
+  if (out_handle) *out_handle = (toad_value_t){.type = TOAD_VAL_NULL};
+  if (!env || !out_promise || !out_handle) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+
+  c = ts_script_ctx_from_env(env);
+  if (!c || !c->task_scheduler || !c->event_loop) return TOAD_SCRIPT_STATUS_INVALID_STATE;
+  s = c->task_scheduler;
+
+  id = async_id();
+  if (!id) return TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
+
+  p = (toad_script_promise_t *)calloc(1u, sizeof(*p));
+  if (!p) return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+  atomic_init(&p->refs, 2u); /* 1 for task slot, 1 for caller producer handle */
+  sync_mutex_init(&p->lock);
+  if (!p->lock) {
+    free(p);
+    return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+  }
+  p->ctx = c;
+  p->ticket = id;
+  p->on_cancel = on_cancel;
+  p->cancel_user_data = cancel_user_data;
+  p->cancel_tag = cancel_tag;
+  ts_loop_ready_init(&p->ready_node);
+
+  sync_mutex_lock(&s->mutex);
+  if (s->closing || atomic_load_explicit(&c->closing, memory_order_acquire)) {
+    sync_mutex_unlock(&s->mutex);
+    sync_mutex_destroy(&p->lock);
+    free(p);
+    return TOAD_SCRIPT_STATUS_INVALID_STATE;
+  }
+  for (size_t i = 0; i < s->capacity; ++i) {
+    if (s->jobs[i].state == TS_TASK_EMPTY && !s->jobs[i].in_flight && s->jobs[i].readers == 0) {
+      j = &s->jobs[i];
+      j->state = TS_TASK_RESERVED;
+      break;
+    }
+  }
+  if (!j) {
+    sync_mutex_unlock(&s->mutex);
+    sync_mutex_destroy(&p->lock);
+    free(p);
+    return TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
+  }
+  j->id = id;
+  j->result = toad_val_num(0);
+  j->active = 1;
+  j->in_flight = 1;
+  j->cancelled = 0;
+  j->native_failed = 0;
+  j->env_initialized = 0;
+  j->readers = 0;
+  j->error[0] = '\0';
+  j->ext_promise = p;
+  s->active_count++;
+  sync_mutex_unlock(&s->mutex);
+
+  init_env(j, c);
+  if (j->env.aborted) {
+    sync_mutex_lock(&s->mutex);
+    j->ext_promise = NULL;
+    j->env_initialized = 1;
+    j->state = TS_TASK_RELEASING;
+    sync_mutex_unlock(&s->mutex);
+    reset_job_payloads(j);
+    sync_mutex_lock(&s->mutex);
+    deactivate_locked(s, j);
+    clear_job_header_locked(j);
+    sync_mutex_unlock(&s->mutex);
+    sync_mutex_destroy(&p->lock);
+    free(p);
+    return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+  }
+
+  ts_promise_group_t *g = &j->inline_promise;
+  memset(g, 0, sizeof(*g));
+  g->inline_alloc = 1;
+  g->sources = &g->inline_source;
+  g->owner = j;
+  g->kind = TS_PROMISE_PENDING;
+  g->count = 1;
+  g->pending = 1;
+  g->winner = SIZE_MAX;
+  g->bytes = sizeof(ts_promise_group_t) + sizeof(ts_task_job_t *);
+  g->input = (toad_value_t){.type = TOAD_VAL_NULL};
+  j->promise = g;
+
+  sync_mutex_lock(&s->mutex);
+  j->env_initialized = 1;
+  j->state = TS_TASK_DEFERRED;
+  sync_mutex_unlock(&s->mutex);
+
+  *out_promise = p;
+  *out_handle = toad_val_enum(vstr_from_cstr(async_handle_type), (vstr){0}, id, 0);
+  return TOAD_SCRIPT_STATUS_OK;
+}
+
+static toad_script_status_t ext_promise_post_settlement(
+    toad_script_promise_t *p,
+    int is_reject,
+    toad_script_promise_build_fn build_value,
+    toad_script_promise_cleanup_fn cleanup,
+    void *user_data,
+    const char *reject_message) {
+  int posted = 0;
+  if (!p) {
+    if (cleanup) cleanup(user_data);
+    return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  }
+
+  sync_mutex_lock(&p->lock);
+  if (!p->closed && !p->settled && p->ctx && p->ctx->event_loop) {
+    p->settled = 1;
+    p->is_reject = is_reject;
+    p->on_cancel = NULL;
+    p->cancel_user_data = NULL;
+    p->build_fn = build_value;
+    p->cleanup_fn = cleanup;
+    p->user_data = user_data;
+    if (is_reject) copy_error(p->reject_msg, sizeof(p->reject_msg), reject_message);
+    (void)atomic_fetch_add_explicit(&p->refs, 1u, memory_order_relaxed);
+    if (ts_event_loop_post_ready(p->ctx->event_loop, &p->ready_node, on_ext_promise_settle, p) ==
+        0) {
+      posted = 1;
+    } else {
+      (void)atomic_fetch_sub_explicit(&p->refs, 1u, memory_order_relaxed);
+      p->build_fn = NULL;
+      p->cleanup_fn = NULL;
+      p->user_data = NULL;
+    }
+  }
+  sync_mutex_unlock(&p->lock);
+
+  if (!posted && cleanup) cleanup(user_data);
+  ext_promise_release(p);
+  return posted ? TOAD_SCRIPT_STATUS_OK : TOAD_SCRIPT_STATUS_INVALID_STATE;
+}
+
+toad_script_status_t toad_script_promise_resolve(
+    toad_script_promise_t *promise,
+    toad_script_promise_build_fn build_value,
+    toad_script_promise_cleanup_fn cleanup,
+    void *user_data) {
+  return ext_promise_post_settlement(promise, 0, build_value, cleanup, user_data, NULL);
+}
+
+toad_script_status_t toad_script_promise_reject(
+    toad_script_promise_t *promise,
+    const char *error_message) {
+  return ext_promise_post_settlement(promise, 1, NULL, NULL, NULL,
+                                     error_message ? error_message
+                                                   : "external async operation failed");
+}
+
+void toad_script_promise_abandon(toad_script_promise_t *promise) {
+  if (!promise) return;
+  (void)ext_promise_post_settlement(promise, 1, NULL, NULL, NULL,
+                                    "external async operation abandoned");
+}
+
+/* ============================================================================
+ * External Async Dispatch Bridge (native threads -> Toad event loop)
+ * ============================================================================ */
+
+enum {
+  TS_DISPATCH_MAX_ARGS = 8,
+  TS_DISPATCH_MAX_HANDLERS = 256
+};
+
+struct toad_script_dispatcher_s {
+  atomic_uint refs;
+  sync_mutex_t lock;
+  toad_script_ctx_t *ctx;
+  toad_script_dispatcher_shutdown_fn on_shutdown;
+  void *shutdown_user_data;
+  toad_value_t *handlers;
+  uint8_t *handler_occupied;
+  uint32_t handler_count;
+  uint32_t handler_capacity;
+  uint32_t active_calls;
+  int closed;
+  int shutdown_notified;
+  int handlers_destroyed;
+  toad_script_dispatcher_t *next;
+};
+
+typedef struct ts_dispatch_call_s {
+  ts_loop_ready_t ready_node;
+  toad_script_dispatcher_t *dispatcher;
+  uint32_t handler_id;
+  size_t max_args;
+  toad_script_dispatch_args_fn build_args;
+  toad_script_dispatch_done_fn on_done;
+  void *user_data;
+} ts_dispatch_call_t;
+
+static void dispatcher_release_internal(toad_script_dispatcher_t *d) {
+  if (!d) return;
+  if (atomic_fetch_sub_explicit(&d->refs, 1u, memory_order_acq_rel) == 1u) {
+    free(d->handlers);
+    free(d->handler_occupied);
+    sync_mutex_destroy(&d->lock);
+    free(d);
+  }
+}
+
+static void dispatcher_destroy_stolen_handlers(toad_value_t *handlers, uint8_t *occupied,
+                                               uint32_t count) {
+  if (handlers) {
+    for (uint32_t i = 0; i < count; ++i) {
+      if (!occupied || occupied[i]) toad_value_destroy(&handlers[i]);
+    }
+    free(handlers);
+  }
+  free(occupied);
+}
+
+static void dispatch_call_finish_locked_env(ts_dispatch_call_t *call, int env_locked) {
+  toad_script_dispatcher_t *d = call->dispatcher;
+  toad_value_t *stolen = NULL;
+  uint8_t *stolen_occ = NULL;
+  uint32_t stolen_count = 0;
+
+  sync_mutex_lock(&d->lock);
+  if (d->active_calls > 0u) d->active_calls--;
+  if (env_locked && d->closed && d->active_calls == 0u && !d->handlers_destroyed && d->handlers) {
+    stolen = d->handlers;
+    stolen_occ = d->handler_occupied;
+    stolen_count = d->handler_count;
+    d->handlers = NULL;
+    d->handler_occupied = NULL;
+    d->handler_count = 0u;
+    d->handler_capacity = 0u;
+    d->handlers_destroyed = 1;
+  }
+  sync_mutex_unlock(&d->lock);
+
+  if (stolen || stolen_occ) dispatcher_destroy_stolen_handlers(stolen, stolen_occ, stolen_count);
+  free(call);
+  dispatcher_release_internal(d);
+}
+
+static void dispatch_settle_from_job(toad_script_ctx_t *ctx, ts_dispatch_call_t *call,
+                                     ts_task_job_t *j, ts_task_state_t st) {
+  toad_script_status_t status = TOAD_SCRIPT_STATUS_OK;
+  const toad_value_t *val = NULL;
+  const char *err_msg = NULL;
+
+  if (st == TS_TASK_COMPLETED) {
+    status = TOAD_SCRIPT_STATUS_OK;
+    val = &j->result;
+  } else if (st == TS_TASK_CANCELLED) {
+    status = TOAD_SCRIPT_STATUS_INTERRUPTED;
+    err_msg = j->error[0] ? j->error : "task was cancelled";
+  } else {
+    status = TOAD_SCRIPT_STATUS_RUNTIME_ERROR;
+    if (j->env.flow == toad_FLOW_THROW && !j->env.aborted) {
+      val = &j->env.error_value;
+    }
+    err_msg = j->error[0] ? j->error : "async handler failed";
+  }
+
+  if (call->on_done) {
+    call->on_done(&ctx->env, status, val, err_msg, call->user_data);
+  }
+  reset_job_payloads(j);
+  sync_mutex_lock(&ctx->task_scheduler->mutex);
+  clear_job_header_locked(j);
+  sync_mutex_unlock(&ctx->task_scheduler->mutex);
+  toad_env_sweep_closures(&ctx->env);
+  dispatch_call_finish_locked_env(call, 1);
+}
+
+static void dispatch_observe_handle(toad_script_ctx_t *ctx, ts_dispatch_call_t *call,
+                                    toad_value_t handle) {
+  ts_task_scheduler_t *s = ctx->task_scheduler;
+  unsigned depth = 0u;
+
+  while (ts_async_is_handle(handle)) {
+    if (++depth > 64u) {
+      if (call->on_done) {
+        call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_RUNTIME_ERROR, NULL,
+                      "async handler Promise nesting depth exceeded", call->user_data);
+      }
+      dispatch_call_finish_locked_env(call, 1);
+      return;
+    }
+    sync_mutex_lock(&s->mutex);
+    ts_task_job_t *target = find_locked(s, handle.data.enum_val.value);
+    if (!target || target->async_claimed) {
+      sync_mutex_unlock(&s->mutex);
+      if (call->on_done) {
+        call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_RUNTIME_ERROR, NULL,
+                      "async handler returned invalid or already-awaited Promise",
+                      call->user_data);
+      }
+      dispatch_call_finish_locked_env(call, 1);
+      return;
+    }
+    target->async_claimed = 1;
+    if (target->in_flight) {
+      target->native_observer = call;
+      sync_mutex_unlock(&s->mutex);
+      return;
+    }
+    ts_task_state_t st = target->state;
+    target->state = TS_TASK_RELEASING;
+    sync_mutex_unlock(&s->mutex);
+
+    if (st == TS_TASK_COMPLETED && ts_async_is_handle(target->result)) {
+      toad_value_t next_handle = target->result;
+      target->result = (toad_value_t){.type = TOAD_VAL_NULL};
+      reset_job_payloads(target);
+      sync_mutex_lock(&s->mutex);
+      clear_job_header_locked(target);
+      sync_mutex_unlock(&s->mutex);
+      handle = next_handle;
+      continue;
+    }
+
+    dispatch_settle_from_job(ctx, call, target, st);
+    return;
+  }
+
+  if (call->on_done) {
+    call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_OK, &handle, NULL, call->user_data);
+  }
+  toad_value_destroy(&handle);
+  toad_env_sweep_closures(&ctx->env);
+  dispatch_call_finish_locked_env(call, 1);
+}
+
+static void dispatch_on_job_settled(toad_script_ctx_t *ctx, struct ts_dispatch_call_s *obs,
+                                    ts_task_job_t *j, ts_task_state_t st) {
+  if (!ctx || !obs) return;
+  ts_env_lock(ctx);
+  if (st == TS_TASK_COMPLETED && ts_async_is_handle(j->result)) {
+    toad_value_t next_handle = j->result;
+    j->result = (toad_value_t){.type = TOAD_VAL_NULL};
+    reset_job_payloads(j);
+    sync_mutex_lock(&ctx->task_scheduler->mutex);
+    clear_job_header_locked(j);
+    sync_mutex_unlock(&ctx->task_scheduler->mutex);
+    dispatch_observe_handle(ctx, obs, next_handle);
+    ts_env_unlock(ctx);
+    return;
+  }
+  dispatch_settle_from_job(ctx, obs, j, st);
+  ts_env_unlock(ctx);
+}
+
+static void on_dispatch_ready(void *arg) {
+  ts_dispatch_call_t *call = (ts_dispatch_call_t *)arg;
+  toad_script_dispatcher_t *d = call->dispatcher;
+  toad_script_ctx_t *ctx = NULL;
+  toad_value_t handler = (toad_value_t){.type = TOAD_VAL_NULL};
+
+  sync_mutex_lock(&d->lock);
+  if (!d->closed && d->ctx && call->handler_id < d->handler_count && !d->handlers_destroyed &&
+      d->handler_occupied && d->handler_occupied[call->handler_id]) {
+    ctx = d->ctx;
+    handler = d->handlers[call->handler_id];
+  }
+  sync_mutex_unlock(&d->lock);
+
+  if (!ctx || atomic_load_explicit(&ctx->closing, memory_order_acquire)) {
+    if (call->on_done) {
+      call->on_done(NULL, TOAD_SCRIPT_STATUS_INTERRUPTED, NULL, "dispatcher closed",
+                    call->user_data);
+    }
+    dispatch_call_finish_locked_env(call, 0);
+    return;
+  }
+
+  ts_env_lock(ctx);
+
+  /* Re-check after acquiring env lock in case close raced between lock drops. */
+  sync_mutex_lock(&d->lock);
+  int closed_now = d->closed || d->handlers_destroyed || call->handler_id >= d->handler_count ||
+                   !d->handler_occupied || !d->handler_occupied[call->handler_id];
+  if (!closed_now) handler = d->handlers[call->handler_id];
+  sync_mutex_unlock(&d->lock);
+
+  if (closed_now || atomic_load_explicit(&ctx->closing, memory_order_acquire)) {
+    if (call->on_done) {
+      call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_INTERRUPTED, NULL, "dispatcher closed",
+                    call->user_data);
+    }
+    dispatch_call_finish_locked_env(call, 1);
+    ts_env_unlock(ctx);
+    return;
+  }
+
+  /* Save and isolate top-level env execution state (matches timer.c). */
+  int saved_aborted = ctx->env.aborted;
+  toad_flow_t saved_flow = ctx->env.flow;
+  toad_value_t saved_exception = ctx->env.error_value;
+  ctx->env.error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+  int saved_line = ctx->env.error_line;
+  int saved_col = ctx->env.error_column;
+  int saved_last_line = ctx->env.last_line;
+  int saved_last_col = ctx->env.last_column;
+  uint32_t saved_nodes = ctx->env.curr_nodes;
+  uint32_t saved_loops = ctx->env.curr_loop_iterations;
+  uint32_t saved_rec = ctx->env.curr_recursion;
+  char saved_error[sizeof(ctx->env.error_msg)];
+  memcpy(saved_error, ctx->env.error_msg, sizeof(saved_error));
+
+  ctx->env.aborted = 0;
+  ctx->env.flow = toad_FLOW_NORMAL;
+  ctx->env.curr_nodes = 0;
+  ctx->env.curr_loop_iterations = 0;
+  ctx->env.curr_recursion = 0;
+  ctx->env.error_msg[0] = '\0';
+
+  toad_value_t args[TS_DISPATCH_MAX_ARGS];
+  size_t argc = 0u;
+  int build_rc = 0;
+  if (call->build_args) {
+    argc = call->max_args;
+    build_rc = call->build_args(&ctx->env, call->user_data, args, &argc);
+    if (build_rc != 0 || argc > call->max_args) {
+      if (build_rc == 0) argc = 0u;
+      build_rc = -1;
+    }
+  }
+
+  toad_value_t ret = (toad_value_t){.type = TOAD_VAL_NULL};
+  int failed = 0;
+  toad_value_t err_val = (toad_value_t){.type = TOAD_VAL_NULL};
+  char err_msg[TS_TASK_ERROR_SIZE];
+  err_msg[0] = '\0';
+
+  if (build_rc == 0) {
+    ret = toad_call_function_value(handler, argc, argc > 0u ? args : NULL, &ctx->env);
+    for (size_t i = 0; i < argc; ++i) toad_value_destroy(&args[i]);
+    if (ctx->env.aborted || ctx->env.flow != toad_FLOW_NORMAL) {
+      failed = 1;
+      if (ctx->env.flow == toad_FLOW_THROW && !ctx->env.aborted) {
+        err_val = ctx->env.error_value;
+        ctx->env.error_value = (toad_value_t){.type = TOAD_VAL_NULL};
+      }
+      copy_error(err_msg, sizeof(err_msg),
+                 ctx->env.error_msg[0] ? ctx->env.error_msg : "handler threw an exception");
+    }
+  }
+
+  /* Restore outer env state before settling or observing async handle. */
+  toad_value_destroy(&ctx->env.error_value);
+  ctx->env.error_value = saved_exception;
+  ctx->env.error_line = saved_line;
+  ctx->env.error_column = saved_col;
+  ctx->env.last_line = saved_last_line;
+  ctx->env.last_column = saved_last_col;
+  ctx->env.aborted = saved_aborted;
+  ctx->env.flow = saved_flow;
+  ctx->env.curr_nodes = saved_nodes;
+  ctx->env.curr_loop_iterations = saved_loops;
+  ctx->env.curr_recursion = saved_rec;
+  memcpy(ctx->env.error_msg, saved_error, sizeof(ctx->env.error_msg));
+
+  if (build_rc != 0) {
+    if (call->on_done) {
+      call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_INTERRUPTED, NULL, "dispatch aborted",
+                    call->user_data);
+    }
+    toad_env_sweep_closures(&ctx->env);
+    dispatch_call_finish_locked_env(call, 1);
+    ts_env_unlock(ctx);
+    return;
+  }
+
+  if (failed) {
+    toad_value_destroy(&ret);
+    if (call->on_done) {
+      call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_RUNTIME_ERROR,
+                    err_val.type != TOAD_VAL_NULL ? &err_val : NULL, err_msg, call->user_data);
+    }
+    toad_value_destroy(&err_val);
+    toad_env_sweep_closures(&ctx->env);
+    dispatch_call_finish_locked_env(call, 1);
+    ts_env_unlock(ctx);
+    return;
+  }
+
+  if (ts_async_is_handle(ret)) {
+    dispatch_observe_handle(ctx, call, ret);
+    ts_env_unlock(ctx);
+    return;
+  }
+
+  if (call->on_done) {
+    call->on_done(&ctx->env, TOAD_SCRIPT_STATUS_OK, &ret, NULL, call->user_data);
+  }
+  toad_value_destroy(&ret);
+  toad_env_sweep_closures(&ctx->env);
+  dispatch_call_finish_locked_env(call, 1);
+  ts_env_unlock(ctx);
+}
+
+static void dispatchers_shutdown(ts_task_scheduler_t *s) {
+  typedef struct {
+    toad_script_dispatcher_t *d;
+    toad_script_dispatcher_shutdown_fn fn;
+    void *ud;
+  } shutdown_item_t;
+  shutdown_item_t stack_items[16];
+  shutdown_item_t *items = stack_items;
+  size_t cap = 16u;
+  size_t count = 0u;
+
+  sync_mutex_lock(&s->mutex);
+  for (toad_script_dispatcher_t *d = s->dispatchers; d; d = d->next) {
+    toad_script_dispatcher_shutdown_fn fn = NULL;
+    void *ud = NULL;
+    sync_mutex_lock(&d->lock);
+    d->closed = 1;
+    d->ctx = NULL;
+    if (!d->shutdown_notified && d->on_shutdown) {
+      d->shutdown_notified = 1;
+      fn = d->on_shutdown;
+      ud = d->shutdown_user_data;
+      (void)atomic_fetch_add_explicit(&d->refs, 1u, memory_order_relaxed);
+    }
+    sync_mutex_unlock(&d->lock);
+    if (fn) {
+      if (count == cap) {
+        size_t next_cap = cap * 2u;
+        shutdown_item_t *grown = (shutdown_item_t *)calloc(next_cap, sizeof(*grown));
+        if (grown) {
+          memcpy(grown, items, count * sizeof(*grown));
+          if (items != stack_items) free(items);
+          items = grown;
+          cap = next_cap;
+        }
+      }
+      if (count < cap) {
+        items[count++] = (shutdown_item_t){d, fn, ud};
+      } else {
+        dispatcher_release_internal(d);
+      }
+    }
+  }
+  sync_mutex_unlock(&s->mutex);
+
+  for (size_t i = 0; i < count; ++i) {
+    items[i].fn(items[i].ud);
+    dispatcher_release_internal(items[i].d);
+  }
+  if (items != stack_items) free(items);
+}
+
+static void dispatchers_destroy(ts_task_scheduler_t *s) {
+  toad_script_dispatcher_t *d = s->dispatchers;
+  s->dispatchers = NULL;
+  while (d) {
+    toad_script_dispatcher_t *next = d->next;
+    d->next = NULL;
+    toad_value_t *stolen = NULL;
+    uint8_t *stolen_occ = NULL;
+    uint32_t stolen_count = 0u;
+    sync_mutex_lock(&d->lock);
+    d->closed = 1;
+    d->ctx = NULL;
+    if (!d->handlers_destroyed && d->handlers) {
+      stolen = d->handlers;
+      stolen_occ = d->handler_occupied;
+      stolen_count = d->handler_count;
+      d->handlers = NULL;
+      d->handler_occupied = NULL;
+      d->handler_count = 0u;
+      d->handler_capacity = 0u;
+      d->handlers_destroyed = 1;
+    }
+    sync_mutex_unlock(&d->lock);
+    if (stolen || stolen_occ) dispatcher_destroy_stolen_handlers(stolen, stolen_occ, stolen_count);
+    dispatcher_release_internal(d);
+    d = next;
+  }
+}
+
+toad_script_dispatcher_t *toad_script_dispatcher_acquire(
+    toad_env_t *env,
+    toad_script_dispatcher_shutdown_fn on_shutdown,
+    void *shutdown_user_data) {
+  toad_script_ctx_t *ctx = ts_script_ctx_from_env(env);
+  if (!ctx || !ctx->task_scheduler || !ctx->event_loop) return NULL;
+  ts_task_scheduler_t *s = ctx->task_scheduler;
+
+  toad_script_dispatcher_t *d = (toad_script_dispatcher_t *)calloc(1u, sizeof(*d));
+  if (!d) return NULL;
+  /* Two initial refs: one for the caller, one for the scheduler's list. */
+  atomic_init(&d->refs, 2u);
+  sync_mutex_init(&d->lock);
+  d->ctx = ctx;
+  d->on_shutdown = on_shutdown;
+  d->shutdown_user_data = shutdown_user_data;
+
+  sync_mutex_lock(&s->mutex);
+  if (s->closing || atomic_load_explicit(&ctx->closing, memory_order_acquire)) {
+    sync_mutex_unlock(&s->mutex);
+    sync_mutex_destroy(&d->lock);
+    free(d);
+    return NULL;
+  }
+  d->next = s->dispatchers;
+  s->dispatchers = d;
+  sync_mutex_unlock(&s->mutex);
+  return d;
+}
+
+toad_script_status_t toad_script_dispatcher_register_handler(
+    toad_script_dispatcher_t *d,
+    const toad_value_t *callable,
+    uint32_t *out_handler_id) {
+  if (!d || !callable || !out_handler_id) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  if (!(callable->type == TOAD_VAL_FUNCTION ||
+        (callable->type == TOAD_VAL_BOUND_METHOD && callable->data.bound_method_val.method))) {
+    return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+  }
+
+  sync_mutex_lock(&d->lock);
+  if (d->closed || !d->ctx || d->handlers_destroyed) {
+    sync_mutex_unlock(&d->lock);
+    return TOAD_SCRIPT_STATUS_INVALID_STATE;
+  }
+  toad_script_ctx_t *ctx = d->ctx;
+  uint32_t reuse_id = UINT32_MAX;
+  for (uint32_t i = 0; i < d->handler_count; ++i) {
+    if (d->handler_occupied && !d->handler_occupied[i]) {
+      reuse_id = i;
+      break;
+    }
+  }
+  if (reuse_id == UINT32_MAX) {
+    if (d->handler_count >= TS_DISPATCH_MAX_HANDLERS) {
+      sync_mutex_unlock(&d->lock);
+      return TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED;
+    }
+    if (d->handler_count == d->handler_capacity) {
+      uint32_t next_cap = d->handler_capacity ? d->handler_capacity * 2u : 8u;
+      if (next_cap > TS_DISPATCH_MAX_HANDLERS) next_cap = TS_DISPATCH_MAX_HANDLERS;
+      toad_value_t *grown = (toad_value_t *)realloc(d->handlers, next_cap * sizeof(*grown));
+      if (!grown) {
+        sync_mutex_unlock(&d->lock);
+        return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+      }
+      d->handlers = grown;
+      uint8_t *grown_occ = (uint8_t *)realloc(d->handler_occupied, next_cap * sizeof(*grown_occ));
+      if (!grown_occ) {
+        sync_mutex_unlock(&d->lock);
+        return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+      }
+      d->handler_occupied = grown_occ;
+      d->handler_capacity = next_cap;
+    }
+  }
+  toad_value_t cloned = toad_value_clone_to_env(*callable, &ctx->env);
+  if (ctx->env.aborted) {
+    toad_value_destroy(&cloned);
+    sync_mutex_unlock(&d->lock);
+    return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+  }
+  if (cloned.type == TOAD_VAL_FUNCTION) attach_closure(ctx, cloned);
+  uint32_t id = (reuse_id != UINT32_MAX) ? reuse_id : d->handler_count++;
+  d->handlers[id] = cloned;
+  d->handler_occupied[id] = 1u;
+  sync_mutex_unlock(&d->lock);
+
+  *out_handler_id = id;
+  return TOAD_SCRIPT_STATUS_OK;
+}
+
+typedef struct {
+  ts_loop_ready_t ready_node;
+  toad_script_dispatcher_t *dispatcher;
+  uint32_t handler_id;
+} ts_dispatch_unreg_t;
+
+static void on_dispatch_unregister_ready(void *arg) {
+  ts_dispatch_unreg_t *u = (ts_dispatch_unreg_t *)arg;
+  toad_script_dispatcher_t *d = u->dispatcher;
+  toad_script_ctx_t *ctx = NULL;
+
+  sync_mutex_lock(&d->lock);
+  ctx = d->ctx;
+  sync_mutex_unlock(&d->lock);
+
+  if (ctx && !atomic_load_explicit(&ctx->closing, memory_order_acquire)) {
+    ts_env_lock(ctx);
+    toad_value_t victim = (toad_value_t){.type = TOAD_VAL_NULL};
+    int had = 0;
+    sync_mutex_lock(&d->lock);
+    if (!d->handlers_destroyed && u->handler_id < d->handler_count &&
+        d->handler_occupied && d->handler_occupied[u->handler_id]) {
+      victim = d->handlers[u->handler_id];
+      d->handlers[u->handler_id] = (toad_value_t){.type = TOAD_VAL_NULL};
+      d->handler_occupied[u->handler_id] = 0u;
+      had = 1;
+    }
+    sync_mutex_unlock(&d->lock);
+    if (had) {
+      toad_value_destroy(&victim);
+      toad_env_sweep_closures(&ctx->env);
+    }
+    ts_env_unlock(ctx);
+  }
+
+  free(u);
+  dispatcher_release_internal(d);
+}
+
+void toad_script_dispatcher_unregister_handler(
+    toad_script_dispatcher_t *d,
+    uint32_t handler_id) {
+  if (!d) return;
+  ts_dispatch_unreg_t *u = (ts_dispatch_unreg_t *)calloc(1u, sizeof(*u));
+  if (!u) return;
+  ts_loop_ready_init(&u->ready_node);
+  u->dispatcher = d;
+  u->handler_id = handler_id;
+
+  sync_mutex_lock(&d->lock);
+  if (d->closed || !d->ctx || !d->ctx->event_loop || d->handlers_destroyed ||
+      handler_id >= d->handler_count || !d->handler_occupied || !d->handler_occupied[handler_id]) {
+    sync_mutex_unlock(&d->lock);
+    free(u);
+    return;
+  }
+  (void)atomic_fetch_add_explicit(&d->refs, 1u, memory_order_relaxed);
+  if (ts_event_loop_post_ready(d->ctx->event_loop, &u->ready_node,
+                               on_dispatch_unregister_ready, u) != 0) {
+    sync_mutex_unlock(&d->lock);
+    free(u);
+    dispatcher_release_internal(d);
+    return;
+  }
+  sync_mutex_unlock(&d->lock);
+}
+
+toad_script_status_t toad_script_dispatcher_call(
+    toad_script_dispatcher_t *d,
+    uint32_t handler_id,
+    toad_script_dispatch_args_fn build_args,
+    size_t max_args,
+    toad_script_dispatch_done_fn on_done,
+    void *user_data) {
+  if (!d || max_args > TS_DISPATCH_MAX_ARGS) return TOAD_SCRIPT_STATUS_INVALID_ARGUMENT;
+
+  ts_dispatch_call_t *call = (ts_dispatch_call_t *)calloc(1u, sizeof(*call));
+  if (!call) return TOAD_SCRIPT_STATUS_OUT_OF_MEMORY;
+  ts_loop_ready_init(&call->ready_node);
+  call->dispatcher = d;
+  call->handler_id = handler_id;
+  call->max_args = max_args;
+  call->build_args = build_args;
+  call->on_done = on_done;
+  call->user_data = user_data;
+
+  sync_mutex_lock(&d->lock);
+  if (d->closed || !d->ctx || !d->ctx->event_loop || d->handlers_destroyed ||
+      handler_id >= d->handler_count || !d->handler_occupied || !d->handler_occupied[handler_id]) {
+    sync_mutex_unlock(&d->lock);
+    free(call);
+    return TOAD_SCRIPT_STATUS_INVALID_STATE;
+  }
+  (void)atomic_fetch_add_explicit(&d->refs, 1u, memory_order_relaxed);
+  d->active_calls++;
+  if (ts_event_loop_post_ready(d->ctx->event_loop, &call->ready_node, on_dispatch_ready, call) !=
+      0) {
+    d->active_calls--;
+    sync_mutex_unlock(&d->lock);
+    free(call);
+    dispatcher_release_internal(d);
+    return TOAD_SCRIPT_STATUS_INVALID_STATE;
+  }
+  sync_mutex_unlock(&d->lock);
+  return TOAD_SCRIPT_STATUS_OK;
+}
+
+void toad_script_dispatcher_close(toad_script_dispatcher_t *d) {
+  if (!d) return;
+  toad_value_t *stolen = NULL;
+  uint8_t *stolen_occ = NULL;
+  uint32_t stolen_count = 0u;
+  toad_script_ctx_t *ctx = NULL;
+  int detach = 0;
+
+  sync_mutex_lock(&d->lock);
+  d->closed = 1;
+  d->shutdown_notified = 1;
+  ctx = d->ctx;
+  if (ctx && d->active_calls == 0u && !d->handlers_destroyed) {
+    stolen = d->handlers;
+    stolen_occ = d->handler_occupied;
+    stolen_count = d->handler_count;
+    d->handlers = NULL;
+    d->handler_occupied = NULL;
+    d->handler_count = 0u;
+    d->handler_capacity = 0u;
+    d->handlers_destroyed = 1;
+    detach = 1;
+  }
+  sync_mutex_unlock(&d->lock);
+
+  if (stolen || stolen_occ) dispatcher_destroy_stolen_handlers(stolen, stolen_occ, stolen_count);
+
+  if (detach && ctx && ctx->task_scheduler) {
+    ts_task_scheduler_t *s = ctx->task_scheduler;
+    int removed = 0;
+    sync_mutex_lock(&s->mutex);
+    toad_script_dispatcher_t **pp = &s->dispatchers;
+    while (*pp) {
+      if (*pp == d) {
+        *pp = d->next;
+        d->next = NULL;
+        removed = 1;
+        break;
+      }
+      pp = &(*pp)->next;
+    }
+    sync_mutex_unlock(&s->mutex);
+    if (removed) dispatcher_release_internal(d);
+  }
+}
+
+void toad_script_dispatcher_release(toad_script_dispatcher_t *d) {
+  dispatcher_release_internal(d);
 }

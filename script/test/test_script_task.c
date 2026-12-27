@@ -1,7 +1,131 @@
 #include "tinytest.h"
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <toad/module.h>
 #include <toad/script.h>
 #include <threads/threads.h>
+
+typedef struct {
+  toad_script_promise_t *promise;
+  int mode; /* 0 = resolve, 1 = reject, 2 = abandon */
+  double value;
+  uint32_t delay_ms;
+  atomic_int *cleaned_up;
+} ext_promise_job_t;
+
+typedef struct {
+  double value;
+  atomic_int *cleaned_up;
+} ext_promise_payload_t;
+
+typedef struct {
+  atomic_int cancelled;
+  atomic_uint_least64_t last_tag;
+  atomic_int cleaned_up;
+  sync_thread_t thread;
+  int has_thread;
+} ext_promise_bridge_state_t;
+
+static void ext_promise_cleanup(void *user_data) {
+  ext_promise_payload_t *payload = (ext_promise_payload_t *)user_data;
+  if (!payload) return;
+  if (payload->cleaned_up) atomic_fetch_add(payload->cleaned_up, 1);
+  free(payload);
+}
+
+static int ext_promise_build_value(toad_env_t *env, void *user_data,
+                                   toad_value_t *out_value) {
+  (void)env;
+  ext_promise_payload_t *payload = (ext_promise_payload_t *)user_data;
+  if (!payload || !out_value) return -1;
+  *out_value = toad_val_num(payload->value);
+  return 0;
+}
+
+static void ext_promise_on_cancel(void *user_data, uint64_t cancel_tag) {
+  ext_promise_bridge_state_t *st = (ext_promise_bridge_state_t *)user_data;
+  if (!st) return;
+  atomic_store(&st->last_tag, cancel_tag);
+  atomic_fetch_add(&st->cancelled, 1);
+}
+
+static void ext_promise_worker(void *arg) {
+  ext_promise_job_t *job = (ext_promise_job_t *)arg;
+  if (job->delay_ms > 0) sleep_ms(job->delay_ms);
+  if (job->mode == 0) {
+    ext_promise_payload_t *payload =
+        (ext_promise_payload_t *)calloc(1, sizeof(*payload));
+    if (payload) {
+      payload->value = job->value;
+      payload->cleaned_up = job->cleaned_up;
+      toad_script_promise_resolve(job->promise, ext_promise_build_value,
+                                  ext_promise_cleanup, payload);
+    } else {
+      toad_script_promise_reject(job->promise, "oom");
+    }
+  } else if (job->mode == 1) {
+    toad_script_promise_reject(job->promise, "native bridge rejected");
+  } else {
+    toad_script_promise_abandon(job->promise);
+  }
+  free(job);
+}
+
+static double ext_arg_num(const toad_value_t *v) {
+  if (!v) return 0.0;
+  if (v->type == TOAD_VAL_INTEGER) return (double)v->data.integer;
+  if (v->type == TOAD_VAL_NUMBER) return v->data.number;
+  return 0.0;
+}
+
+static toad_value_t native_ext_promise(size_t arg_count, toad_value_t *args,
+                                       toad_env_t *env, void *user_data) {
+  ext_promise_bridge_state_t *st = (ext_promise_bridge_state_t *)user_data;
+  int mode = (arg_count >= 1) ? (int)ext_arg_num(&args[0]) : 0;
+  double val = (arg_count >= 2) ? ext_arg_num(&args[1]) : 0.0;
+  uint32_t delay_ms = (arg_count >= 3) ? (uint32_t)ext_arg_num(&args[2]) : 5u;
+  uint64_t tag = (arg_count >= 4) ? (uint64_t)ext_arg_num(&args[3]) : 77u;
+
+  toad_script_promise_t *promise = NULL;
+  toad_value_t handle = {0};
+  if (toad_script_promise_create(env, ext_promise_on_cancel, st, tag,
+                                 &promise, &handle) != 0) {
+    return (toad_value_t){.type = TOAD_VAL_NULL};
+  }
+
+  ext_promise_job_t *job = (ext_promise_job_t *)calloc(1, sizeof(*job));
+  if (!job) {
+    toad_script_promise_abandon(promise);
+    toad_value_destroy(&handle);
+    return (toad_value_t){.type = TOAD_VAL_NULL};
+  }
+  job->promise = promise;
+  job->mode = mode;
+  job->value = val;
+  job->delay_ms = delay_ms;
+  job->cleaned_up = st ? &st->cleaned_up : NULL;
+
+  if (st && st->has_thread) {
+    sync_thread_join(&st->thread);
+    st->has_thread = 0;
+  }
+  sync_thread_t th;
+  if (sync_thread_create(&th, ext_promise_worker, job) != 0) {
+    free(job);
+    toad_script_promise_abandon(promise);
+    toad_value_destroy(&handle);
+    return (toad_value_t){.type = TOAD_VAL_NULL};
+  }
+  if (st) {
+    st->thread = th;
+    st->has_thread = 1;
+  } else {
+    sync_thread_destroy(&th);
+  }
+  return handle;
+}
 
 static void wait_for_tasks(toad_script_ctx_t *ctx) {
   /* ASan/UBSan builds can spend several seconds in the deliberately
@@ -454,5 +578,65 @@ suite("Toad Executor tasks") {
     wait_for_tasks(ctx);
     check_equal(toad_script_task_active_count(ctx), (size_t)0);
     toad_script_free(ctx);
+  }
+
+  it("supports external native Promise bridge resolve, reject, abandon, cancel, and teardown") {
+    toad_script_ctx_t *ctx = toad_script_init(TOAD_SCRIPT_INIT_BARE);
+    check_not_null(ctx);
+    if (!ctx) return;
+
+    ext_promise_bridge_state_t st = {0};
+    atomic_init(&st.cancelled, 0);
+    atomic_init(&st.last_tag, 0);
+    atomic_init(&st.cleaned_up, 0);
+    toad_script_bind_func(ctx, "ext_promise", native_ext_promise, &st);
+
+    /* 1. Background resolve materializes value on event loop thread and invokes cleanup */
+    check_equal(
+        toad_script_run(ctx,
+            "res_val = await ext_promise(0, 123, 5, 11);"
+            "rej_msg = '';"
+            "try { await ext_promise(1, 0, 5, 12); } catch (e) { rej_msg = e; }"
+            "ab_err = 0;"
+            "try { await ext_promise(2, 0, 5, 13); } catch (e) { ab_err = 1; }"),
+        0);
+    check_equal(toad_script_get_num(ctx, "res_val"), 123.0);
+    check_contains(toad_script_get_str(ctx, "rej_msg"), "native bridge rejected");
+    check_equal(toad_script_get_num(ctx, "ab_err"), 1.0);
+    check_equal(atomic_load(&st.cleaned_up), 1);
+
+    /* 2. task.cancel triggers on_cancel with the exact cancel_tag */
+    check_equal(
+        toad_script_run(ctx,
+            "p_slow = ext_promise(0, 999, 80, 4242);"
+            "c_ok = task.cancel(p_slow);"
+            "c_err = 0;"
+            "try { await p_slow; } catch (e) { c_err = 1; }"),
+        0);
+    check_equal(toad_script_get_num(ctx, "c_ok"), 1.0);
+    check_equal(toad_script_get_num(ctx, "c_err"), 1.0);
+    check_equal(atomic_load(&st.cancelled), 1);
+    check_equal(atomic_load(&st.last_tag), (uint64_t)4242);
+
+    if (st.has_thread) {
+      sync_thread_join(&st.thread);
+      st.has_thread = 0;
+    }
+    /* Late resolve after cancel still cleans up its payload without leaking */
+    check_equal(atomic_load(&st.cleaned_up), 2);
+
+    /* 3. Mid-flight toad_script_free cancels live external Promise cleanly */
+    check_equal(
+        toad_script_run(ctx, "p_dangling = ext_promise(0, 55, 60, 9001);"),
+        0);
+    toad_script_free(ctx);
+
+    check_equal(atomic_load(&st.cancelled), 2);
+    check_equal(atomic_load(&st.last_tag), (uint64_t)9001);
+    if (st.has_thread) {
+      sync_thread_join(&st.thread);
+      st.has_thread = 0;
+    }
+    check_equal(atomic_load(&st.cleaned_up), 3);
   }
 }

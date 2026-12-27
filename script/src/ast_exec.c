@@ -134,6 +134,13 @@ void ts_ast_install_fast_expr_hook(toad_env_t *env, toad_script_ctx_t *ctx) {
   env->try_fast_expr_user_data = ctx;
 }
 
+toad_script_ctx_t *ts_script_ctx_from_env(const toad_env_t *env) {
+  if (!env) return NULL;
+  if (env->try_fast_expr == ts_ast_try_cflow_expr && env->try_fast_expr_user_data)
+    return (toad_script_ctx_t *)env->try_fast_expr_user_data;
+  return NULL;
+}
+
 toad_value_t ts_script_await_value(toad_script_ctx_t *ctx, toad_env_t *env,
                                    toad_value_t value) {
   if (ts_async_is_handle(value)) return ts_async_await(ctx, env, value);

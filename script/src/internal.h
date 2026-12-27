@@ -157,6 +157,7 @@ int ts_ast_run_script_value(toad_script_ctx_t *ctx, const char *script,
 double ts_ast_numeric_value(toad_value_t value);
 toad_value_t ts_ast_eval_program(const toad_node_t *root, toad_env_t *env, int host_module);
 void ts_ast_install_fast_expr_hook(toad_env_t *env, toad_script_ctx_t *ctx);
+toad_script_ctx_t *ts_script_ctx_from_env(const toad_env_t *env);
 
 int ts_resolve_script_path(toad_script_ctx_t *ctx, const char *name, char *resolved,
                            size_t resolved_size);

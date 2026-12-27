@@ -726,6 +726,146 @@ TOAD_SCRIPT_C_API toad_script_status_t
 toad_script_host_result_set_error(toad_script_host_result_builder_t *builder, int32_t cause_code,
                                    toad_script_string_view_t message);
 
+/* ========================================================================
+ * External Promise Bridge (for async native modules / host I/O integration)
+ * ======================================================================== */
+
+/**
+ * @brief Opaque one-shot settlement handle for an externally driven Promise.
+ *
+ * Created on a script execution thread via toad_script_promise_create() and
+ * consumed exactly once from any thread via toad_script_promise_resolve(),
+ * toad_script_promise_reject(), or toad_script_promise_abandon().
+ */
+typedef struct toad_script_promise_s toad_script_promise_t;
+
+/**
+ * @brief Materializes a resolved Toad value on the script event-loop thread
+ *        while holding the context environment lock.
+ *
+ * @p dst_env owns arena-backed allocations created for @p out_value.
+ * Return 0 on success with @p *out_value initialized, or nonzero to reject.
+ */
+typedef int (*toad_script_promise_build_fn)(toad_env_t *dst_env, void *user_data,
+                                            toad_value_t *out_value);
+
+/** @brief Releases producer-owned payload after settlement or shutdown. */
+typedef void (*toad_script_promise_cleanup_fn)(void *user_data);
+
+/** @brief Best-effort cancellation hook fired on script cancel or shutdown. */
+typedef void (*toad_script_promise_cancel_fn)(void *user_data, uint64_t tag);
+
+/**
+ * @brief Create an externally settled Promise / AsyncHandle bound to @p env's
+ *        script context.
+ *
+ * Returns TOAD_SCRIPT_STATUS_OK and outputs both the one-shot producer handle
+ * @p out_promise and the script-visible AsyncHandle @p out_handle. Returns
+ * TOAD_SCRIPT_STATUS_INVALID_STATE when @p env has no active event loop or the
+ * context is closing, or TOAD_SCRIPT_STATUS_LIMIT_EXCEEDED when the bounded
+ * task registry is full.
+ */
+TOAD_SCRIPT_C_API toad_script_status_t toad_script_promise_create(
+    toad_env_t *env,
+    toad_script_promise_cancel_fn on_cancel,
+    void *cancel_user_data,
+    uint64_t cancel_tag,
+    toad_script_promise_t **out_promise,
+    toad_value_t *out_handle);
+
+/**
+ * @brief Thread-safely resolve @p promise on the context's event loop.
+ *
+ * Always consumes @p promise and invokes @p cleanup (when non-NULL) exactly
+ * once, even if the context has already closed or the Promise was cancelled.
+ */
+TOAD_SCRIPT_C_API toad_script_status_t toad_script_promise_resolve(
+    toad_script_promise_t *promise,
+    toad_script_promise_build_fn build_value,
+    toad_script_promise_cleanup_fn cleanup,
+    void *user_data);
+
+/**
+ * @brief Thread-safely reject @p promise with a copied error message.
+ *
+ * Always consumes @p promise.
+ */
+TOAD_SCRIPT_C_API toad_script_status_t toad_script_promise_reject(
+    toad_script_promise_t *promise,
+    const char *error_message);
+
+/**
+ * @brief Abandon an unsettled @p promise handle, rejecting it if still open.
+ *
+ * Always consumes @p promise; NULL is a no-op.
+ */
+TOAD_SCRIPT_C_API void toad_script_promise_abandon(toad_script_promise_t *promise);
+
+/* ========================================================================
+ * External Async Dispatch Bridge (native threads -> Toad event loop)
+ * ======================================================================== */
+
+/**
+ * @brief Refcounted bridge allowing native background threads (e.g. HTTP server
+ *        workers) to invoke registered Toad sync or async callables on the
+ *        context's single-threaded event loop without blocking the loop.
+ */
+typedef struct toad_script_dispatcher_s toad_script_dispatcher_t;
+
+/** @brief Fired during context shutdown before the event loop stops. */
+typedef void (*toad_script_dispatcher_shutdown_fn)(void *user_data);
+
+/**
+ * @brief Materializes call arguments on the Toad event-loop thread while
+ *        holding the context environment lock.
+ *
+ * Populate @p out_args[0..*out_arg_count-1] (at most @p max_args) and return 0
+ * to invoke the handler, or return nonzero to abort without calling it.
+ */
+typedef int (*toad_script_dispatch_args_fn)(toad_env_t *env, void *user_data,
+                                            toad_value_t *out_args,
+                                            size_t *out_arg_count);
+
+/**
+ * @brief Terminal callback fired once the dispatched call — and any returned
+ *        Promise — finishes, throws, rejects, or is cancelled.
+ *
+ * When @p env is non-NULL, the callback runs on the event-loop thread with the
+ * context environment lock held and @p result_or_error is borrowed for this
+ * call only. When @p env is NULL, the call aborted before entering the loop.
+ */
+typedef void (*toad_script_dispatch_done_fn)(toad_env_t *env,
+                                             toad_script_status_t status,
+                                             const toad_value_t *result_or_error,
+                                             const char *error_message,
+                                             void *user_data);
+
+TOAD_SCRIPT_C_API toad_script_dispatcher_t *toad_script_dispatcher_acquire(
+    toad_env_t *env,
+    toad_script_dispatcher_shutdown_fn on_shutdown,
+    void *shutdown_user_data);
+
+TOAD_SCRIPT_C_API toad_script_status_t toad_script_dispatcher_register_handler(
+    toad_script_dispatcher_t *dispatcher,
+    const toad_value_t *callable,
+    uint32_t *out_handler_id);
+
+TOAD_SCRIPT_C_API void toad_script_dispatcher_unregister_handler(
+    toad_script_dispatcher_t *dispatcher,
+    uint32_t handler_id);
+
+TOAD_SCRIPT_C_API toad_script_status_t toad_script_dispatcher_call(
+    toad_script_dispatcher_t *dispatcher,
+    uint32_t handler_id,
+    toad_script_dispatch_args_fn build_args,
+    size_t max_args,
+    toad_script_dispatch_done_fn on_done,
+    void *user_data);
+
+TOAD_SCRIPT_C_API void toad_script_dispatcher_close(toad_script_dispatcher_t *dispatcher);
+
+TOAD_SCRIPT_C_API void toad_script_dispatcher_release(toad_script_dispatcher_t *dispatcher);
+
 #ifdef __cplusplus
 }
 #endif
