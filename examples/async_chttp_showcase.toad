@@ -1,0 +1,105 @@
+// Self-contained async CHttp showcase:
+//   - Non-blocking HTTP/1.1 + HTTP/2 server (http.serve) with CORS
+//   - Concurrent http.fetch + Promise.all (H1 & H2)
+//   - Live async Server-Sent Events (SSE) stream
+//   - Server WebSocket + non-blocking async WebSocket client (ws.*_async)
+import("net");
+
+let ws_closed = 0;
+
+let srv = http.serve({
+  host: "127.0.0.1",
+  port: 0,
+  http2: true,
+  cors: {
+    origins: ["https://toad.example"],
+    methods: "GET,POST",
+    exposed_headers: "X-Demo"
+  },
+  routes: [
+    {
+      method: "GET",
+      path: "/quote/:symbol",
+      handler: async (req) => {
+        await task.sleep(15);
+        return {
+          status: 200,
+          headers: { "X-Demo": "toad-chttp" },
+          json: {
+            symbol: req.params.symbol,
+            price: 100.5,
+            proto: req.http_version
+          }
+        };
+      }
+    },
+    {
+      method: "GET",
+      path: "/stream",
+      handler: (req) => {
+        let seq = 0;
+        return {
+          sse: async () => {
+            if (seq >= 3) return null;
+            await task.sleep(10);
+            seq += 1;
+            return { event: "tick", id: "" + seq, json: { seq: seq } };
+          }
+        };
+      }
+    }
+  ],
+  websockets: [
+    {
+      path: "/ws/:room",
+      on_open: (peer) => {
+        http.ws_send(srv, peer, "joined:" + peer.params.room);
+      },
+      on_message: async (peer, msg) => {
+        let q = await http.fetch(srv.url + "/quote/" + msg.data);
+        http.ws_send(srv, peer, q.data.symbol + "@" + q.data.price);
+      },
+      on_close: (peer, info) => {
+        ws_closed += 1;
+      }
+    }
+  ]
+});
+
+// 1. Concurrent HTTP/1.1 and HTTP/2 requests via Promise.all
+let quotes = await Promise.all([
+  http.fetch(srv.url + "/quote/BTC"),
+  http.fetch(srv.url + "/quote/ETH", { transport: "h2" }),
+  http.fetch(srv.url + "/quote/SOL", {
+    transport: "h2",
+    headers: { "Origin": "https://toad.example" }
+  })
+]);
+
+assert(quotes[0].status == 200 && quotes[0].data.symbol == "BTC", "H1 quote failed");
+assert(quotes[1].status == 200 && quotes[1].data.proto == "2.0", "H2 quote failed");
+assert(quotes[2].headers["access-control-allow-origin"] == "https://toad.example", "CORS header missing");
+
+// 2. Live async SSE stream
+let sse = await http.fetch(srv.url + "/stream");
+assert(sse.status == 200, "SSE status failed");
+
+// 3. Non-blocking async WebSocket round-trip (with async handler calling http.fetch)
+let sock = await ws.open_async(srv.ws_url + "/ws/desk");
+let welcome = await ws.recv_async(sock, 3000);
+assert(welcome.data == "joined:desk", "WS welcome mismatch");
+
+await ws.send_async(sock, "AAPL");
+let reply = await ws.recv_async(sock, 3000);
+assert(reply.data == "AAPL@100.5", "WS reply mismatch");
+
+await ws.close_async(sock, 1000, "done");
+await task.sleep(25);
+assert(ws_closed == 1, "WS on_close not observed");
+
+assert(http.close(srv), "http.close failed");
+
+print("Server URL: " + srv.url);
+print("H2 proto:   " + quotes[1].data.proto);
+print("WS reply:   " + reply.data);
+print("SSE ok:     " + sse.status);
